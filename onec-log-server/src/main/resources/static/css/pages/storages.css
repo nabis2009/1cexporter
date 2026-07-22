@@ -1,0 +1,168 @@
+/*
+ * Storages page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+.storage-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Storage card header --- */
+
+.stor-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--density-pad-card);
+  border-bottom: 1px solid var(--border);
+}
+
+.stor-card-header__left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.stor-card-header__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-m);
+  background-color: var(--background-alt);
+  color: var(--foreground);
+}
+
+[data-density="compact"] .stor-card-header__icon {
+  width: 28px;
+  height: 28px;
+  font-size: 16px;
+}
+
+.stor-card-header__name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+[data-density="compact"] .stor-card-header__name {
+  font-size: 13px;
+}
+
+.stor-card-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* --- Storage card content --- */
+
+.stor-card-content {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--density-gap);
+  padding: var(--density-pad-card);
+}
+
+.stor-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stor-card-field--wide {
+  grid-column: 1 / -1;
+}
+
+.stor-card-field__label {
+  font-size: var(--density-font-xs);
+  font-weight: 500;
+  color: var(--foreground-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.stor-card-field__value {
+  font-size: var(--density-font);
+  color: var(--foreground);
+  word-break: break-all;
+}
+
+/* --- Storage card footer (stats) --- */
+
+.stor-card-footer {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: var(--density-gap);
+  padding: var(--density-pad-cell);
+  border-top: 1px solid var(--border);
+  background-color: var(--background-alt);
+  border-radius: 0 0 var(--radius-l) var(--radius-l);
+}
+
+.stor-card-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stor-card-stat__label {
+  font-size: var(--density-font-xs);
+  color: var(--foreground-muted);
+}
+
+.stor-card-stat__value {
+  font-size: var(--density-font);
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+/* --- Storage card error alert --- */
+
+.stor-card-alert {
+  padding: 0 var(--density-pad-card) var(--density-pad-card);
+}
+
+/* --- Dialog form --- */
+
+.dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- SSL section --- */
+
+.ssl-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+.ssl-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Storage type-specific fields --- */
+
+.storage-type-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Empty state --- */
+
+.storage-empty {
+  padding: 48px;
+  text-align: center;
+}
+
+[data-density="compact"] .storage-empty {
+  padding: 32px;
+}

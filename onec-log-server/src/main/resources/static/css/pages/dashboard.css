@@ -1,0 +1,183 @@
+/*
+ * Dashboard page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+/* --- KPI metrics row --- */
+
+.metrics-row {
+  display: grid;
+  grid-template-columns: var(--density-cols-metric);
+  gap: var(--density-gap);
+  margin-bottom: var(--density-gap);
+}
+
+.metric-card__header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: var(--density-pad-card);
+}
+
+.metric-card__label {
+  font-size: var(--density-font-sm);
+  color: var(--foreground-muted);
+}
+
+.metric-card__value {
+  font-size: var(--density-metric-val);
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.2;
+  font-family: var(--font-primary);
+}
+
+.metric-card__value--error {
+  color: var(--color-error);
+}
+
+.metric-card__value--success {
+  color: var(--color-success);
+}
+
+/* --- Exporters section --- */
+
+.exporters-section {
+  margin-bottom: var(--density-gap);
+}
+
+.exporters-section__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--density-gap);
+}
+
+.exporters-section__title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+[data-density="compact"] .exporters-section__title {
+  font-size: 14px;
+}
+
+/* --- Table progress bar (inline) --- */
+
+.table-progress {
+  position: relative;
+  width: 100%;
+  height: 18px;
+  background-color: var(--background-alt);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+[data-density="compact"] .table-progress {
+  height: 14px;
+}
+
+.table-progress__bar {
+  height: 100%;
+  background-color: var(--primary);
+  border-radius: var(--radius-pill);
+  transition: width 0.3s ease;
+}
+
+.table-progress__bar--warning {
+  background-color: var(--color-warning);
+}
+
+.table-progress__bar--critical {
+  background-color: var(--color-error);
+}
+
+.table-progress__label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--density-font-xs);
+  font-family: var(--font-primary);
+  color: var(--foreground-muted);
+}
+
+/* --- Status badge in table --- */
+
+.exporter-name {
+  font-family: var(--font-primary);
+  font-size: var(--density-font);
+}
+
+.exporter-storage {
+  color: var(--foreground-muted);
+}
+
+.exporter-last {
+  color: var(--foreground-muted);
+}
+
+.exporter-last--stale {
+  color: var(--color-error);
+}
+
+.exporter-speed {
+  color: var(--foreground-muted);
+  font-size: var(--density-font-sm);
+}
+
+/* --- Sortable table headers --- */
+
+.data-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.data-table th.sortable:hover {
+  color: var(--foreground);
+}
+
+.data-table th.sortable::after {
+  content: '';
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-left: 6px;
+  vertical-align: middle;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-bottom: 4px solid var(--foreground-muted);
+  opacity: 0;
+  transition: opacity 0.15s, transform 0.15s;
+}
+
+.data-table th.sortable:hover::after {
+  opacity: 0.4;
+}
+
+.data-table th.sort-asc::after {
+  opacity: 1;
+  border-bottom-color: var(--primary);
+}
+
+.data-table th.sort-desc::after {
+  opacity: 1;
+  border-bottom: none;
+  border-top: 4px solid var(--primary);
+}
+
+/* --- Exporters table alignment --- */
+
+#exportersTable th:nth-child(n+2),
+#exportersTable td:nth-child(n+2) {
+  text-align: center;
+}
+
+/* --- Exporters filter --- */
+
+.exporters-filter {
+  width: 260px;
+  height: var(--density-input-h);
+}

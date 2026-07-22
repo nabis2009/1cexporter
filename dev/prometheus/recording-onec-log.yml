@@ -1,0 +1,25 @@
+groups:
+  - name: onec-log-recording
+    interval: 30s
+    rules:
+      # Share of events aggregated under the "_overflow" tag vs. total exports.
+      # High values indicate too many tracked exporter names — raise
+      # onec.log.metrics.max-tracked-exporters or reduce exporter cardinality.
+      - record: onec_log:overflow_ratio
+        expr: |
+          sum by(destination)(rate(onec_log_events_exported_total{exporter="_overflow"}[5m]))
+          /
+          (sum by(destination)(rate(onec_log_events_exported_total[5m])) + 1)
+
+      # Rate of change of the on-disk spill backlog, in bytes/sec. Positive
+      # values for >15 min feed OnecLogSpillBacklogGrowing.
+      - record: onec_log:spill_backlog_growth_bps
+        expr: deriv(onec_log_spill_pending_bytes[5m])
+
+      # Rough latency proxy: queued events divided by effective drain rate.
+      # Useful as a dashboard panel; not used by alerts.
+      - record: onec_log:queue_latency_seconds
+        expr: |
+          onec_log_queue_size
+          /
+          (rate(onec_log_events_exported_total[1m]) + 1)

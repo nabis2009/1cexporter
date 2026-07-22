@@ -1,0 +1,32 @@
+/*
+ * User profile page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+.user-page .page-header {
+  margin-bottom: calc(var(--density-gap) * 1.5);
+}
+
+.user-page .page-header__text {
+  gap: 6px;
+}
+
+.user-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+.user-sections .form-group {
+  gap: 8px;
+}
+
+.user-sections .settings-card-body {
+  gap: calc(var(--density-gap) * 1.5);
+}
+
+.user-actions {
+  display: flex;
+  justify-content: center;
+  padding-top: var(--density-gap);
+}

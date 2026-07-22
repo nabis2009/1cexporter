@@ -1,0 +1,80 @@
+{
+  "uid": "1c-clickhouse",
+  "title": "1C Event Log - ClickHouse",
+  "tags": ["1c", "clickhouse"],
+  "timezone": "browser",
+  "time": { "from": "now-7d", "to": "now" },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "database",
+        "type": "query",
+        "label": "Database",
+        "datasource": { "uid": "ds-clickhouse", "type": "grafana-clickhouse-datasource" },
+        "query": "SELECT name FROM system.databases WHERE name NOT IN ('system','information_schema','INFORMATION_SCHEMA','default') AND name IN (SELECT database FROM system.tables WHERE name = 'EventLogItems') ORDER BY name",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": false,
+        "allValue": ".*"
+      },
+      {
+        "name": "severity",
+        "type": "custom",
+        "label": "Severity",
+        "current": { "text": "All", "value": "$__all" },
+        "options": [
+          { "text": "All", "value": "$__all", "selected": true },
+          { "text": "Error", "value": "Error", "selected": false },
+          { "text": "Warning", "value": "Warning", "selected": false },
+          { "text": "Information", "value": "Information", "selected": false },
+          { "text": "Note", "value": "Note", "selected": false }
+        ],
+        "query": "Error,Warning,Information,Note",
+        "includeAll": true,
+        "allValue": "%"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events over time",
+      "type": "barchart",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "uid": "ds-clickhouse", "type": "grafana-clickhouse-datasource" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-clickhouse", "type": "grafana-clickhouse-datasource" },
+          "rawSql": "SELECT toStartOfHour(\"DateTime\") AS time, count() AS count FROM merge(REGEXP('^${database:raw}$'), 'EventLogItems') WHERE \"DateTime\" >= toDateTime('${__from:date:iso}') AND \"DateTime\" <= toDateTime('${__to:date:iso}') AND \"Severity\" LIKE '${severity}' GROUP BY time ORDER BY time",
+          "format": 1
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Event Log",
+      "type": "table",
+      "gridPos": { "h": 18, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "uid": "ds-clickhouse", "type": "grafana-clickhouse-datasource" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-clickhouse", "type": "grafana-clickhouse-datasource" },
+          "rawSql": "SELECT \"DateTime\", \"Severity\", \"Event\", \"User\", \"Computer\", \"Application\", \"Metadata\", \"Comment\", \"Data\", \"DataPresentation\", \"Server\", \"Session\", \"Connection\" FROM merge(REGEXP('^${database:raw}$'), 'EventLogItems') WHERE \"DateTime\" >= toDateTime('${__from:date:iso}') AND \"DateTime\" <= toDateTime('${__to:date:iso}') AND \"Severity\" LIKE '${severity}' ORDER BY \"DateTime\" DESC LIMIT 500",
+          "format": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Comment" }, "properties": [{ "id": "custom.width", "value": 300 }] },
+          { "matcher": { "id": "byName", "options": "DateTime" }, "properties": [{ "id": "custom.width", "value": 160 }] }
+        ]
+      },
+      "options": { "showHeader": true }
+    }
+  ],
+  "schemaVersion": 39
+}

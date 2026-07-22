@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Health Check', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/health.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Health Check</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Состояние компонентов системы</p>
+        </div>
+        <button class="btn btn-outline" id="btnRefresh" type="button">
+            <span class="material-symbols-sharp" style="font-size:18px">refresh</span>
+            Обновить
+        </button>
+    </div>
+
+    <!-- Status alert -->
+    <div id="statusAlert"></div>
+
+    <div class="health-sections">
+
+        <!-- ===== Application ===== -->
+        <div class="card">
+            <div class="card-header">
+                <span class="card-header__title font-mono">Application</span>
+                <span class="badge badge-success" id="appStatusBadge">UP</span>
+            </div>
+            <div class="card-body">
+                <div class="health-app-grid" id="appInfo">
+                    <div class="health-app-field">
+                        <span class="health-app-field__label">Runtime</span>
+                        <span class="health-app-field__value" id="appRuntime">—</span>
+                    </div>
+                    <div class="health-app-field">
+                        <span class="health-app-field__label">JVM</span>
+                        <span class="health-app-field__value" id="appJvm">—</span>
+                    </div>
+                    <div class="health-app-field">
+                        <span class="health-app-field__label">Spring Boot</span>
+                        <span class="health-app-field__value" id="appSpringBoot">—</span>
+                    </div>
+                    <div class="health-app-field">
+                        <span class="health-app-field__label">Uptime</span>
+                        <span class="health-app-field__value" id="appUptime">—</span>
+                    </div>
+                    <div class="health-app-field">
+                        <span class="health-app-field__label">Memory</span>
+                        <span class="health-app-field__value" id="appMemory">—</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ===== Экспортеры ===== -->
+        <div class="card">
+            <div class="card-header">
+                <span class="card-header__title font-mono">Экспортеры</span>
+                <span class="text-muted text-xs">Статус подключений ко внешним хранилищам данных</span>
+            </div>
+            <div class="card-body" style="padding:0">
+                <table class="data-table" id="exporterHealthTable">
+                    <thead>
+                        <tr>
+                            <th>Хранилище</th>
+                            <th>Тип</th>
+                            <th>Статус</th>
+                            <th>Host</th>
+                            <th>Ping</th>
+                        </tr>
+                    </thead>
+                    <tbody id="exporterHealthBody">
+                        <!-- JS will render rows -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- ===== Prometheus Metrics ===== -->
+        <div class="card">
+            <div class="card-header">
+                <span class="card-header__title font-mono">Prometheus Metrics</span>
+                <a href="/actuator/prometheus" target="_blank" class="btn btn-outline btn-sm font-mono">/actuator/prometheus</a>
+            </div>
+            <div class="card-body">
+                <div class="prom-metrics-grid">
+                    <div class="prom-metric-card">
+                        <span class="prom-metric-card__label font-mono">onec_log_events_total</span>
+                        <span class="prom-metric-card__value" id="metricEventsTotal">—</span>
+                    </div>
+                    <div class="prom-metric-card">
+                        <span class="prom-metric-card__label font-mono">onec_log_events_per_sec</span>
+                        <span class="prom-metric-card__value" id="metricEventsPerSec">—</span>
+                    </div>
+                    <div class="prom-metric-card">
+                        <span class="prom-metric-card__label font-mono">onec_log_errors_total</span>
+                        <span class="prom-metric-card__value" id="metricErrorsTotal">—</span>
+                    </div>
+                    <div class="prom-metric-card">
+                        <span class="prom-metric-card__label font-mono">jvm_memory_heap_used</span>
+                        <span class="prom-metric-card__value" id="metricHeapUsed">—</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/health.js}"></script>
+</th:block>
+</body>
+</html>

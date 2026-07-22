@@ -1,0 +1,1176 @@
+package com.onec.log.manager;
+
+import com.onec.log.converter.ConverterMetrics;
+import com.onec.log.converter.EventLogConverter;
+import com.onec.log.converter.EventPresentationMapper;
+import com.onec.log.manager.reader.EventLogReaderAdapter;
+import com.onec.log.core.EventLogExporterSettings;
+import com.onec.log.core.EventLogWriter;
+import com.onec.log.core.ExportContext;
+import com.onec.log.core.StorageType;
+import com.onec.log.core.exception.ConfigurationException;
+import com.onec.log.exporter.EventLogExporter;
+import com.onec.log.exporter.MdcContextManager;
+import com.onec.log.exporter.StorageDestinationResolver;
+import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.parser.reader.ParserMetrics;
+
+import java.io.File;
+import java.nio.file.Paths;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
+
+import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.SmartLifecycle;
+
+public class ExportersManager implements SmartLifecycle, AutoCloseable {
+
+    private static final Logger logger = LoggerFactory.getLogger(ExportersManager.class);
+
+    private static final int DEFAULT_MAX_CONCURRENT_EXPORTERS = 3;
+    private static final int SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 5;
+    private static final int SLEEP_CHECK_INTERVAL_MS = 200;
+
+    private final Configuration configuration;
+    private final StorageFactory storageFactory;
+    private final @Nullable EventLogConverter converter;
+    private final @Nullable EventPresentationMapper presentationMapper;
+    private final AtomicReference<@Nullable ManagerMetrics> metrics = new AtomicReference<>();
+    private final AtomicReference<@Nullable ExportMetrics> exportMetrics = new AtomicReference<>();
+    private final AtomicReference<io.micrometer.observation.@Nullable ObservationRegistry> observationRegistry = new AtomicReference<>();
+    private final AtomicReference<@Nullable ParserMetrics> parserMetrics = new AtomicReference<>();
+    private final AtomicReference<@Nullable ConverterMetrics> converterMetrics = new AtomicReference<>();
+    private final DynamicSemaphore exporterSemaphore;
+    private final List<ClstWatcher> clstWatchers = new CopyOnWriteArrayList<>();
+    private final Map<String, ClstWatcher> taggedWatchers = new ConcurrentHashMap<>();
+    private final Map<String, AtomicBoolean> runExporters = new ConcurrentHashMap<>();
+    private final Map<String, AtomicBoolean> sessionTokens = new ConcurrentHashMap<>();
+    private final Map<String, String> exporterDatabaseNames = new ConcurrentHashMap<>();
+    private final Map<String, String> exporterStorageIds = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> folderStorageIdSets = new ConcurrentHashMap<>();
+    private final Set<String> runningExporterKeys = ConcurrentHashMap.newKeySet();
+    private final Set<String> activeStorageBindings = ConcurrentHashMap.newKeySet();
+    private final Map<String, Set<String>> compositeKeyToBindings = new ConcurrentHashMap<>();
+    record PathPermit(AtomicInteger refCount, CompletableFuture<Boolean> acquired) {}
+    private final Map<String, PathPermit> pathPermits = new ConcurrentHashMap<>();
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final ReentrantLock watcherLock = new ReentrantLock();
+    private final ReentrantLock enabledLock = new ReentrantLock();
+    private final Condition enabledCondition = enabledLock.newCondition();
+    private final AtomicReference<@Nullable ExecutorService> executorService = new AtomicReference<>();
+
+    /**
+     * Legacy convenience constructor using the deprecated {@link DefaultStorageFactory} (ClickHouse/
+     * Elasticsearch only). Prefer {@link #ExportersManager(Configuration, StorageFactory)} with
+     * {@code com.onec.log.starter.DynamicStorageFactory} for full backend support and isolation/spill.
+     */
+    @SuppressWarnings("removal")
+    public ExportersManager(Configuration configuration) {
+        this(configuration, new DefaultStorageFactory(configuration), null, null, null);
+    }
+
+    public ExportersManager(Configuration configuration, StorageFactory storageFactory) {
+        this(configuration, storageFactory, null, null, null);
+    }
+
+    public ExportersManager(Configuration configuration, StorageFactory storageFactory,
+                            @Nullable EventLogConverter converter) {
+        this(configuration, storageFactory, converter, null, null);
+    }
+
+    public ExportersManager(Configuration configuration, StorageFactory storageFactory,
+                            @Nullable EventLogConverter converter, @Nullable ManagerMetrics metrics) {
+        this(configuration, storageFactory, converter, metrics, null);
+    }
+
+    /**
+     * Creates an exporters manager with all optional dependencies.
+     *
+     * @param configuration exporter configuration
+     * @param storageFactory factory for creating storage backends
+     * @param converter optional external event log converter
+     * @param metrics optional manager metrics
+     * @param presentationMapper optional shared presentation mapper to avoid redundant resource loading
+     */
+    public ExportersManager(Configuration configuration, StorageFactory storageFactory,
+                            @Nullable EventLogConverter converter, @Nullable ManagerMetrics metrics,
+                            @Nullable EventPresentationMapper presentationMapper) {
+        this.configuration = Objects.requireNonNull(configuration);
+        this.storageFactory = Objects.requireNonNull(storageFactory);
+        this.converter = converter;
+        this.metrics.set(metrics);
+        this.presentationMapper = presentationMapper;
+        int maxConcurrent = configuration.getMaxConcurrentExporters() > 0
+                ? configuration.getMaxConcurrentExporters()
+                : DEFAULT_MAX_CONCURRENT_EXPORTERS;
+        this.exporterSemaphore = new DynamicSemaphore(maxConcurrent);
+    }
+
+    public void setMetrics(@Nullable ManagerMetrics metrics) {
+        this.metrics.set(metrics);
+    }
+
+    /**
+     * Sets export metrics for event-level instrumentation (exported, lost, read counters).
+     *
+     * <p>Called once during bean creation in auto-configuration before the bean is published.
+     *
+     * @param exportMetrics export metrics instance, or null to disable
+     */
+    public void setExportMetrics(@Nullable ExportMetrics exportMetrics) {
+        this.exportMetrics.set(exportMetrics);
+    }
+
+    /**
+     * Sets the Micrometer {@link io.micrometer.observation.ObservationRegistry} for pipeline tracing
+     * (task 8.2.1); propagated to each {@link EventLogExporter}. {@code null} disables tracing.
+     */
+    public void setObservationRegistry(@Nullable io.micrometer.observation.ObservationRegistry registry) {
+        this.observationRegistry.set(registry);
+    }
+
+    /**
+     * Sets parser metrics for LGP/LGF instrumentation.
+     *
+     * <p>Called once during bean creation in auto-configuration before the bean is published.
+     *
+     * @param parserMetrics parser metrics instance, or null to disable
+     */
+    public void setParserMetrics(@Nullable ParserMetrics parserMetrics) {
+        this.parserMetrics.set(parserMetrics);
+    }
+
+    /**
+     * Sets converter metrics for AST→EventLogItem conversion instrumentation.
+     *
+     * <p>Called once during bean creation in auto-configuration before the bean is published.
+     *
+     * @param converterMetrics converter metrics instance, or null to disable
+     */
+    public void setConverterMetrics(@Nullable ConverterMetrics converterMetrics) {
+        this.converterMetrics.set(converterMetrics);
+    }
+
+    private void checkSettings() {
+        if (configuration.getWritingMaxDop() <= 0)
+            throw new ConfigurationException("WritingMaxDegreeOfParallelism cannot be <= 0");
+        if (configuration.getCollectedFactor() <= 0)
+            throw new ConfigurationException("CollectedFactor cannot be <= 0");
+    }
+
+    @Override
+    public void start() {
+        if (!running.compareAndSet(false, true)) {
+            return;
+        }
+
+        checkSettings();
+
+        this.executorService.set(Executors.newVirtualThreadPerTaskExecutor());
+
+        if (configuration.getClstFolders().isEmpty()) {
+            logger.warn("No cluster folders configured. Manager is running and awaiting folder additions via addClstFolder().");
+            return;
+        }
+
+        for (ClstFolder clstFolder : configuration.getClstFolders()) {
+            File dir = new File(clstFolder.getFolder());
+            if (!dir.exists()) {
+                logger.warn("Clst folder ({}) doesn't exist. Watcher for this folder will not be started.", clstFolder.getFolder());
+                continue;
+            }
+
+            ClstWatcher watcher = null;
+            try {
+                watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
+                watcher.getInfoBases().forEach((path, infoBase) ->
+                        startExporter(path, infoBase.name(), infoBase.dataBaseName()));
+                watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
+                watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+                clstWatchers.add(watcher);
+            } catch (Exception e) {
+                logger.error("Failed to start watcher for folder: {}", clstFolder.getFolder(), e);
+                closeWatcherSafely(watcher);
+            }
+        }
+    }
+
+    @Override
+    public void stop() {
+        if (!running.compareAndSet(true, false)) {
+            return;
+        }
+
+        logger.info("Initiating graceful shutdown of {} exporters", runExporters.size());
+
+        sessionTokens.values().forEach(st -> st.set(true));
+
+        runExporters.values().forEach(cts -> cts.set(true));
+
+        ExecutorService es = this.executorService.get();
+        if (es == null) {
+            return;
+        }
+        es.shutdown();
+        try {
+            if (!es.awaitTermination(configuration.getShutdownGracefulTimeoutSec(), TimeUnit.SECONDS)) {
+                logger.warn("Graceful shutdown timeout. Forcing shutdown.");
+                es.shutdownNow();
+
+                if (!es.awaitTermination(configuration.getShutdownForceTimeoutSec(), TimeUnit.SECONDS)) {
+                    logger.error("Executor did not terminate after force shutdown");
+                }
+            } else {
+                logger.info("All exporters completed gracefully");
+            }
+        } catch (InterruptedException _) {
+            logger.warn("Interrupted during shutdown. Forcing immediate termination.");
+            es.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+
+        for (ClstWatcher watcher : clstWatchers) {
+            closeWatcherSafely(watcher);
+        }
+        clstWatchers.clear();
+        taggedWatchers.clear();
+        runExporters.clear();
+        sessionTokens.clear();
+        exporterDatabaseNames.clear();
+        exporterStorageIds.clear();
+        folderStorageIdSets.clear();
+        runningExporterKeys.clear();
+        activeStorageBindings.clear();
+        compositeKeyToBindings.clear();
+        pathPermits.clear();
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running.get();
+    }
+
+    public int getActiveExportersCount() {
+        return runExporters.size();
+    }
+
+    public int getRunningExportersCount() {
+        return runningExporterKeys.size();
+    }
+
+    public int getMaxConcurrentExporters() {
+        return exporterSemaphore.getMaxPermits();
+    }
+
+    public Set<String> getActiveExporters() {
+        return Set.copyOf(runExporters.keySet());
+    }
+
+    /**
+     * Re-starts exporters for info bases known to existing watchers but no longer
+     * present in {@code runExporters}. Handles the case where an exporter exited
+     * its lifecycle loop due to a transient error.
+     *
+     * <p>Does not create new watchers. Duplicate prevention is handled by
+     * {@code putIfAbsent} in {@link #startSingleExporter}.
+     *
+     * @return number of exporters successfully restarted
+     */
+    public int reviveExporters() {
+        return reviveExporters(Set.of());
+    }
+
+    /**
+     * Re-starts exporters, skipping watchers associated with the given tags.
+     *
+     * <p>Tagged watchers are registered via {@link #addClstFolder(ClstFolder, List, String)}.
+     * Untagged watchers (e.g. from config-based startup) are always processed.
+     *
+     * @param excludedTags tags of watchers to skip during revival
+     * @return number of exporters successfully restarted
+     */
+    public int reviveExporters(Set<String> excludedTags) {
+        Objects.requireNonNull(excludedTags, "excludedTags must not be null");
+        if (!running.get()) {
+            return 0;
+        }
+
+        watcherLock.lock();
+        try {
+            Set<ClstWatcher> excludedWatchers = excludedTags.stream()
+                    .map(taggedWatchers::get)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+
+            int revived = 0;
+            for (ClstWatcher watcher : clstWatchers) {
+                if (excludedWatchers.contains(watcher)) {
+                    continue;
+                }
+
+                for (var entry : watcher.getInfoBases().entrySet()) {
+                    String path = entry.getKey();
+                    ClstWatcher.InfoBase infoBase = entry.getValue();
+
+                    Set<String> storageIds = folderStorageIdSets.entrySet().stream()
+                            .filter(e -> path.startsWith(e.getKey()))
+                            .map(Map.Entry::getValue)
+                            .findFirst()
+                            .orElse(null);
+
+                    List<String> storageIdList = (storageIds != null && !storageIds.isEmpty())
+                            ? List.copyOf(storageIds) : null;
+
+                    revived += startExporter(path, infoBase.name(), infoBase.dataBaseName(), storageIdList);
+                }
+            }
+            return revived;
+        } finally {
+            watcherLock.unlock();
+        }
+    }
+
+    /**
+     * Returns a snapshot of composite-key-to-database-name mappings.
+     *
+     * @return unmodifiable map of composite key to database name
+     */
+    public Map<String, String> getExporterDatabaseNames() {
+        return Map.copyOf(exporterDatabaseNames);
+    }
+
+    /**
+     * Returns the composite keys of exporters that have acquired the semaphore and are actively running.
+     * Exporters not in this set are waiting for a semaphore permit.
+     *
+     * @return unmodifiable set of running exporter composite keys
+     */
+    public Set<String> getRunningExporterKeys() {
+        return Set.copyOf(runningExporterKeys);
+    }
+
+    /**
+     * Returns a snapshot of composite-key-to-storage-ID mappings.
+     *
+     * @return unmodifiable map of composite key to storage ID
+     */
+    public Map<String, String> getExporterStorageIds() {
+        return Map.copyOf(exporterStorageIds);
+    }
+
+    /**
+     * Adds a cluster folder and starts monitoring for info bases.
+     *
+     * @param clstFolder the cluster folder to add
+     * @return number of exporters started for discovered info bases
+     * @throws IllegalStateException if the manager is not running
+     * @throws ConfigurationException if the folder does not exist
+     */
+    public int addClstFolder(ClstFolder clstFolder) {
+        return addClstFolder(clstFolder, (List<String>) null);
+    }
+
+    /**
+     * Adds a cluster folder and starts monitoring for info bases, binding to a specific storage.
+     *
+     * @param clstFolder the cluster folder to add
+     * @param storageId  the storage ID to bind exporters to, or null for default
+     * @return number of exporters started for discovered info bases
+     * @throws IllegalStateException if the manager is not running
+     * @throws ConfigurationException if the folder does not exist
+     */
+    public int addClstFolder(ClstFolder clstFolder, @Nullable String storageId) {
+        return addClstFolder(clstFolder, storageId != null ? List.of(storageId) : null);
+    }
+
+    /**
+     * Adds a cluster folder and starts monitoring for info bases, binding to multiple storages.
+     * Each (path, storageId) pair gets its own independent exporter with its own cursor.
+     *
+     * @param clstFolder the cluster folder to add
+     * @param storageIds the storage IDs to bind exporters to, or null for default
+     * @return number of exporters started for discovered info bases
+     * @throws IllegalStateException if the manager is not running
+     * @throws ConfigurationException if the folder does not exist
+     */
+    public int addClstFolder(ClstFolder clstFolder, @Nullable List<String> storageIds) {
+        return doAddClstFolder(clstFolder, storageIds, null);
+    }
+
+    /**
+     * Adds a cluster folder with a tag for lifecycle tracking.
+     *
+     * <p>The tag (typically a registration ID) allows targeted removal via
+     * {@link #removeClstFolder(String)}. If a watcher with the same tag already exists,
+     * it is removed first.
+     *
+     * @param clstFolder the cluster folder to add
+     * @param storageIds the storage IDs to bind exporters to, or null for default
+     * @param tag unique identifier for this watcher (e.g. registration ID)
+     * @return number of exporters started for discovered info bases
+     * @throws IllegalStateException if the manager is not running
+     * @throws ConfigurationException if the folder does not exist
+     */
+    public int addClstFolder(ClstFolder clstFolder, @Nullable List<String> storageIds, String tag) {
+        Objects.requireNonNull(tag, "tag must not be null");
+        if (!running.get()) {
+            throw new IllegalStateException("ExportersManager is not running");
+        }
+        removeClstFolder(tag);
+        return doAddClstFolder(clstFolder, storageIds, tag);
+    }
+
+    private int doAddClstFolder(ClstFolder clstFolder, @Nullable List<String> storageIds,
+                                @Nullable String tag) {
+        if (!running.get()) {
+            throw new IllegalStateException("ExportersManager is not running");
+        }
+
+        File dir = new File(clstFolder.getFolder());
+        if (!dir.exists()) {
+            throw new ConfigurationException("Cluster folder does not exist: " + clstFolder.getFolder());
+        }
+
+        if (storageIds != null && !storageIds.isEmpty()) {
+            folderStorageIdSets
+                    .computeIfAbsent(clstFolder.getFolder(), _ -> ConcurrentHashMap.newKeySet())
+                    .addAll(storageIds);
+        }
+
+        var started = new AtomicInteger();
+
+        ClstWatcher watcher = null;
+        watcherLock.lock();
+        try {
+            watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
+            watcher.getInfoBases().forEach((path, infoBase) -> {
+                int count = startExporter(path, infoBase.name(), infoBase.dataBaseName(), storageIds);
+                started.addAndGet(count);
+            });
+            watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
+            watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+            clstWatchers.add(watcher);
+            if (tag != null) {
+                taggedWatchers.put(tag, watcher);
+            }
+        } catch (ConfigurationException e) {
+            throw e;
+        } catch (Exception e) {
+            closeWatcherSafely(watcher);
+            throw new ConfigurationException("Failed to start watcher for folder: " + clstFolder.getFolder(), e);
+        } finally {
+            watcherLock.unlock();
+        }
+
+        return started.get();
+    }
+
+    /**
+     * Removes a previously tagged cluster folder watcher and stops its unique exporters.
+     *
+     * <p>Only stops exporters for info base paths not covered by any remaining watcher,
+     * so overlapping watchers are handled correctly.
+     *
+     * @param tag the tag used when the watcher was added
+     * @return number of exporters stopped
+     */
+    public int removeClstFolder(String tag) {
+        watcherLock.lock();
+        try {
+            ClstWatcher watcher = taggedWatchers.remove(tag);
+            if (watcher == null) {
+                return 0;
+            }
+
+            clstWatchers.remove(watcher);
+
+            Set<String> watcherPaths = watcher.getInfoBases().keySet();
+
+            Set<String> coveredByOthers = clstWatchers.stream()
+                    .flatMap(w -> w.getInfoBases().keySet().stream())
+                    .collect(Collectors.toSet());
+
+            int stopped = 0;
+            for (String path : watcherPaths) {
+                if (coveredByOthers.contains(path)) {
+                    continue;
+                }
+                List<String> keysToStop = runExporters.keySet().stream()
+                        .filter(key -> ExporterKey.path(key).equals(path))
+                        .toList();
+                keysToStop.forEach(this::stopSingleExporter);
+                stopped += keysToStop.size();
+            }
+
+            closeWatcherSafely(watcher);
+            logger.info("Removed tagged watcher '{}' for folder {}, stopped {} exporters",
+                    tag, watcher.getFolder(), stopped);
+            return stopped;
+        } finally {
+            watcherLock.unlock();
+        }
+    }
+
+    /**
+     * Adds a direct exporter for a specific info base path.
+     *
+     * @param path absolute path to the info base directory
+     * @param dataBaseName the database name for the exporter
+     * @return true if at least one exporter was started
+     * @throws IllegalStateException if the manager is not running
+     */
+    public boolean addDirectExporter(String path, String dataBaseName) {
+        return addDirectExporter(path, dataBaseName, (List<String>) null);
+    }
+
+    /**
+     * Adds a direct exporter for a specific info base path, binding to a specific storage.
+     *
+     * @param path absolute path to the info base directory
+     * @param dataBaseName the database name for the exporter
+     * @param storageId the storage ID to bind the exporter to, or null for default
+     * @return true if at least one exporter was started
+     * @throws IllegalStateException if the manager is not running
+     */
+    public boolean addDirectExporter(String path, String dataBaseName, @Nullable String storageId) {
+        return addDirectExporter(path, dataBaseName, storageId != null ? List.of(storageId) : null);
+    }
+
+    /**
+     * Adds a direct exporter for a specific info base path, binding to multiple storages.
+     * Each storageId gets its own independent exporter with its own cursor.
+     *
+     * @param path absolute path to the info base directory
+     * @param dataBaseName the database name for the exporter
+     * @param storageIds the storage IDs to bind the exporter to, or null for default
+     * @return true if at least one exporter was started
+     * @throws IllegalStateException if the manager is not running
+     */
+    public boolean addDirectExporter(String path, String dataBaseName, @Nullable List<String> storageIds) {
+        if (!running.get()) {
+            throw new IllegalStateException("ExportersManager is not running");
+        }
+        return startExporter(path, dataBaseName, dataBaseName, storageIds) > 0;
+    }
+
+    /**
+     * Stops an exporter by its key.
+     *
+     * <p>If the key is a composite key (contains separator), stops only that specific exporter.
+     * If the key is a plain path (no separator), stops ALL exporters for that path (backward compat).
+     *
+     * @param exporterKey the exporter key (composite key or plain path) to stop
+     * @return true if at least one exporter was found and stopped
+     */
+    public boolean stopExporterByKey(String exporterKey) {
+        if (ExporterKey.isComposite(exporterKey)) {
+            return stopSingleExporter(exporterKey);
+        }
+        List<String> keysToStop = runExporters.keySet().stream()
+                .filter(key -> ExporterKey.path(key).equals(exporterKey))
+                .toList();
+        if (keysToStop.isEmpty()) {
+            return false;
+        }
+        keysToStop.forEach(this::stopSingleExporter);
+        return true;
+    }
+
+    private boolean stopSingleExporter(String compositeKey) {
+        AtomicBoolean cts = runExporters.remove(compositeKey);
+        String databaseName = exporterDatabaseNames.remove(compositeKey);
+        exporterStorageIds.remove(compositeKey);
+        releaseBindings(compositeKey);
+        if (cts == null) {
+            return false;
+        }
+        AtomicBoolean st = sessionTokens.remove(compositeKey);
+        if (st != null) {
+            st.set(true);
+        }
+        cts.set(true);
+        unregisterExporterMetrics(databaseName);
+        logger.info("Exporter stopped by key: {}", compositeKey);
+        recordExporterStopped();
+        return true;
+    }
+
+    private void unregisterExporterMetrics(@Nullable String databaseName) {
+        if (databaseName == null) {
+            return;
+        }
+        ExportMetrics exportMetricsValue = exportMetrics.get();
+        if (exportMetricsValue != null) {
+            exportMetricsValue.unregisterExporter(databaseName);
+        }
+    }
+
+    private void onInfoBaseAdded(String path, String name, String dataBaseName) {
+        Set<String> storageIds = folderStorageIdSets.entrySet().stream()
+                .filter(e -> path.startsWith(e.getKey()))
+                .map(Map.Entry::getValue)
+                .findFirst()
+                .orElse(null);
+        if (storageIds != null && !storageIds.isEmpty()) {
+            startExporter(path, name, dataBaseName, List.copyOf(storageIds));
+        } else {
+            startExporter(path, name, dataBaseName);
+        }
+    }
+
+    private void onInfoBaseDeleted(String path, String name, String dataBaseName) {
+        List<String> keysToStop = runExporters.keySet().stream()
+                .filter(key -> ExporterKey.path(key).equals(path))
+                .toList();
+        keysToStop.forEach(key -> {
+            stopSingleExporter(key);
+            logger.info("Event log exporter for \"{}\" is stopped", name);
+        });
+    }
+
+    int startExporter(String path, String name, String dataBaseName) {
+        return startExporter(path, name, dataBaseName, (List<String>) null);
+    }
+
+    int startExporter(String path, String name, String dataBaseName, @Nullable String storageId) {
+        return startExporter(path, name, dataBaseName, storageId != null ? List.of(storageId) : null);
+    }
+
+    int startExporter(String path, String name, String dataBaseName, @Nullable List<String> storageIds) {
+        File logFolder = Paths.get(path, "1Cv8Log").toFile();
+        File lgfFile = new File(logFolder, "1Cv8.lgf");
+
+        if (!lgfFile.exists()) {
+            logger.info("Event log of \"{}\" is in \"new\" format, it won't be handled", name);
+            return 0;
+        }
+
+        if (!running.get()) {
+            return 0;
+        }
+
+        if (storageIds == null || storageIds.isEmpty()) {
+            return startSingleExporter(path, name, dataBaseName, null, logFolder) ? 1 : 0;
+        }
+
+        int started = 0;
+        for (String storageId : storageIds) {
+            if (startSingleExporter(path, name, dataBaseName, storageId, logFolder)) {
+                started++;
+            }
+        }
+        return started;
+    }
+
+    private boolean startSingleExporter(String path, String name, String dataBaseName,
+                                         @Nullable String storageId, File logFolder) {
+        String compositeKey = new ExporterKey(path, storageId).toKey();
+
+        String bindingKey = acquireBinding(storageId, dataBaseName);
+        if (bindingKey == null) {
+            return false;
+        }
+
+        AtomicBoolean cancellationToken = new AtomicBoolean(false);
+        AtomicBoolean existing = runExporters.putIfAbsent(compositeKey, cancellationToken);
+        if (existing != null) {
+            releaseBindingKey(bindingKey);
+            return false;
+        }
+
+        try {
+            ExecutorService es = this.executorService.get();
+            if (es == null) {
+                runExporters.remove(compositeKey, cancellationToken);
+                releaseBindingKey(bindingKey);
+                logger.warn("Cannot start exporter for {}: executor not initialized", compositeKey);
+                return false;
+            }
+            exporterDatabaseNames.put(compositeKey, dataBaseName);
+            if (storageId != null) {
+                exporterStorageIds.put(compositeKey, storageId);
+            }
+            if (!bindingKey.isEmpty()) {
+                compositeKeyToBindings.put(compositeKey, Set.of(bindingKey));
+            }
+            es.submit(() -> runExporterLoop(compositeKey, dataBaseName, logFolder, cancellationToken, storageId));
+            logger.info("Event log exporter for \"{}\" to \"{}\" is started (storageId: {})", name, dataBaseName, storageId);
+            recordExporterStarted();
+            return true;
+        } catch (Exception e) {
+            runExporters.remove(compositeKey, cancellationToken);
+            exporterDatabaseNames.remove(compositeKey);
+            exporterStorageIds.remove(compositeKey);
+            compositeKeyToBindings.remove(compositeKey);
+            releaseBindingKey(bindingKey);
+            if (e instanceof RejectedExecutionException) {
+                logger.warn("Cannot start exporter for {}: executor is shut down", compositeKey);
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Attempts to acquire a storage binding for conflict detection.
+     *
+     * @return the acquired binding key, empty string if no binding needed, or null if conflict detected
+     */
+    private @Nullable String acquireBinding(@Nullable String storageId, String dataBaseName) {
+        if (storageId == null) {
+            return "";
+        }
+        String key = storageId + ":" + dataBaseName;
+        if (!activeStorageBindings.add(key)) {
+            logger.warn("Conflict: database '{}' is already being exported to storage '{}'", dataBaseName, storageId);
+            return null;
+        }
+        return key;
+    }
+
+    private void releaseBindingKey(String bindingKey) {
+        if (!bindingKey.isEmpty()) {
+            activeStorageBindings.remove(bindingKey);
+        }
+    }
+
+    private void releaseBindings(String compositeKey) {
+        Set<String> bindings = compositeKeyToBindings.remove(compositeKey);
+        if (bindings != null) {
+            activeStorageBindings.removeAll(bindings);
+        }
+    }
+
+    private boolean acquirePathPermit(String path, AtomicBoolean shutdownToken) {
+        var isFirst = new AtomicBoolean(false);
+        PathPermit[] holder = {null};
+        pathPermits.compute(path, (_, existing) -> {
+            if (existing == null) {
+                isFirst.set(true);
+                var permit = new PathPermit(new AtomicInteger(1), new CompletableFuture<>());
+                holder[0] = permit;
+                return permit;
+            }
+            existing.refCount().incrementAndGet();
+            holder[0] = existing;
+            return existing;
+        });
+
+        if (!isFirst.get()) {
+            // Wait until the first thread actually acquires (or fails to acquire) the permit
+            Boolean success = holder[0].acquired().join();
+            if (!Boolean.TRUE.equals(success)) {
+                releasePathPermit(path);
+                return false;
+            }
+            return true;
+        }
+
+        boolean gotPermit = false;
+        try {
+            gotPermit = awaitSemaphorePermit(shutdownToken);
+        } finally {
+            holder[0].acquired().complete(gotPermit);
+        }
+        if (!gotPermit) {
+            pathPermits.compute(path, (_, permit) -> {
+                if (permit != null && permit.refCount().decrementAndGet() <= 0) return null;
+                return permit;
+            });
+            return false;
+        }
+        return true;
+    }
+
+    private void releasePathPermit(String path) {
+        pathPermits.compute(path, (_, permit) -> {
+            if (permit == null) return null;
+            if (permit.refCount().decrementAndGet() <= 0) {
+                exporterSemaphore.release();
+                return null;
+            }
+            return permit;
+        });
+    }
+
+    private boolean awaitSemaphorePermit(AtomicBoolean shutdownToken) {
+        try {
+            while (!shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
+                if (exporterSemaphore.tryAcquire(SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                    return true;
+                }
+            }
+        } catch (InterruptedException _) {
+            Thread.currentThread().interrupt();
+        }
+        return false;
+    }
+
+    private void runExporterLoop(String compositeKey, String dataBaseName, File logFolder,
+                                 AtomicBoolean shutdownToken, @Nullable String storageId) {
+        String path = ExporterKey.path(compositeKey);
+        if (!acquirePathPermit(path, shutdownToken)) {
+            releaseOwnership(compositeKey, shutdownToken);
+            return;
+        }
+
+        runningExporterKeys.add(compositeKey);
+
+        String exporterId = UUID.randomUUID().toString().substring(0, 8);
+        ExportContext baseContext = new ExportContext(
+                exporterId, dataBaseName, null, StorageType.PENDING);
+
+        MdcContextManager.runWithContext(baseContext, () ->
+                executeExporterLifecycle(compositeKey, dataBaseName, logFolder, shutdownToken, storageId, baseContext));
+    }
+
+    private void executeExporterLifecycle(String compositeKey, String dataBaseName, File logFolder,
+                                          AtomicBoolean shutdownToken, @Nullable String storageId,
+                                          ExportContext baseContext) {
+        String path = ExporterKey.path(compositeKey);
+        boolean permitHeld = true;
+        try {
+            while (!shutdownToken.get() && !Thread.currentThread().isInterrupted()
+                    && permitHeld && waitUntilEnabled(shutdownToken)) {
+
+                boolean sessionCancelled = runSessionWithErrorHandling(
+                        compositeKey, dataBaseName, logFolder, shutdownToken, baseContext, storageId);
+
+                if (sessionCancelled && !shutdownToken.get()) {
+                    if (!yieldAndReacquirePermitIfNeeded(compositeKey, path, dataBaseName, shutdownToken)) {
+                        permitHeld = false;
+                    } else {
+                        logger.info("Restarting exporter session for {} with updated configuration", dataBaseName);
+                    }
+                } else if (!shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
+                    sleepBeforeRetry(shutdownToken);
+                }
+            }
+        } finally {
+            runningExporterKeys.remove(compositeKey);
+            if (permitHeld) {
+                releasePathPermit(path);
+            }
+            releaseOwnership(compositeKey, shutdownToken);
+        }
+    }
+
+    private boolean runSessionWithErrorHandling(String compositeKey, String dataBaseName, File logFolder,
+                                                AtomicBoolean shutdownToken, ExportContext baseContext,
+                                                @Nullable String storageId) {
+        var sessionToken = new AtomicBoolean(false);
+        sessionTokens.put(compositeKey, sessionToken);
+        boolean sessionCancelled;
+        try {
+            String path = ExporterKey.path(compositeKey);
+            String storageQualifier = new ExporterKey(path, storageId).storageQualifier();
+            executeExporterSession(dataBaseName, logFolder, sessionToken, baseContext, storageId, storageQualifier);
+        } catch (CancellationException _) {
+            shutdownToken.set(true);
+        } catch (ConfigurationException e) {
+            logger.error("Configuration error for exporter {}: {}", dataBaseName, e.getMessage());
+            shutdownToken.set(true);
+            recordExporterError();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warn("EventLogExporter interrupted", e);
+        } catch (Exception ex) {
+            logger.error("Failed to execute EventLogExporter for database: {}", dataBaseName, ex);
+            recordExporterError();
+        } finally {
+            sessionCancelled = sessionToken.get();
+            sessionTokens.remove(compositeKey, sessionToken);
+        }
+        return sessionCancelled;
+    }
+
+    private boolean yieldAndReacquirePermitIfNeeded(String compositeKey, String path,
+                                                     String dataBaseName, AtomicBoolean shutdownToken) {
+        if (exporterSemaphore.availablePermits() >= 0) {
+            return true;
+        }
+        logger.info("Yielding permit for {} (concurrent limit reduced)", dataBaseName);
+        runningExporterKeys.remove(compositeKey);
+        releasePathPermit(path);
+        if (!acquirePathPermit(path, shutdownToken)) {
+            return false;
+        }
+        runningExporterKeys.add(compositeKey);
+        return true;
+    }
+
+    private void releaseOwnership(String compositeKey, AtomicBoolean shutdownToken) {
+        if (runExporters.remove(compositeKey, shutdownToken)) {
+            sessionTokens.remove(compositeKey);
+            exporterDatabaseNames.remove(compositeKey);
+            exporterStorageIds.remove(compositeKey);
+            releaseBindings(compositeKey);
+        }
+    }
+
+    private void executeExporterSession(String dataBaseName, File logFolder,
+                                        AtomicBoolean cancellationToken, ExportContext baseContext,
+                                        @Nullable String storageId,
+                                        @Nullable String storageQualifier) throws InterruptedException {
+        EventLogWriter storage = getStorage(dataBaseName, storageId, storageQualifier);
+        try {
+            runExporter(storage, dataBaseName, logFolder, cancellationToken, baseContext);
+        } catch (Exception e) {
+            closeStorageSafely(storage, dataBaseName);
+            throw e;
+        }
+    }
+
+    private void runExporter(EventLogWriter storage, String dataBaseName, File logFolder,
+                             AtomicBoolean cancellationToken, ExportContext baseContext) throws InterruptedException {
+        EventLogExporterSettings settings = createExporterSettings(logFolder);
+        ParserMetrics pm = this.parserMetrics.get();
+        ConverterMetrics cm = this.converterMetrics.get();
+        EventPresentationMapper mapper = this.presentationMapper;
+        com.onec.log.core.EventLogReaderFactory readerFactory =
+                (s, p) -> new EventLogReaderAdapter(s, p, converter, pm, cm, mapper);
+
+        String resolvedStorageType = StorageDestinationResolver.resolve(storage);
+        MdcContextManager.setStorageType(resolvedStorageType);
+
+        StorageType storageType = resolveStorageType(resolvedStorageType);
+        ExportContext sessionContext = new ExportContext(
+                baseContext.exporterId(), dataBaseName, null, storageType);
+
+        Logger exporterLogger = LoggerFactory.getLogger(EventLogExporter.class);
+        try (EventLogExporter exporter = new EventLogExporter(settings, storage,
+                storage instanceof com.onec.log.core.EventLogPositionReader positionReader ? positionReader : null,
+                readerFactory, exporterLogger, exportMetrics.get(), sessionContext)) {
+            exporter.setObservationRegistry(observationRegistry.get());
+            exporter.start(cancellationToken);
+        }
+    }
+
+    private static StorageType resolveStorageType(String resolvedStorageType) {
+        try {
+            return StorageType.fromString(resolvedStorageType);
+        } catch (IllegalArgumentException _) {
+            logger.warn("Unknown storage type '{}', defaulting to NONE", resolvedStorageType);
+            return StorageType.NONE;
+        }
+    }
+
+    private void closeStorageSafely(EventLogWriter storage, String dataBaseName) {
+        try {
+            storage.close();
+        } catch (Exception e) {
+            logger.warn("Failed to close storage for database: {}", dataBaseName, e);
+        }
+    }
+
+    private EventLogExporterSettings createExporterSettings(File logFolder) {
+        EventLogExporterSettings settings = new EventLogExporterSettings();
+        settings.setLogFolder(logFolder.getAbsolutePath());
+        settings.setCollectedFactor(configuration.getCollectedFactor());
+        settings.setLoadArchive(configuration.isLoadArchive());
+        settings.setPortion(configuration.getPortion());
+        settings.setReadingTimeout(configuration.getReadingTimeout());
+        settings.setTimeZone(ZoneId.of(configuration.getTimeZone() == null || configuration.getTimeZone().isEmpty()
+                ? ZoneId.systemDefault().getId() : configuration.getTimeZone()));
+        settings.setWritingMaxDop(configuration.getWritingMaxDop());
+        settings.setSkipEventsBeforeDate(configuration.getSkipEventsBeforeDate());
+        settings.setRetryAttempts(configuration.getRetryAttempts());
+        settings.setRetryBaseDelayMs(configuration.getRetryBaseDelayMs());
+        settings.setShutdownGracefulTimeoutSec(configuration.getShutdownGracefulTimeoutSec());
+        settings.setShutdownForceTimeoutSec(configuration.getShutdownForceTimeoutSec());
+        settings.setIdlePauseMs(configuration.getIdlePauseMs());
+        settings.setReferenceResolutionTimeoutSec(configuration.getReferenceResolutionTimeoutSec());
+        return settings;
+    }
+
+    private boolean waitUntilEnabled(AtomicBoolean shutdownToken) {
+        if (configuration.isEnabled()) {
+            return true;
+        }
+        logger.debug("Export is disabled, waiting for enabled flag");
+        enabledLock.lock();
+        try {
+            while (!configuration.isEnabled() && !shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
+                if (!enabledCondition.await(SLEEP_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                    logger.trace("Timed out waiting for enabled flag, rechecking...");
+                }
+            }
+        } catch (InterruptedException _) {
+            Thread.currentThread().interrupt();
+        } finally {
+            enabledLock.unlock();
+        }
+        return configuration.isEnabled() && !shutdownToken.get() && !Thread.currentThread().isInterrupted();
+    }
+
+    void signalEnabledChanged() {
+        enabledLock.lock();
+        try {
+            enabledCondition.signalAll();
+        } finally {
+            enabledLock.unlock();
+        }
+    }
+
+    private void sleepBeforeRetry(AtomicBoolean shutdownToken) {
+        try {
+            long remainingMs = TimeUnit.SECONDS.toMillis(configuration.getRestartDelaySec());
+            while (remainingMs > 0 && !shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
+                long sleepMs = Math.min(remainingMs, SLEEP_CHECK_INTERVAL_MS);
+                Thread.sleep(sleepMs);
+                remainingMs -= sleepMs;
+            }
+        } catch (InterruptedException _) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private EventLogWriter getStorage(String dataBaseName, @Nullable String storageId,
+                                      @Nullable String storageQualifier) {
+        return storageFactory.createStorage(dataBaseName, storageId, storageQualifier);
+    }
+
+    /**
+     * Applies configuration changes to running exporters.
+     *
+     * <p>Updates the dynamic semaphore permits if {@code maxConcurrentExporters} changed,
+     * then cancels all active sessions so they restart with updated settings.
+     * Sleeping exporters (between sessions) will pick up new settings on next iteration.
+     */
+    public void applyConfigurationChanges() {
+        if (!running.get()) {
+            logger.debug("Configuration changes ignored: manager is not running");
+            return;
+        }
+
+        int newMax = configuration.getMaxConcurrentExporters() > 0
+                ? configuration.getMaxConcurrentExporters()
+                : DEFAULT_MAX_CONCURRENT_EXPORTERS;
+        int oldMax = exporterSemaphore.getMaxPermits();
+        if (newMax != oldMax) {
+            exporterSemaphore.setMaxPermits(newMax);
+            logger.info("Updated maxConcurrentExporters: {} -> {}", oldMax, newMax);
+        }
+
+        signalEnabledChanged();
+
+        int cancelled = 0;
+        for (AtomicBoolean sessionToken : sessionTokens.values()) {
+            sessionToken.set(true);
+            cancelled++;
+        }
+
+        if (configuration.isEnabled()) {
+            logger.info("Configuration reload: {} active session(s) will restart with new settings", cancelled);
+        } else {
+            logger.info("Export disabled: {} active session(s) will pause after current batch", cancelled);
+        }
+
+        recordConfigReload();
+    }
+
+    @Override
+    public void close() {
+        stop();
+    }
+
+    private void recordExporterStarted() {
+        ManagerMetrics m = this.metrics.get();
+        if (m != null) {
+            m.recordExporterStarted();
+        }
+    }
+
+    private void recordExporterStopped() {
+        ManagerMetrics m = this.metrics.get();
+        if (m != null) {
+            m.recordExporterStopped();
+        }
+    }
+
+    private void recordExporterError() {
+        ManagerMetrics m = this.metrics.get();
+        if (m != null) {
+            m.recordExporterError();
+        }
+    }
+
+    private void recordConfigReload() {
+        ManagerMetrics m = this.metrics.get();
+        if (m != null) {
+            m.recordConfigReload();
+        }
+    }
+
+    private static void closeWatcherSafely(@Nullable ClstWatcher watcher) {
+        if (watcher == null) {
+            return;
+        }
+        try {
+            watcher.close();
+        } catch (Exception e) {
+            logger.warn("Failed to close watcher", e);
+        }
+    }
+
+    /**
+     * Semaphore subclass that supports dynamic permit adjustment.
+     * Exposes {@link Semaphore#reducePermits(int)} (which is protected in {@link java.util.concurrent.Semaphore})
+     * and tracks the configured maximum.
+     */
+    static final class DynamicSemaphore extends Semaphore {
+
+        private final ReentrantLock permitsLock = new ReentrantLock();
+        private int maxPermits;
+
+        DynamicSemaphore(int permits) {
+            super(permits);
+            this.maxPermits = permits;
+        }
+
+        void setMaxPermits(int newMax) {
+            permitsLock.lock();
+            try {
+                int delta = newMax - this.maxPermits;
+                this.maxPermits = newMax;
+                if (delta > 0) {
+                    release(delta);
+                } else if (delta < 0) {
+                    reducePermits(-delta);
+                }
+            } finally {
+                permitsLock.unlock();
+            }
+        }
+
+        int getMaxPermits() {
+            permitsLock.lock();
+            try {
+                return maxPermits;
+            } finally {
+                permitsLock.unlock();
+            }
+        }
+    }
+}

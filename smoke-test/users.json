@@ -1,0 +1,6 @@
+[ {
+  "username" : "admin",
+  "password" : "$2a$10$jwYsDfM0AyfZlbR8/xMZ4O6S0Sa5tGTmv/zmcZ7nElu0n52mk6.RK",
+  "role" : "ADMIN",
+  "enabled" : true
+} ]

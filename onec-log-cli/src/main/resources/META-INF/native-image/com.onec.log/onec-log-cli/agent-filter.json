@@ -1,0 +1,43 @@
+{
+  "rules": [
+    {
+      "excludeClasses": "sun.**"
+    },
+    {
+      "excludeClasses": "jdk.**"
+    },
+    {
+      "excludeClasses": "java.lang.invoke.**"
+    },
+    {
+      "excludeClasses": "org.springframework.aot.**"
+    },
+    {
+      "includeClasses": "com.onec.log.**"
+    },
+    {
+      "includeClasses": "com.fasterxml.jackson.**"
+    },
+    {
+      "includeClasses": "com.clickhouse.**"
+    },
+    {
+      "includeClasses": "com.zaxxer.hikari.**"
+    },
+    {
+      "includeClasses": "co.elastic.clients.**"
+    },
+    {
+      "includeClasses": "com.github.benmanes.caffeine.**"
+    },
+    {
+      "includeClasses": "ch.qos.logback.**"
+    },
+    {
+      "includeClasses": "org.apache.http.**"
+    },
+    {
+      "includeClasses": "picocli.**"
+    }
+  ]
+}

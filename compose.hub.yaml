@@ -1,0 +1,49 @@
+# Быстрый старт на готовом образе из Docker Hub — без сборки из исходников.
+#
+#   docker compose -f compose.hub.yaml up -d
+#
+# Файл НЕ подхватывается автоматически (авто-мерж есть только у compose.override.yaml),
+# поэтому флаг -f обязателен во всех командах.
+#
+# Linux: каталог ./config монтируется bind-mount'ом и наследует владельца хоста,
+# а внутри контейнера процесс работает под uid 1001 — выдайте права один раз:
+#   mkdir -p config && sudo chown 1001:1001 config
+# На Docker Desktop (macOS/Windows) это не требуется.
+
+services:
+  1cexporter:
+    image: nabi911/onec-log-server:latest
+    # Для воспроизводимости закрепите версию, например:
+    #   image: nabi911/onec-log-server:2.6.0
+    # Образ собран только под linux/amd64 — на arm64 (Apple Silicon) платформу
+    # необходимо указать явно, иначе compose упадёт на манифесте.
+    platform: linux/amd64
+    # EXPOSE в образе ничего не публикует — проброс порта нужен всегда.
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config:/config
+    environment:
+      # Все записываемые файлы выносим на том. Без этого конфигурация остаётся
+      # в writable-слое контейнера и теряется при `down` или смене тега.
+      # На тегах <= 2.5.0 без тома приложение вообще не стартует
+      # (/app принадлежит root); с 2.6.0 стартует, но конфигурация эфемерна.
+      ONEC_LOG_SECURITY_USERS_FILE: /config/users.json
+      ONEC_LOG_SERVER_STORAGES_FILE: /config/storages.json
+      ONEC_LOG_SERVER_CONFIG_FILE: /config/config.json
+      ONEC_LOG_SERVER_EXPORTERS_FILE: /config/exporters.json
+      # Иначе spill-буфер пишется в системный temp и теряется при рестарте
+      # (spill включён по умолчанию).
+      ONEC_LOG_SPILL_DIRECTORY: /config/spill
+      # ВНИМАНИЕ: JAVA_OPTS/JAVA_HEAP_OPTS в этом образе НЕ работают — ENTRYPOINT
+      # задан в exec-форме, без шелла. JVM настраивается через JAVA_TOOL_OPTIONS:
+      # JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m"
+    healthcheck:
+      # В образе нет curl и wget, а /bin/sh — это dash, где нет /dev/tcp.
+      # Поэтому форма CMD (не CMD-SHELL) с явным вызовом bash.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /actuator/health HTTP/1.0\r\n\r\n' >&3; grep -q '\"status\":\"UP\"' <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped

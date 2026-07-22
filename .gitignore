@@ -1,0 +1,101 @@
+# Maven
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/resources/**/target/
+!**/src/test/resources/**/target/
+
+# Java
+*.class
+*.log
+*.ctxt
+.mtj.tmp/
+*.jar
+*.war
+*.nar
+*.ear
+*.zip
+*.tar.gz
+*.rar
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+
+# VS Code
+.vscode/
+.factorypath
+.classpath
+.project
+.settings/
+
+# SonarQube
+.sonar/
+.scannerwork/
+
+# Eclipse
+.metadata
+.recommenders
+
+# NetBeans
+nbproject/private/
+build/
+nbbuild/
+dist/
+nbdist/
+.nb-gradle/
+
+# OS Specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+logs/
+*.log
+!**/native-image/com.onec.log/
+!**/native-image/com.onec.log/**
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Spring Boot
+help.md
+
+#Node
+node_modules/
+
+# Environment files
+.env
+dev/.env
+
+# Local Configuration (Secrets)
+.gemini/settings.json
+.kilocode/mcp.json
+.kilo/
+.pi/
+.mcp.json
+QWEN.md
+test.txt
+onec-log-server/users.json
+storages.json
+.storages.key
+
+# Playwright MCP
+.playwright-mcp/
+
+# semantic-release fallback files
+.release-version
+.release-notes.md
+
+# GitHub publishing (ci/github-snapshot.sh, ci/github-release.sh)
+snapshot.env
+notes.github.md
+SHA256SUMS
+SHA256SUMS.sig

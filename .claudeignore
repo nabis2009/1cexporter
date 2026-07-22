@@ -1,0 +1,66 @@
+# ===========================================
+# Claude Code - игнорируемые файлы и папки
+# Исключают шум из контекста для экономии токенов
+# ===========================================
+
+# --- Build artifacts ---
+**/target/
+build/
+
+# --- Dependencies ---
+node_modules/
+package-lock.json
+
+# --- Git internals ---
+.git/
+
+# --- IDE & Editor ---
+.idea/
+.vscode/
+*.iml
+.factorypath
+.classpath
+.project
+.settings/
+
+# --- OS files ---
+**/.DS_Store
+
+# --- Maven wrapper (не нужен в контексте) ---
+.mvn/
+
+# --- Encrypted design files (нечитаемы без MCP Pencil) ---
+**/*.pen
+
+# --- CI/CD (редко нужны в контексте разработки) ---
+Dockerfile.ci-release
+Dockerfile.native-linux
+
+# --- Other AI tools configs ---
+.kilocode/
+.gemini/
+GEMINI.md
+AGENTS.md
+
+# --- Documentation archives (завершённые задачи) ---
+docs/refactoring/archive/
+docs/refactoring/PHASES/
+docs/refactoring/EXECUTIVE_SUMMARY_v8.11.md
+docs/refactoring/METRICS.md
+conductor/archive/
+
+# --- Native Image metadata (генерируемые файлы) ---
+**/META-INF/native-image/
+
+# --- Test data & reports ---
+**/e2e-temp-*/
+**/surefire-reports/
+**/failsafe-reports/
+**/site/jacoco/
+
+# --- GraalVM tracing agent output ---
+**/native-image-config/
+
+# --- Release configs (semantic-release) ---
+.releaserc.yml
+commitlint.config.js

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Профиль', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/settings.css}">
+    <link rel="stylesheet" th:href="@{/css/pages/user.css}">
+</th:block>
+<section id="content" class="user-page">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Профиль</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Управление учётной записью</p>
+        </div>
+    </div>
+
+    <!-- Alert placeholder -->
+    <div id="alertPlaceholder"></div>
+
+    <div class="user-sections" id="userSections" style="visibility:hidden">
+
+        <!-- ===== Смена учётных данных ===== -->
+        <div class="card">
+            <div class="settings-card-header">
+                <h3 class="settings-card-header__title font-mono">Учётные данные</h3>
+                <p class="settings-card-header__desc text-muted">Изменение логина и пароля для входа в систему</p>
+            </div>
+            <div class="settings-card-body">
+                <div class="form-group">
+                    <label class="form-label" for="currentUsername">Текущий логин</label>
+                    <input class="input" type="text" id="currentUsername" disabled>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="username">Новый логин</label>
+                    <input class="input" type="text" id="username" placeholder="Оставьте пустым, чтобы не менять" autocomplete="off">
+                </div>
+                <div class="separator"></div>
+                <div class="form-group">
+                    <label class="form-label" for="currentPassword">Текущий пароль <span class="text-error">*</span></label>
+                    <input class="input" type="password" id="currentPassword" autocomplete="off">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="newPassword">Новый пароль</label>
+                    <input class="input" type="password" id="newPassword" placeholder="Оставьте пустым, чтобы не менять" autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="confirmPassword">Подтверждение пароля</label>
+                    <input class="input" type="password" id="confirmPassword" autocomplete="new-password">
+                </div>
+            </div>
+        </div>
+
+        <div class="user-actions">
+            <button class="btn btn-primary" id="btnSave" type="button">Сохранить</button>
+        </div>
+
+    </div>
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/user.js}"></script>
+</th:block>
+</body>
+</html>

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Include xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!--
+    Windows Service management via NSSM (Non-Sucking Service Manager).
+    nssm.exe is in [INSTALLDIR]\app\ (via jpackage input directory).
+    All CAs are deferred (elevated), Type 34 (Directory + ExeCommand).
+    NSSM resolves relative 1cexporter.exe via GetFullPathName + CWD=[INSTALLDIR].
+  -->
+
+  <!-- Stop any pre-existing service (ignore if not found) -->
+  <CustomAction Id="CA_StopExisting"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe stop 1CExporter"
+                Execute="deferred" Impersonate="no" Return="ignore" />
+
+  <!-- Remove any pre-existing service (ignore if not found) -->
+  <CustomAction Id="CA_RemoveExisting"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe remove 1CExporter confirm"
+                Execute="deferred" Impersonate="no" Return="ignore" />
+
+  <!-- Register service -->
+  <CustomAction Id="CA_InstallService"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe install 1CExporter 1cexporter.exe"
+                Execute="deferred" Impersonate="no" Return="check" />
+
+  <!-- Configure display name -->
+  <CustomAction Id="CA_SetDisplayName"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe set 1CExporter DisplayName &quot;1C Enterprise Event Log Exporter&quot;"
+                Execute="deferred" Impersonate="no" Return="check" />
+
+  <!-- Configure description -->
+  <CustomAction Id="CA_SetDescription"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe set 1CExporter Description &quot;1C Enterprise Event Log Exporter Service&quot;"
+                Execute="deferred" Impersonate="no" Return="check" />
+
+  <!-- Auto-start on boot -->
+  <CustomAction Id="CA_SetAutoStart"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe set 1CExporter Start SERVICE_AUTO_START"
+                Execute="deferred" Impersonate="no" Return="check" />
+
+  <!-- Start the service -->
+  <CustomAction Id="CA_StartService"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe start 1CExporter"
+                Execute="deferred" Impersonate="no" Return="ignore" />
+
+  <!-- Stop service before file removal -->
+  <CustomAction Id="CA_StopService"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe stop 1CExporter"
+                Execute="deferred" Impersonate="no" Return="ignore" />
+
+  <!-- Remove service registration -->
+  <CustomAction Id="CA_RemoveService"
+                Directory="INSTALLDIR"
+                ExeCommand="app\nssm.exe remove 1CExporter confirm"
+                Execute="deferred" Impersonate="no" Return="ignore" />
+
+  <InstallExecuteSequence>
+    <Custom Action="CA_StopExisting" After="InstallFiles">NOT REMOVE</Custom>
+    <Custom Action="CA_RemoveExisting" After="CA_StopExisting">NOT REMOVE</Custom>
+    <Custom Action="CA_InstallService" After="CA_RemoveExisting">NOT REMOVE</Custom>
+    <Custom Action="CA_SetDisplayName" After="CA_InstallService">NOT REMOVE</Custom>
+    <Custom Action="CA_SetDescription" After="CA_SetDisplayName">NOT REMOVE</Custom>
+    <Custom Action="CA_SetAutoStart" After="CA_SetDescription">NOT REMOVE</Custom>
+    <Custom Action="CA_StartService" After="CA_SetAutoStart">NOT REMOVE</Custom>
+    <Custom Action="CA_StopService" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    <Custom Action="CA_RemoveService" After="CA_StopService">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+  </InstallExecuteSequence>
+
+</Include>

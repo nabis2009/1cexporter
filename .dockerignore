@@ -1,0 +1,9 @@
+.git
+.m2
+**/target
+node_modules
+*.jar
+!app.jar
+*.pen
+.idea
+*.iml

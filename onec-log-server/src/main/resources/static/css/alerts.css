@@ -1,0 +1,73 @@
+/*
+ * Alert / notification component.
+ * Adaptive Multi-Density design system.
+ */
+
+.alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: var(--density-pad-cell);
+  border-radius: var(--radius-m);
+  font-size: var(--density-font);
+  margin-bottom: var(--density-gap);
+  border: 1px solid transparent;
+}
+
+.alert--success {
+  background-color: var(--color-success-bg);
+  border-color: var(--color-success-border);
+  color: var(--color-success);
+}
+
+.alert--error {
+  background-color: var(--color-error-bg);
+  border-color: var(--color-error-border);
+  color: var(--color-error);
+}
+
+.alert--warning {
+  background-color: var(--color-warning-bg);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.alert--info {
+  background-color: var(--color-info-bg);
+  border-color: var(--color-info-border);
+  color: var(--color-info);
+}
+
+.alert__icon {
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+[data-density="compact"] .alert__icon {
+  font-size: 16px;
+}
+
+.alert__text {
+  flex: 1;
+  line-height: 1.4;
+}
+
+.alert__close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  opacity: 0.7;
+  transition: opacity 0.15s;
+  background: none;
+  border: none;
+  color: inherit;
+}
+
+.alert__close:hover {
+  opacity: 1;
+}

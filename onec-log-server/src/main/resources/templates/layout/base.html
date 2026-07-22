@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:fragment="layout(title, headExtra, content, scripts)">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title th:text="${title} + ' — 1C Exporter'">1C Exporter</title>
+    <link rel="icon" href="data:,">
+
+    <!-- Google Fonts: Material Symbols Sharp (icons) -->
+    <link rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Sharp:opsz,wght,FILL,GRAD@24,100,0,0&display=swap">
+
+    <!-- Design-system CSS -->
+    <link rel="stylesheet" th:href="@{/css/variables.css}">
+    <link rel="stylesheet" th:href="@{/css/reset.css}">
+    <link rel="stylesheet" th:href="@{/css/typography.css}">
+    <link rel="stylesheet" th:href="@{/css/layout.css}">
+    <link rel="stylesheet" th:href="@{/css/components.css}">
+    <link rel="stylesheet" th:href="@{/css/alerts.css}">
+    <link rel="stylesheet" th:href="@{/css/dialogs.css}">
+
+    <!-- per-page CSS -->
+    <th:block th:replace="${headExtra}" />
+
+    <!-- Theme manager: loaded in <head> to apply before first paint -->
+    <script th:src="@{/js/theme.js}"></script>
+</head>
+<body>
+    <script>window.ThemeManager.init();</script>
+    <script th:src="@{/js/utils.js}" defer></script>
+    <script th:src="@{/js/dialogs.js}" defer></script>
+    <div class="app-layout">
+        <aside class="sidebar"
+               th:replace="~{fragments/sidebar :: sidebar(activePage=${activePage})}">
+        </aside>
+
+        <main class="main-content">
+            <th:block th:replace="${content}" />
+        </main>
+    </div>
+
+    <!-- per-page scripts -->
+    <th:block th:replace="${scripts}" />
+</body>
+</html>

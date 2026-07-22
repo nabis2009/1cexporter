@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<!--
+  Page header fragment.
+  Usage:
+    th:replace="~{fragments/page-header :: page-header(title='Дашборд', subtitle='Обзор системы')}"
+    th:replace="~{fragments/page-header :: page-header(title='Хранилища', subtitle='Управление хранилищами', actionText='Добавить', actionHref='/storages/new')}"
+-->
+<div th:fragment="page-header(title, subtitle, actionText, actionHref)" class="page-header">
+    <div class="page-header__text">
+        <h2 class="page-header__title" th:text="${title}">Title</h2>
+        <p class="page-header__subtitle text-muted" th:if="${subtitle}" th:text="${subtitle}">Subtitle</p>
+    </div>
+    <a th:if="${actionText}" th:href="${actionHref}" class="btn btn-primary"
+       th:text="${actionText}">Action</a>
+</div>
+</html>

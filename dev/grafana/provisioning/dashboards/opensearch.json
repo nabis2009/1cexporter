@@ -1,0 +1,111 @@
+{
+  "uid": "1c-opensearch",
+  "title": "1C Event Log - OpenSearch",
+  "tags": ["1c", "opensearch"],
+  "timezone": "browser",
+  "time": { "from": "now-90d", "to": "now" },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "database",
+        "type": "query",
+        "label": "Database",
+        "datasource": { "uid": "ds-opensearch", "type": "elasticsearch" },
+        "query": "{\"find\": \"terms\", \"field\": \"_index\"}",
+        "regex": "/^(.+)-(\\d{6})$/",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": false,
+        "allValue": "*",
+        "sort": 1
+      },
+      {
+        "name": "severity",
+        "type": "custom",
+        "label": "Severity",
+        "current": { "text": "All", "value": "$__all" },
+        "options": [
+          { "text": "All", "value": "$__all", "selected": true },
+          { "text": "Error", "value": "Error", "selected": false },
+          { "text": "Warning", "value": "Warning", "selected": false },
+          { "text": "Information", "value": "Information", "selected": false },
+          { "text": "Note", "value": "Note", "selected": false }
+        ],
+        "query": "Error,Warning,Information,Note",
+        "includeAll": true,
+        "allValue": "*"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events over time",
+      "type": "barchart",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "uid": "ds-opensearch", "type": "elasticsearch" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-opensearch", "type": "elasticsearch" },
+          "query": "_index:$database-* AND severity:$severity",
+          "metrics": [{ "id": "1", "type": "count" }],
+          "bucketAggs": [
+            { "id": "2", "type": "date_histogram", "field": "dateTime", "settings": { "interval": "auto" } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Event Log",
+      "type": "table",
+      "gridPos": { "h": 18, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "uid": "ds-opensearch", "type": "elasticsearch" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-opensearch", "type": "elasticsearch" },
+          "query": "_index:$database-* AND severity:$severity",
+          "metrics": [{ "id": "1", "type": "raw_data", "settings": { "size": "500" } }],
+          "bucketAggs": []
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "_id": true, "_type": true, "endPosition": true, "lgfEndPosition": true,
+              "fileName": true, "id": true, "metadataUuid": true, "userUuid": true,
+              "mainPort": true, "addPort": true, "transactionNumber": true,
+              "transactionDateTime": true, "transactionStatus": true
+            },
+            "indexByName": {
+              "dateTime": 0, "severity": 1, "event": 2, "user": 3, "computer": 4,
+              "application": 5, "metadata": 6, "comment": 7, "data": 8,
+              "dataPresentation": 9, "server": 10, "session": 11, "connection": 12, "_index": 13
+            },
+            "renameByName": {
+              "dateTime": "DateTime", "severity": "Severity", "event": "Event",
+              "user": "User", "computer": "Computer", "application": "Application",
+              "metadata": "Metadata", "comment": "Comment", "data": "Data",
+              "dataPresentation": "Presentation", "server": "Server",
+              "session": "Session", "connection": "Connection", "_index": "Index"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Comment" }, "properties": [{ "id": "custom.width", "value": 300 }] },
+          { "matcher": { "id": "byName", "options": "DateTime" }, "properties": [{ "id": "custom.width", "value": 160 }] }
+        ]
+      },
+      "options": { "showHeader": true }
+    }
+  ],
+  "schemaVersion": 39
+}

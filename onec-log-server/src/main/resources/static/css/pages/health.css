@@ -1,0 +1,74 @@
+/*
+ * Health Check page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+.health-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Application info grid --- */
+
+.health-app-grid {
+  display: grid;
+  grid-template-columns: var(--density-cols-health);
+  gap: var(--density-gap);
+}
+
+.health-app-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.health-app-field__label {
+  font-size: var(--density-font-xs);
+  font-weight: 500;
+  color: var(--foreground-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.health-app-field__value {
+  font-size: var(--density-font);
+  color: var(--foreground);
+  font-family: var(--font-primary);
+}
+
+/* --- Exporter health table --- */
+
+#exporterHealthTable .badge {
+  font-size: var(--density-font-xs);
+}
+
+/* --- Prometheus metrics grid --- */
+
+.prom-metrics-grid {
+  display: grid;
+  grid-template-columns: var(--density-cols-health);
+  gap: var(--density-gap);
+}
+
+.prom-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--density-pad-card);
+  background-color: var(--background-alt);
+  border-radius: var(--radius-m);
+}
+
+.prom-metric-card__label {
+  font-size: var(--density-font-xs);
+  color: var(--foreground-muted);
+}
+
+.prom-metric-card__value {
+  font-size: var(--density-metric-val);
+  font-weight: 700;
+  color: var(--foreground);
+  font-family: var(--font-primary);
+  line-height: 1;
+}

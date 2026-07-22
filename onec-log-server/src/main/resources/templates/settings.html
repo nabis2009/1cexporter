@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Настройки', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/settings.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Настройки</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Конфигурация</p>
+        </div>
+    </div>
+
+    <!-- Alert placeholder -->
+    <div id="alertPlaceholder"></div>
+
+    <div class="settings-sections" id="settingsSections" style="visibility:hidden">
+
+        <!-- ===== Общие настройки ===== -->
+        <div class="card">
+            <div class="settings-card-header">
+                <h3 class="settings-card-header__title font-mono">Общие настройки</h3>
+                <p class="settings-card-header__desc text-muted">Основные параметры экспорта</p>
+            </div>
+            <div class="settings-card-body">
+                <div class="form-group">
+                    <label class="form-label" for="portion">Размер порции (portion)</label>
+                    <input class="input" type="number" id="portion" name="portion" min="1" value="1000">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="writingMaxDop">Макс. потоков записи (writingMaxDop)</label>
+                    <input class="input" type="number" id="writingMaxDop" name="writingMaxDop" min="1" value="2">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="collectedFactor">Фактор буфера (collectedFactor)</label>
+                    <input class="input" type="number" id="collectedFactor" name="collectedFactor" min="1" value="2">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="readingTimeout">Таймаут чтения, сек (readingTimeout)</label>
+                    <input class="input" type="number" id="readingTimeout" name="readingTimeout" min="1" value="5">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="maxConcurrentExporters">Макс. параллельно читаемых инфобаз (maxConcurrentExporters)</label>
+                    <span class="form-hint">Сколько инфобаз одновременно читают журнал регистрации. Каждая пишет во все привязанные хранилища параллельно.</span>
+                    <input class="input" type="number" id="maxConcurrentExporters" name="maxConcurrentExporters" min="1" max="1000" value="3">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="idlePauseMs">Пауза при простое, мс (idlePauseMs)</label>
+                    <span class="form-hint">Задержка между проверками новых событий при отсутствии данных. Влияет на нагрузку CPU в режиме ожидания.</span>
+                    <input class="input" type="number" id="idlePauseMs" name="idlePauseMs" min="20" max="60000" value="500">
+                </div>
+            </div>
+        </div>
+        <div class="settings-section-actions">
+            <button class="btn btn-primary btn-save" type="button">Сохранить</button>
+        </div>
+
+        <!-- ===== Режим работы ===== -->
+        <div class="card">
+            <div class="settings-card-header">
+                <h3 class="settings-card-header__title font-mono">Режим работы</h3>
+                <p class="settings-card-header__desc text-muted">Переключатели режимов</p>
+            </div>
+            <div class="settings-card-body settings-card-body--switches">
+                <div class="switch-row">
+                    <div class="switch-row__info">
+                        <span class="switch-row__label">Экспорт включён</span>
+                        <span class="switch-row__desc text-muted">Глобальный флаг экспорта (onec.log.enabled)</span>
+                    </div>
+                    <div class="switch-row__control">
+                        <label class="switch">
+                            <input type="checkbox" id="enabled" checked>
+                            <span class="switch__slider"></span>
+                        </label>
+                        <span class="switch__status" id="enabledStatus">Включён</span>
+                    </div>
+                </div>
+                <div class="switch-row">
+                    <div class="switch-row__info">
+                        <span class="switch-row__label">Режим архива</span>
+                        <span class="switch-row__desc text-muted">Читать все записи (loadArchive)</span>
+                    </div>
+                    <div class="switch-row__control">
+                        <label class="switch">
+                            <input type="checkbox" id="loadArchive">
+                            <span class="switch__slider"></span>
+                        </label>
+                        <span class="switch__status" id="loadArchiveStatus">Выключен</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="settings-section-actions">
+            <button class="btn btn-primary btn-save" type="button">Сохранить</button>
+        </div>
+
+        <!-- ===== Spill Buffer ===== -->
+        <div class="card">
+            <div class="settings-card-header">
+                <h3 class="settings-card-header__title font-mono">Spill Buffer</h3>
+                <p class="settings-card-header__desc text-muted">Буфер на диске для отложенной записи при недоступности хранилищ</p>
+            </div>
+            <div class="settings-card-body">
+                <div class="form-group">
+                    <label class="form-label">Директория</label>
+                    <input class="input" type="text" id="spillDirectory" readonly disabled>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="spillMaxSizeMb">Макс. размер буфера (MB)</label>
+                    <span class="form-hint">При превышении лимита новые события будут потеряны до освобождения места</span>
+                    <input class="input" type="number" id="spillMaxSizeMb" name="spillMaxSizeMb" min="1" max="102400" value="1024">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Интервал воспроизведения (сек)</label>
+                    <input class="input" type="number" id="spillReplayInterval" readonly disabled>
+                </div>
+            </div>
+        </div>
+        <div class="settings-section-actions">
+            <button class="btn btn-primary btn-save" type="button">Сохранить</button>
+        </div>
+
+        <!-- ===== Логирование ===== -->
+        <div class="card">
+            <div class="settings-card-header">
+                <h3 class="settings-card-header__title font-mono">Логирование</h3>
+                <p class="settings-card-header__desc text-muted">Запись в файл и уровни логирования для модулей приложения</p>
+            </div>
+            <div class="settings-card-body">
+                <div class="switch-row">
+                    <div class="switch-row__info">
+                        <span class="switch-row__label">Запись в файл</span>
+                        <span class="switch-row__desc text-muted">Сохранять логи приложения в файлы с ротацией</span>
+                    </div>
+                    <div class="switch-row__control">
+                        <label class="switch">
+                            <input type="checkbox" id="logFileEnabled">
+                            <span class="switch__slider"></span>
+                        </label>
+                        <span class="switch__status" id="logFileEnabledStatus">Выключен</span>
+                    </div>
+                </div>
+                <div id="logFileSettings" class="log-file-settings">
+                    <div class="log-settings-row">
+                        <div class="form-group" style="flex:1">
+                            <label class="form-label" for="logPath">Папка хранения логов</label>
+                            <input class="input" type="text" id="logPath" value="/var/log/1cexporter">
+                        </div>
+                        <div class="form-group" style="width:200px">
+                            <label class="form-label" for="logRetention">Время хранения</label>
+                            <select class="select" id="logRetention">
+                                <option value="7">7 дней</option>
+                                <option value="14">14 дней</option>
+                                <option value="30" selected>30 дней</option>
+                                <option value="90">90 дней</option>
+                            </select>
+                        </div>
+                        <div class="form-group" style="width:200px">
+                            <label class="form-label" for="logMaxFileSize">Макс. размер файла (MB)</label>
+                            <input class="input" type="number" id="logMaxFileSize" min="1" max="10240" value="100" placeholder="100">
+                        </div>
+                    </div>
+                </div>
+                <div class="separator"></div>
+
+                <div class="log-level-row">
+                    <div class="log-level-row__info">
+                        <span class="log-level-row__pkg font-mono">com.onec.log</span>
+                        <span class="log-level-row__desc text-muted text-xs">Корневой пакет приложения</span>
+                    </div>
+                    <select class="select log-level-select" data-logger="com.onec.log">
+                        <option>TRACE</option><option>DEBUG</option><option selected>INFO</option><option>WARN</option><option>ERROR</option>
+                    </select>
+                </div>
+                <div class="separator"></div>
+
+                <div class="log-level-row">
+                    <div class="log-level-row__info">
+                        <span class="log-level-row__pkg font-mono">com.onec.log.exporter</span>
+                        <span class="log-level-row__desc text-muted text-xs">Модуль экспорта (producer-consumer)</span>
+                    </div>
+                    <select class="select log-level-select" data-logger="com.onec.log.exporter">
+                        <option>TRACE</option><option>DEBUG</option><option selected>INFO</option><option>WARN</option><option>ERROR</option>
+                    </select>
+                </div>
+                <div class="separator"></div>
+
+                <div class="log-level-row">
+                    <div class="log-level-row__info">
+                        <span class="log-level-row__pkg font-mono">com.onec.log.parser</span>
+                        <span class="log-level-row__desc text-muted text-xs">Парсер бинарных логов (.lgp/.lgf)</span>
+                    </div>
+                    <select class="select log-level-select" data-logger="com.onec.log.parser">
+                        <option>TRACE</option><option>DEBUG</option><option>INFO</option><option selected>WARN</option><option>ERROR</option>
+                    </select>
+                </div>
+                <div class="separator"></div>
+
+                <div class="log-level-row">
+                    <div class="log-level-row__info">
+                        <span class="log-level-row__pkg font-mono">com.onec.log.manager</span>
+                        <span class="log-level-row__desc text-muted text-xs">Управление кластером и мониторинг папок</span>
+                    </div>
+                    <select class="select log-level-select" data-logger="com.onec.log.manager">
+                        <option>TRACE</option><option>DEBUG</option><option selected>INFO</option><option>WARN</option><option>ERROR</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+        <div class="settings-section-actions">
+            <button class="btn btn-primary btn-save" type="button">Сохранить</button>
+        </div>
+
+    </div>
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/settings.js}"></script>
+</th:block>
+</body>
+</html>

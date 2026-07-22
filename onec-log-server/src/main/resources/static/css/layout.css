@@ -1,0 +1,306 @@
+/*
+ * App shell layout — sidebar + main content area.
+ * Adaptive Multi-Density design system.
+ */
+
+.app-layout {
+  display: flex;
+  min-height: 100vh;
+}
+
+/* --- Sidebar --- */
+
+.sidebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: var(--density-sidebar-w);
+  height: 100vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--sidebar);
+  border-right: 1px solid var(--sidebar-border);
+  color: var(--sidebar-foreground);
+  z-index: 40;
+  transition: width 0.2s ease;
+}
+
+/* --- Main content --- */
+
+.main-content {
+  margin-left: var(--density-sidebar-w);
+  flex: 1;
+  padding: var(--density-pad-page);
+  min-height: 100vh;
+  transition: margin-left 0.2s ease;
+}
+
+/* --- Page header --- */
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--density-gap);
+}
+
+.page-header h1,
+.page-header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+[data-density="compact"] .page-header h1,
+[data-density="compact"] .page-header h2 {
+  font-size: 15px;
+}
+
+.page-header__subtitle {
+  margin-top: 2px;
+  font-size: var(--density-font-sm);
+  color: var(--foreground-muted);
+}
+
+.page-header__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.page-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* --- Sidebar: header / logo --- */
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  padding: 16px;
+  border-bottom: 1px solid var(--sidebar-border);
+}
+
+.sidebar-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sidebar-logo__icon {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--primary);
+  color: var(--primary-fg);
+  border-radius: var(--radius-s);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.sidebar-logo__text {
+  font-family: var(--font-primary);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--foreground);
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+/* --- Sidebar: density & theme toggles --- */
+
+.sidebar-toggles {
+  padding: 12px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.toggle-group {
+  display: flex;
+  background-color: var(--background-alt);
+  border-radius: var(--radius-s);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.toggle-btn {
+  flex: 1;
+  padding: 5px 4px;
+  font-size: 10px;
+  font-weight: 500;
+  text-align: center;
+  color: var(--foreground-muted);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+
+.toggle-btn:hover {
+  background-color: var(--sidebar-hover);
+}
+
+/* Toggle active state driven by data attributes on <body> — no JS class toggling needed */
+body:not([data-density="compact"]) .density-toggle-group .toggle-btn[data-value="comfortable"],
+body[data-density="compact"] .density-toggle-group .toggle-btn[data-value="compact"],
+body:not([data-theme="dark"]) .theme-toggle-group .toggle-btn[data-value="light"],
+body[data-theme="dark"] .theme-toggle-group .toggle-btn[data-value="dark"] {
+  background-color: var(--primary);
+  color: var(--primary-fg);
+  border-radius: var(--radius-s);
+}
+
+/* --- Sidebar: navigation --- */
+
+.sidebar-nav {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 8px;
+}
+
+.sidebar-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-section__label {
+  font-size: var(--density-font-xs);
+  font-weight: 600;
+  color: var(--foreground-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  padding: 16px 12px 6px;
+}
+
+.sidebar-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: var(--radius-s);
+  font-family: var(--font-secondary);
+  font-size: var(--density-font-sm);
+  color: var(--sidebar-foreground);
+  transition: background-color 0.12s, color 0.12s;
+}
+
+.sidebar-nav-item .material-symbols-sharp {
+  font-size: 18px;
+  width: 18px;
+  text-align: center;
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.sidebar-nav-item:hover {
+  background-color: var(--sidebar-hover);
+  color: var(--foreground);
+}
+
+.sidebar-nav-item--active {
+  background-color: var(--sidebar-active);
+  color: var(--sidebar-active-foreground);
+  font-weight: 500;
+}
+
+.sidebar-nav-item--active .material-symbols-sharp {
+  color: var(--sidebar-active-foreground);
+  opacity: 1;
+}
+
+/* --- Sidebar: footer --- */
+
+.sidebar-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--sidebar-border);
+  margin-top: auto;
+}
+
+.sidebar-footer__avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background-color: var(--primary-light);
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.sidebar-footer__profile {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sidebar-footer__name {
+  font-size: var(--density-font-sm);
+  font-weight: 500;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-footer__role {
+  font-size: var(--density-font-xs);
+  color: var(--foreground-subtle);
+}
+
+.sidebar-footer__logout-form {
+  margin: 0;
+}
+
+.sidebar-footer__logout {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  color: var(--foreground-subtle);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: var(--radius-s);
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.sidebar-footer__logout:hover {
+  color: var(--destructive);
+  background-color: var(--destructive-bg);
+}
+
+/* --- Responsive: tablet / narrow screens --- */
+
+@media (max-width: 1024px) {
+  .sidebar {
+    transform: translateX(-100%);
+    transition: transform 0.25s ease, width 0.2s ease;
+  }
+
+  .sidebar--open {
+    transform: translateX(0);
+  }
+
+  .main-content {
+    margin-left: 0;
+    padding: 20px 16px;
+  }
+}

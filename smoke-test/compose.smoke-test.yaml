@@ -1,0 +1,109 @@
+name: smoke-test
+
+services:
+  1cexporter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      ONEC_LOG_PORTION: 1000
+      ONEC_LOG_LOAD_ARCHIVE: "true"
+      ONEC_LOG_WRITING_MAX_DOP: 2
+      ONEC_LOG_READING_TIMEOUT: 1
+      ONEC_LOG_EXPORTER_MAX_CONCURRENT_EXPORTERS: 10
+      ONEC_LOG_EXPORTER_IDLE_PAUSE_MS: 50
+      MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
+      LOGGING_LEVEL_COM_ONEC_LOG: INFO
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      logstash-backend:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      alloy:
+        condition: service_started
+      victorialogs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  clickhouse:
+    image: ${CI_HARBOR_DOCKERHUB:-docker.io}/clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: smoketest
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  elasticsearch:
+    image: ${CI_HARBOR_ELASTIC:-docker.elastic.co}/elasticsearch/elasticsearch:9.3.1
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms256m -Xmx256m"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  opensearch:
+    image: ${CI_HARBOR_DOCKERHUB:-docker.io}/opensearchproject/opensearch:3.5.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms256m -Xmx256m"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  logstash-backend:
+    image: ${CI_HARBOR_ELASTIC:-docker.elastic.co}/logstash/logstash:9.3.1
+    environment:
+      LS_JAVA_OPTS: "-Xms1g -Xmx1g"
+      XPACK_MONITORING_ENABLED: "false"
+      PIPELINE_ECS_COMPATIBILITY: disabled
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/stats | grep -q '\"status\":\"green\"' && bash -c 'echo > /dev/tcp/localhost/5045' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  loki:
+    image: ${CI_HARBOR_DOCKERHUB:-docker.io}/grafana/loki:3.6.7
+    command: -config.file=/etc/loki/local-config.yaml
+    healthcheck:
+      test: ["CMD", "/usr/bin/loki", "-health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  alloy:
+    image: ${CI_HARBOR_DOCKERHUB:-docker.io}/nginx:1.28-alpine
+    depends_on:
+      - alloy-backend
+
+  alloy-backend:
+    image: ${CI_HARBOR_ALLOY:-docker.io}/grafana/alloy:v1.13.0
+    command: ["run", "--stability.level=experimental", "--server.http.listen-addr=0.0.0.0:12345", "/etc/alloy/config.alloy"]
+
+  victorialogs:
+    image: ${CI_HARBOR_DOCKERHUB:-docker.io}/victoriametrics/victoria-logs:v1.48.0
+    command: ["-retentionPeriod=10y"]

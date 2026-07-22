@@ -1,0 +1,154 @@
+/*
+ * Design tokens — Adaptive Multi-Density design system.
+ * Theme: data-theme="dark" on <body>
+ * Density: data-density="compact" on <body>
+ */
+
+/* ===== Light theme + Comfortable density (default) ===== */
+:root {
+  /* --- Brand --- */
+  --primary: #2563EB;
+  --primary-hover: #1D4ED8;
+  --primary-light: #EFF6FF;
+  --primary-fg: #FFFFFF;
+
+  /* --- Surfaces --- */
+  --background: #F8FAFC;
+  --background-alt: #F1F5F9;
+  --foreground: #0F172A;
+  --foreground-muted: #64748B;
+  --foreground-subtle: #94A3B8;
+  --card: #FFFFFF;
+  --card-hover: #FAFBFC;
+
+  /* --- Borders & inputs --- */
+  --border: #E2E8F0;
+  --border-light: #F1F5F9;
+  --input: #E2E8F0;
+  --ring: #2563EB;
+
+  /* --- Destructive --- */
+  --destructive: #DC2626;
+  --destructive-bg: #FEF2F2;
+
+  /* --- Semantic: status colors --- */
+  --color-success: #059669;
+  --color-success-bg: #ECFDF5;
+  --color-success-border: #A7F3D0;
+  --color-warning: #D97706;
+  --color-warning-bg: #FFFBEB;
+  --color-warning-border: #FDE68A;
+  --color-error: #DC2626;
+  --color-error-bg: #FEF2F2;
+  --color-error-border: #FECACA;
+  --color-info: #2563EB;
+  --color-info-bg: #EFF6FF;
+  --color-info-border: #BFDBFE;
+
+  /* --- Sidebar --- */
+  --sidebar: #FFFFFF;
+  --sidebar-foreground: #64748B;
+  --sidebar-active: #EFF6FF;
+  --sidebar-active-foreground: #2563EB;
+  --sidebar-hover: #F8FAFC;
+  --sidebar-border: #E2E8F0;
+
+  /* --- Palette --- */
+  --black: #000000;
+  --white: #FFFFFF;
+
+  /* --- Radii --- */
+  --radius-s: 6px;
+  --radius-m: 8px;
+  --radius-l: 12px;
+  --radius-pill: 999px;
+
+  /* --- Shadows --- */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
+
+  /* --- Typography --- */
+  --font-primary: 'JetBrains Mono', monospace;
+  --font-secondary: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* --- Density: Comfortable --- */
+  --density-pad-page: 24px;
+  --density-pad-card: 20px;
+  --density-pad-cell: 12px 16px;
+  --density-gap: 16px;
+  --density-font: 13px;
+  --density-font-sm: 12px;
+  --density-font-xs: 11px;
+  --density-metric-val: 28px;
+  --density-btn-h: 36px;
+  --density-btn-pad: 14px;
+  --density-input-h: 36px;
+  --density-sidebar-w: 220px;
+  --density-cols-metric: repeat(3, 1fr);
+  --density-cols-health: repeat(4, 1fr);
+}
+
+/* ===== Compact density ===== */
+[data-density="compact"] {
+  --density-pad-page: 16px;
+  --density-pad-card: 12px;
+  --density-pad-cell: 6px 10px;
+  --density-gap: 8px;
+  --density-font: 12px;
+  --density-font-sm: 11px;
+  --density-font-xs: 10px;
+  --density-metric-val: 22px;
+  --density-btn-h: 28px;
+  --density-btn-pad: 10px;
+  --density-input-h: 28px;
+  --density-sidebar-w: 180px;
+  --density-cols-metric: repeat(6, 1fr);
+  --density-cols-health: repeat(6, 1fr);
+}
+
+/* ===== Dark theme ===== */
+[data-theme="dark"] {
+  --primary: #3B82F6;
+  --primary-hover: #60A5FA;
+  --primary-light: rgba(59, 130, 246, 0.15);
+  --primary-fg: #FFFFFF;
+
+  --background: #0F172A;
+  --background-alt: #1E293B;
+  --foreground: #F1F5F9;
+  --foreground-muted: #94A3B8;
+  --foreground-subtle: #64748B;
+  --card: #1E293B;
+  --card-hover: #243244;
+
+  --border: #334155;
+  --border-light: #1E293B;
+  --input: #334155;
+  --ring: #3B82F6;
+
+  --destructive: #F87171;
+  --destructive-bg: rgba(248, 113, 113, 0.1);
+
+  --color-success: #34D399;
+  --color-success-bg: rgba(52, 211, 153, 0.1);
+  --color-success-border: rgba(52, 211, 153, 0.2);
+  --color-warning: #FBBF24;
+  --color-warning-bg: rgba(251, 191, 36, 0.1);
+  --color-warning-border: rgba(251, 191, 36, 0.2);
+  --color-error: #F87171;
+  --color-error-bg: rgba(248, 113, 113, 0.1);
+  --color-error-border: rgba(248, 113, 113, 0.2);
+  --color-info: #60A5FA;
+  --color-info-bg: rgba(96, 165, 250, 0.1);
+  --color-info-border: rgba(96, 165, 250, 0.2);
+
+  --sidebar: #1E293B;
+  --sidebar-foreground: #94A3B8;
+  --sidebar-active: rgba(59, 130, 246, 0.15);
+  --sidebar-active-foreground: #60A5FA;
+  --sidebar-hover: rgba(255, 255, 255, 0.04);
+  --sidebar-border: #334155;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.3);
+}

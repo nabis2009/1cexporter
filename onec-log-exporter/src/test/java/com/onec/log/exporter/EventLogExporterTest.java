@@ -1,0 +1,754 @@
+package com.onec.log.exporter;
+
+import com.onec.log.core.EventLogExporterSettings;
+import com.onec.log.core.EventLogPositionReader;
+import com.onec.log.core.EventLogPositionWriter;
+import com.onec.log.core.EventLogReader;
+import com.onec.log.core.EventLogReaderFactory;
+import com.onec.log.core.EventLogWriter;
+import com.onec.log.core.exception.LogFileNotFoundException;
+import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.spill.SpilledToBufferException;
+import com.onec.log.model.EventLogPosition;
+import com.onec.log.testkit.TestDataGenerator;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.Logger;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
+
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.intThat;
+import static org.mockito.Mockito.*;
+
+class EventLogExporterTest {
+
+    @TempDir
+    Path tempDir;
+
+    private EventLogExporterSettings settings;
+    private EventLogWriter writer;
+    private EventLogPositionReader positionReader;
+    private EventLogReader reader;
+    private EventLogReaderFactory readerFactory;
+    private Logger logger;
+
+    @BeforeEach
+    void setUp() {
+        settings = mock(EventLogExporterSettings.class);
+        writer = mock(EventLogWriter.class);
+        positionReader = mock(EventLogPositionReader.class);
+        reader = mock(EventLogReader.class);
+        readerFactory = mock(EventLogReaderFactory.class);
+        logger = mock(Logger.class);
+
+        when(settings.getLogFolder()).thenReturn(tempDir.toString());
+        when(settings.getPortion()).thenReturn(10);
+        when(settings.getWritingMaxDop()).thenReturn(1);
+        when(settings.getCollectedFactor()).thenReturn(2);
+        when(settings.getReadingTimeout()).thenReturn(1);
+        when(settings.getRetryAttempts()).thenReturn(3);
+        when(settings.getRetryBaseDelayMs()).thenReturn(1000L);
+        when(settings.getShutdownGracefulTimeoutSec()).thenReturn(30);
+        when(settings.getShutdownForceTimeoutSec()).thenReturn(5);
+        when(settings.getIdlePauseMs()).thenReturn(50L);
+    }
+
+    @Test
+    void testConstructorValidatesSettings() {
+        // Log folder null or empty
+        when(settings.getLogFolder()).thenReturn(null);
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+
+        when(settings.getLogFolder()).thenReturn("");
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+
+        // Log folder doesn't exist
+        when(settings.getLogFolder()).thenReturn(tempDir.resolve("non_existent").toString());
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+
+        when(settings.getLogFolder()).thenReturn(tempDir.toString());
+
+        // WritingMaxDop <= 0
+        when(settings.getWritingMaxDop()).thenReturn(0);
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+        when(settings.getWritingMaxDop()).thenReturn(1);
+
+        // CollectedFactor <= 0
+        when(settings.getCollectedFactor()).thenReturn(0);
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+        when(settings.getCollectedFactor()).thenReturn(2);
+
+        // Portion <= 0
+        when(settings.getPortion()).thenReturn(0);
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+        when(settings.getPortion()).thenReturn(10);
+
+        // ReadingTimeout <= 0
+        when(settings.getReadingTimeout()).thenReturn(0);
+        Assertions.assertThrows(InvalidExportConfigurationException.class,
+            () -> new EventLogExporter(settings, writer, positionReader, readerFactory, logger));
+    }
+
+    @Test
+    @Timeout(10)
+    void testStartAndStop() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        when(reader.readNextEventLogItem(any())).thenReturn(item).thenReturn(null);
+
+        CountDownLatch writeLatch = new CountDownLatch(1);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            writeLatch.countDown();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        writeLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(2000);
+
+        verify(readerFactory, atLeastOnce()).createReader(eq(settings), any());
+        exporter.close();
+    }
+
+    @Test
+    void testInitializationFailure() {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.failedFuture(new RuntimeException("DB down")));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Assertions.assertThrows(ExportConnectionException.class, () -> exporter.start(token));
+        }
+    }
+
+    @Test
+    void testCloseHandlesExceptions() throws Exception {
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+        doThrow(new RuntimeException("Reader close failed")).when(reader).close();
+        doThrow(new RuntimeException("Writer close failed")).when(writer).close();
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+
+        Assertions.assertThrows(EventLogExporterException.class, exporter::close);
+    }
+
+    @Test
+    @Timeout(10)
+    void testWriterTaskRetriesOnFailure() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        AtomicInteger readCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            if (readCount.incrementAndGet() <= 1) {
+                return item;
+            }
+            return null;
+        });
+
+        AtomicInteger writeAttempts = new AtomicInteger(0);
+        CountDownLatch retryLatch = new CountDownLatch(2);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            retryLatch.countDown();
+            if (writeAttempts.incrementAndGet() < 3) {
+                return CompletableFuture.failedFuture(new RuntimeException("Transient failure"));
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        retryLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(3000);
+
+        Assertions.assertTrue(writeAttempts.get() >= 2, "Expected at least 2 write attempts");
+        exporter.close();
+    }
+
+    @Test
+    @Timeout(10)
+    void testWriterTaskRecordsLostItemsAfterMaxRetries() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        AtomicInteger readCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            if (readCount.incrementAndGet() <= 1) {
+                return item;
+            }
+            return null;
+        });
+
+        when(writer.writeEventLogDataAsync(any()))
+            .thenReturn(CompletableFuture.failedFuture(new RuntimeException("Permanent failure")));
+
+        CountDownLatch lostItemsLatch = new CountDownLatch(1);
+        ExportMetrics metrics = mock(ExportMetrics.class);
+        doAnswer(_ -> {
+            lostItemsLatch.countDown();
+            return null;
+        }).when(metrics).recordLostItems(anyString(), anyInt());
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics);
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        lostItemsLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(2000);
+
+        verify(metrics, atLeastOnce()).recordLostItems(anyString(), anyInt());
+        exporter.close();
+    }
+
+    @Test
+    @Timeout(10)
+    void testMultipleWriterTasksConcurrent() throws Exception {
+        when(settings.getWritingMaxDop()).thenReturn(3);
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        AtomicInteger itemCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            if (itemCount.incrementAndGet() <= 30) {
+                return TestDataGenerator.createMinimal();
+            }
+            return null;
+        });
+
+        CountDownLatch writeLatch = new CountDownLatch(3);
+        AtomicInteger concurrentWrites = new AtomicInteger(0);
+        AtomicInteger maxConcurrent = new AtomicInteger(0);
+
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            int current = concurrentWrites.incrementAndGet();
+            maxConcurrent.updateAndGet(max -> Math.max(max, current));
+            writeLatch.countDown();
+            // Simulate slow I/O to allow concurrent writes to overlap
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+            concurrentWrites.decrementAndGet();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        writeLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(2000);
+
+        Assertions.assertTrue(maxConcurrent.get() >= 1, "Expected concurrent writes");
+        exporter.close();
+    }
+
+    @Test
+    @Timeout(10)
+    void testWriterTaskHandlesInterruption() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        when(reader.readNextEventLogItem(any())).thenReturn(TestDataGenerator.createMinimal());
+
+        CountDownLatch writeLatch = new CountDownLatch(1);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            writeLatch.countDown();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        writeLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(3000);
+
+        verify(writer, atLeastOnce()).writeEventLogDataAsync(any());
+        exporter.close();
+    }
+
+    @Test
+    @Timeout(10)
+    void testWriterTaskDrainsAfterCancellation() throws Exception {
+        int totalItems = 15;
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        CountDownLatch allItemsRead = setupReaderWithNItems(totalItems);
+
+        AtomicInteger totalWritten = new AtomicInteger(0);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(invocation -> {
+            List<?> batch = invocation.getArgument(0);
+            totalWritten.addAndGet(batch.size());
+            return CompletableFuture.completedFuture(null);
+        });
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Thread thread = startExporterInBackground(exporter, token);
+
+            Assertions.assertTrue(allItemsRead.await(5, TimeUnit.SECONDS), "All items should be read within timeout");
+            token.set(true);
+
+            // Wait for drain to complete instead of relying on Thread#join timing.
+            await().atMost(5, SECONDS)
+                    .pollInterval(10, MILLISECONDS)
+                    .untilAsserted(() -> Assertions.assertEquals(totalItems, totalWritten.get(),
+                            "All items must be written including drained ones"));
+            await().atMost(2, SECONDS).until(() -> !thread.isAlive());
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void testShutdownDrainsRemainingQueueItems() throws Exception {
+        int totalItems = 25;
+        when(settings.getPortion()).thenReturn(10);
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        CountDownLatch allItemsRead = setupReaderWithNItems(totalItems);
+
+        AtomicInteger totalWritten = new AtomicInteger(0);
+        CountDownLatch firstBatchStarted = new CountDownLatch(1);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(invocation -> {
+            firstBatchStarted.countDown();
+            List<?> batch = invocation.getArgument(0);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+            totalWritten.addAndGet(batch.size());
+            return CompletableFuture.completedFuture(null);
+        });
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Thread thread = startExporterInBackground(exporter, token);
+
+            Assertions.assertTrue(allItemsRead.await(5, TimeUnit.SECONDS), "All items should be read within timeout");
+            Assertions.assertTrue(firstBatchStarted.await(5, TimeUnit.SECONDS), "First batch should start within timeout");
+            token.set(true);
+
+            // Wait for drain to complete instead of relying on Thread#join timing.
+            await().atMost(5, SECONDS)
+                    .pollInterval(10, MILLISECONDS)
+                    .untilAsserted(() -> Assertions.assertEquals(totalItems, totalWritten.get(),
+                            "All items must be written after drain"));
+            await().atMost(2, SECONDS).until(() -> !thread.isAlive());
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void testConcurrentWritersAllDrainOnShutdown() throws Exception {
+        int totalItems = 60;
+        when(settings.getWritingMaxDop()).thenReturn(3);
+        when(settings.getPortion()).thenReturn(10);
+        when(settings.getCollectedFactor()).thenReturn(3);
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        CountDownLatch allItemsRead = setupReaderWithNItems(totalItems);
+
+        AtomicInteger totalWritten = new AtomicInteger(0);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(invocation -> {
+            List<?> batch = invocation.getArgument(0);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(30));
+            totalWritten.addAndGet(batch.size());
+            return CompletableFuture.completedFuture(null);
+        });
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Thread thread = startExporterInBackground(exporter, token);
+
+            Assertions.assertTrue(allItemsRead.await(5, TimeUnit.SECONDS), "All items should be read within timeout");
+            token.set(true);
+
+            // Concurrent writers — wait for cumulative drain instead of Thread#join racing
+            // with the third writer's last batch.
+            await().atMost(5, SECONDS)
+                    .pollInterval(10, MILLISECONDS)
+                    .untilAsserted(() -> Assertions.assertEquals(totalItems, totalWritten.get(),
+                            "All items must be written across concurrent writers after drain"));
+            await().atMost(2, SECONDS).until(() -> !thread.isAlive());
+        }
+    }
+
+    @Test
+    @Timeout(15) // gracefulTimeout(1s) + forceTimeout(1s) + verification margin
+    void testShutdownMetricsRecordLostItemsOnTimeout() throws Exception {
+        when(settings.getShutdownGracefulTimeoutSec()).thenReturn(1);
+        when(settings.getShutdownForceTimeoutSec()).thenReturn(1);
+        when(settings.getPortion()).thenReturn(5);
+        when(settings.getCollectedFactor()).thenReturn(4);
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        int totalItems = 20;
+        AtomicInteger readCount = new AtomicInteger(0);
+        CountDownLatch allItemsRead = new CountDownLatch(1);
+
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            int count = readCount.incrementAndGet();
+            if (count <= totalItems) {
+                if (count == totalItems) {
+                    allItemsRead.countDown();
+                }
+                return TestDataGenerator.createMinimal();
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
+            return null;
+        });
+
+        CountDownLatch writerBlocked = new CountDownLatch(1);
+        // Never-completing future: simulates a hung writer to force shutdown timeout and lost items
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            writerBlocked.countDown();
+            return new CompletableFuture<>();
+        });
+
+        ExportMetrics metrics = mock(ExportMetrics.class);
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Thread thread = startExporterInBackground(exporter, token);
+
+            Assertions.assertTrue(allItemsRead.await(5, TimeUnit.SECONDS), "All items should be read within timeout");
+            Assertions.assertTrue(writerBlocked.await(5, TimeUnit.SECONDS), "Writer should be blocked within timeout");
+            token.set(true);
+            thread.join(5000);
+
+            verify(metrics, atLeastOnce()).recordLostItems(anyString(), intThat(n -> n > 0));
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void testWriterTaskRecordsMetricsOnSuccess() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        AtomicInteger readCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            if (readCount.incrementAndGet() <= 1) {
+                return item;
+            }
+            return null;
+        });
+
+        CountDownLatch writeLatch = new CountDownLatch(1);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            writeLatch.countDown();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        ExportMetrics metrics = mock(ExportMetrics.class);
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics);
+        AtomicBoolean token = new AtomicBoolean(false);
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+
+        writeLatch.await(5, TimeUnit.SECONDS);
+        token.set(true);
+        thread.join(2000);
+
+        verify(metrics, atLeastOnce()).recordExport(anyString(), anyInt(), anyLong());
+        exporter.close();
+    }
+
+    @Test
+    @Timeout(10)
+    void testRecoveryWhenCursorFileNotFound() throws Exception {
+        var position = new EventLogPosition("20251222000000.lgp", 100, 50, 42);
+        when(positionReader.readEventLogPositionAsync())
+                .thenReturn(CompletableFuture.completedFuture(position));
+
+        when(readerFactory.createReader(settings, position))
+                .thenThrow(new LogFileNotFoundException("Cannot find lgp file"));
+        when(readerFactory.createReader(settings, null)).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        when(reader.readNextEventLogItem(any())).thenReturn(item).thenReturn(null);
+
+        CountDownLatch writeLatch = new CountDownLatch(1);
+        when(writer.writeEventLogDataAsync(any())).thenAnswer(_ -> {
+            writeLatch.countDown();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Thread thread = startExporterInBackground(exporter, token);
+
+            writeLatch.await(5, TimeUnit.SECONDS);
+            token.set(true);
+            thread.join(2000);
+        }
+
+        verify(readerFactory).createReader(settings, position);
+        verify(readerFactory).createReader(settings, null);
+        verify(logger).warn(contains("no longer exists"), eq("20251222000000.lgp"));
+    }
+
+    @Test
+    void testConstructorInitializesMetricsForDestination() {
+        ExportMetrics metrics = mock(ExportMetrics.class);
+        try (var _ = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics)) {
+            verify(metrics).initializeForDestination(anyString());
+        }
+    }
+
+    @Test
+    void testLogFileNotFoundWithoutPositionPropagates() {
+        when(positionReader.readEventLogPositionAsync())
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(settings, null))
+                .thenThrow(new LogFileNotFoundException("No lgp files found"));
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            AtomicBoolean token = new AtomicBoolean(false);
+            Assertions.assertThrows(LogFileNotFoundException.class, () -> exporter.start(token));
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    void testWatermarkPersistedMonotonicallyWithConcurrentWriters() throws Exception {
+        int totalItems = 100;
+        when(settings.getWritingMaxDop()).thenReturn(3);
+        when(settings.getPortion()).thenReturn(5);
+
+        EventLogWriter positionAwareWriter = mock(EventLogWriter.class,
+                withSettings().extraInterfaces(EventLogPositionWriter.class));
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+        setupReaderWithIncreasingIds(totalItems);
+
+        // Shuffle batch completion order so the gap-free watermark actually reorders.
+        when(positionAwareWriter.writeEventLogDataAsync(any())).thenAnswer(inv -> {
+            List<?> batch = inv.getArgument(0);
+            LockSupport.parkNanos(MILLISECONDS.toNanos((batch.hashCode() & 0x0F) + 1L));
+            return CompletableFuture.completedFuture(null);
+        });
+        List<Long> savedIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        when(((EventLogPositionWriter) positionAwareWriter).saveEventLogPositionAsync(any()))
+                .thenAnswer(inv -> {
+                    EventLogPosition p = inv.getArgument(0);
+                    savedIds.add(p.getId());
+                    return CompletableFuture.completedFuture(null);
+                });
+
+        EventLogExporter exporter = new EventLogExporter(
+                settings, positionAwareWriter, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+        Thread thread = startExporterInBackground(exporter, token);
+
+        await().atMost(10, SECONDS).until(() ->
+                !savedIds.isEmpty() && savedIds.get(savedIds.size() - 1) == totalItems);
+        token.set(true);
+        thread.join(5000);
+        exporter.close();
+
+        // The persister coalesces, so not every advance is saved — but what is saved must be
+        // strictly increasing (no rollback, no overtaking of the confirmed prefix).
+        for (int i = 1; i < savedIds.size(); i++) {
+            Assertions.assertTrue(savedIds.get(i) > savedIds.get(i - 1),
+                    "Persisted watermark ids must be strictly increasing: " + savedIds);
+        }
+        Assertions.assertEquals(totalItems, savedIds.get(savedIds.size() - 1),
+                "Final persisted watermark must be the last item id");
+    }
+
+    @Test
+    @Timeout(15)
+    void testWatermarkAdvancesWhenAllBatchesSpill() throws Exception {
+        int totalItems = 20;
+        when(settings.getWritingMaxDop()).thenReturn(2);
+        when(settings.getPortion()).thenReturn(5);
+
+        EventLogWriter spillingWriter = mock(EventLogWriter.class,
+                withSettings().extraInterfaces(EventLogPositionWriter.class));
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+        setupReaderWithIncreasingIds(totalItems);
+
+        // Every batch lands in the disk spill buffer: durable, so the watermark must advance.
+        when(spillingWriter.writeEventLogDataAsync(any())).thenAnswer(inv -> {
+            List<?> batch = inv.getArgument(0);
+            return CompletableFuture.failedFuture(
+                    new SpilledToBufferException(batch.size(), new RuntimeException("storage down")));
+        });
+        List<Long> savedIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        when(((EventLogPositionWriter) spillingWriter).saveEventLogPositionAsync(any()))
+                .thenAnswer(inv -> {
+                    EventLogPosition p = inv.getArgument(0);
+                    savedIds.add(p.getId());
+                    return CompletableFuture.completedFuture(null);
+                });
+
+        EventLogExporter exporter = new EventLogExporter(
+                settings, spillingWriter, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+        Thread thread = startExporterInBackground(exporter, token);
+
+        await().atMost(10, SECONDS).until(() ->
+                !savedIds.isEmpty() && savedIds.get(savedIds.size() - 1) == totalItems);
+        token.set(true);
+        thread.join(5000);
+        exporter.close();
+
+        Assertions.assertEquals(totalItems, savedIds.get(savedIds.size() - 1),
+                "Spilled batches are durably handled and must advance the cursor watermark");
+    }
+
+    @Test
+    @Timeout(15)
+    void testNoWatermarkPersistenceForPlainWriter() throws Exception {
+        // writer mock does NOT implement EventLogPositionWriter: the exporter must run
+        // normally and simply skip cursor persistence (wiring via instanceof in constructor).
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+        CountDownLatch allRead = setupReaderWithNItems(10);
+        when(writer.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger);
+        AtomicBoolean token = new AtomicBoolean(false);
+        Thread thread = startExporterInBackground(exporter, token);
+
+        Assertions.assertTrue(allRead.await(5, TimeUnit.SECONDS));
+        await().atMost(5, SECONDS).untilAsserted(() ->
+                verify(writer, atLeastOnce()).writeEventLogDataAsync(any()));
+        token.set(true);
+        thread.join(5000);
+        exporter.close();
+
+        verify(logger).warn(contains("does not support explicit cursor persistence"), (Object) any());
+    }
+
+    private void setupReaderWithIncreasingIds(int totalItems) {
+        AtomicInteger readCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            int count = readCount.incrementAndGet();
+            if (count <= totalItems) {
+                return TestDataGenerator.builder()
+                        .id(count)
+                        .endPosition(count * 10L)
+                        .lgfEndPosition(count)
+                        .build();
+            }
+            return null;
+        });
+    }
+
+    private Thread startExporterInBackground(EventLogExporter exporter, AtomicBoolean token) {
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(token);
+            } catch (Exception _) {
+                // Expected during shutdown
+            }
+        });
+        thread.start();
+        return thread;
+    }
+
+    private CountDownLatch setupReaderWithNItems(int totalItems) {
+        AtomicInteger readCount = new AtomicInteger(0);
+        CountDownLatch allItemsRead = new CountDownLatch(1);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            int count = readCount.incrementAndGet();
+            if (count <= totalItems) {
+                if (count == totalItems) {
+                    allItemsRead.countDown();
+                }
+                return TestDataGenerator.createMinimal();
+            }
+            return null;
+        });
+        return allItemsRead;
+    }
+}

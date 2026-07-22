@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package logproto;
+
+option java_package = "com.onec.log.exporter.loki.proto";
+option java_outer_classname = "Logproto";
+
+import "google/protobuf/timestamp.proto";
+
+message PushRequest {
+  repeated StreamAdapter streams = 1;
+}
+
+message StreamAdapter {
+  string labels = 1;
+  repeated EntryAdapter entries = 2;
+}
+
+message EntryAdapter {
+  google.protobuf.Timestamp timestamp = 1;
+  string line = 2;
+  repeated LabelPairAdapter structuredMetadata = 3;
+}
+
+message LabelPairAdapter {
+  string name = 1;
+  string value = 2;
+}

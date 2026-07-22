@@ -1,0 +1,16 @@
+{
+  "resources": {
+    "includes": [
+      {"pattern": "application\\.properties"},
+      {"pattern": "application.*\\.properties"},
+      {"pattern": "application\\.ya?ml"},
+      {"pattern": "META-INF/additional-spring-configuration-metadata\\.json"},
+      {"pattern": "META-INF/spring\\.factories"},
+      {"pattern": "META-INF/spring/.*"},
+      {"pattern": "META-INF/services/.*"},
+      {"pattern": "logback.*\\.xml"},
+      {"pattern": "onec-log-cli\\.json"}
+    ]
+  },
+  "bundles": []
+}

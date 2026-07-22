@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Пользователи', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/users.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Пользователи</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Управление учётными записями системы</p>
+        </div>
+        <div class="page-header__actions">
+            <button class="btn btn-primary" data-dialog-open="addUserDialog">
+                <span class="material-symbols-sharp">person_add</span>
+                <span>Добавить</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Alert placeholder -->
+    <div id="alertPlaceholder"></div>
+
+    <!-- Users table -->
+    <div class="card">
+        <div class="card-body" style="padding:0">
+            <table class="data-table" id="usersTable">
+                <thead>
+                <tr>
+                    <th>Пользователь</th>
+                    <th>Роль</th>
+                    <th>Статус</th>
+                    <th style="text-align:right">Действия</th>
+                </tr>
+                </thead>
+                <tbody id="usersTableBody">
+                <tr>
+                    <td colspan="4" class="text-muted" style="text-align:center;padding:40px">Загрузка...</td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- ===== Add User Dialog ===== -->
+    <div class="dialog-backdrop" id="addUserDialog">
+        <div class="dialog">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Новый пользователь</span>
+                <button class="dialog-header__close" data-dialog-close>
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <form id="addUserForm" autocomplete="off">
+                    <div class="form-group">
+                        <label class="form-label" for="newUsername">Имя пользователя <span class="text-error">*</span></label>
+                        <input class="input" type="text" id="newUsername" required maxlength="64">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="newPassword">Пароль <span class="text-error">*</span></label>
+                        <input class="input" type="password" id="newPassword" required minlength="4" maxlength="128">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="newRole">Роль</label>
+                        <select class="select" id="newRole">
+                            <option value="USER">Пользователь</option>
+                            <option value="ADMIN">Администратор</option>
+                        </select>
+                    </div>
+                </form>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close>Отмена</button>
+                <button class="btn btn-primary" id="btnAddUser">Создать</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Edit User Dialog ===== -->
+    <div class="dialog-backdrop" id="editUserDialog">
+        <div class="dialog">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Редактирование пользователя</span>
+                <button class="dialog-header__close" data-dialog-close>
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <form id="editUserForm" autocomplete="off">
+                    <input type="hidden" id="editUsername">
+                    <div class="form-group">
+                        <label class="form-label">Пользователь</label>
+                        <input class="input" type="text" id="editUsernameDisplay" disabled>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="editRole">Роль</label>
+                        <select class="select" id="editRole">
+                            <option value="USER">Пользователь</option>
+                            <option value="ADMIN">Администратор</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="editEnabled">Статус</label>
+                        <select class="select" id="editEnabled">
+                            <option value="true">Активен</option>
+                            <option value="false">Отключён</option>
+                        </select>
+                    </div>
+                    <div class="separator"></div>
+                    <div class="form-group">
+                        <label class="form-label" for="editPassword">Новый пароль</label>
+                        <input class="input" type="password" id="editPassword" minlength="4" maxlength="128"
+                               placeholder="Оставьте пустым, чтобы не менять">
+                    </div>
+                </form>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close>Отмена</button>
+                <button class="btn btn-primary" id="btnEditUser">Сохранить</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Delete Confirm Dialog ===== -->
+    <div class="dialog-backdrop" id="deleteUserDialog">
+        <div class="dialog dialog--destructive">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Удаление пользователя</span>
+                <button class="dialog-header__close" data-dialog-close>
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <p>Вы уверены, что хотите удалить пользователя <strong id="deleteUsernameTxt"></strong>?</p>
+                <p class="text-muted">Это действие необратимо.</p>
+                <input type="hidden" id="deleteUsername">
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close>Отмена</button>
+                <button class="btn btn-destructive" id="btnDeleteUser">Удалить</button>
+            </div>
+        </div>
+    </div>
+
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/users.js}"></script>
+</th:block>
+</body>
+</html>

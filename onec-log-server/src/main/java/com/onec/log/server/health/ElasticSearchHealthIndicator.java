@@ -1,0 +1,112 @@
+package com.onec.log.server.health;
+
+import com.onec.log.exporter.auth.AuthenticationType;
+import com.onec.log.exporter.elasticsearch.ElasticSearchClientFactory;
+import com.onec.log.exporter.elasticsearch.ElasticSearchNode;
+import com.onec.log.starter.OnecLogProperties;
+import org.apache.http.HttpHost;
+import org.elasticsearch.client.RestClient;
+import org.elasticsearch.client.RestClientBuilder;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+@Component
+@ConditionalOnProperty(prefix = "onec.log.elasticsearch", name = "enabled", havingValue = "true")
+public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<ElasticSearchHealthIndicator.ClientHolder> {
+
+    private final OnecLogProperties properties;
+
+    public ElasticSearchHealthIndicator(OnecLogProperties properties) {
+        this.properties = properties;
+        initializeClient();
+    }
+
+    @Override
+    protected ClientHolder createClient() throws Exception {
+        List<ElasticSearchNode> nodes = resolveNodes();
+        if (nodes.isEmpty()) {
+            log.warn("Elasticsearch is enabled but no nodes configured");
+            return null;
+        }
+
+        for (ElasticSearchNode node : nodes) {
+            RestClient newClient = null;
+            try {
+                HttpHost httpHost = HttpHost.create(node.getHost());
+                RestClientBuilder builder = RestClient.builder(httpHost);
+                ElasticSearchClientFactory.configureConnectionSecurity(builder, node);
+                newClient = builder.build();
+
+                int statusCode = newClient.performRequest(
+                        new org.elasticsearch.client.Request("HEAD", "/")).getStatusLine().getStatusCode();
+                if (statusCode == 200) {
+                    log.info("Elasticsearch health indicator initialized with node: {}", node.getHost());
+                    return new ClientHolder(newClient, node.getHost());
+                }
+                closeRestClient(newClient);
+            } catch (Exception e) {
+                log.warn("Failed to connect to Elasticsearch node {}: {}", node.getHost(), e.getMessage());
+                closeRestClient(newClient);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    protected Health doHealthCheck(ClientHolder holder) throws Exception {
+        int statusCode = holder.client().performRequest(
+                new org.elasticsearch.client.Request("HEAD", "/")).getStatusLine().getStatusCode();
+        if (statusCode == 200) {
+            return Health.up().withDetail("activeNode", holder.host()).build();
+        }
+        return Health.down().withDetail("error", "Elasticsearch returned status: " + statusCode).build();
+    }
+
+    @Override
+    protected void closeClient(ClientHolder holder) throws IOException {
+        holder.client().close();
+    }
+
+    @Override
+    protected String storageName() {
+        return "Elasticsearch";
+    }
+
+    private List<ElasticSearchNode> resolveNodes() {
+        List<ElasticSearchNode> nodes = new ArrayList<>();
+
+        if (properties.getElasticsearch().getNodes() != null && !properties.getElasticsearch().getNodes().isEmpty()) {
+            nodes.addAll(properties.getElasticsearch().getNodes());
+        } else if (properties.getElasticsearch().getUrl() != null && !properties.getElasticsearch().getUrl().isEmpty()) {
+            ElasticSearchNode node = new ElasticSearchNode();
+            node.setHost(properties.getElasticsearch().getUrl());
+            node.setUserName(properties.getElasticsearch().getUsername());
+            node.setPassword(properties.getElasticsearch().getPassword());
+            if (node.getUserName() != null && !node.getUserName().isEmpty()) {
+                node.setAuthenticationType(AuthenticationType.BASIC);
+            } else {
+                node.setAuthenticationType(AuthenticationType.NONE);
+            }
+            nodes.add(node);
+        }
+
+        return nodes;
+    }
+
+    private void closeRestClient(RestClient restClient) {
+        if (restClient != null) {
+            try {
+                restClient.close();
+            } catch (IOException e) {
+                log.debug("Error closing Elasticsearch RestClient during node probe: {}", e.getMessage());
+            }
+        }
+    }
+
+    record ClientHolder(RestClient client, String host) {}
+}

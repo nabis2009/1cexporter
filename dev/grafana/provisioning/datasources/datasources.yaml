@@ -1,0 +1,59 @@
+apiVersion: 1
+
+datasources:
+  - name: Loki
+    uid: ds-loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    isDefault: true
+
+  - name: ClickHouse
+    uid: ds-clickhouse
+    type: grafana-clickhouse-datasource
+    access: proxy
+    jsonData:
+      host: clickhouse
+      port: 9000
+      defaultDatabase: default
+      username: default
+    secureJsonData:
+      password: dev
+
+  - name: VictoriaLogs
+    uid: ds-victorialogs
+    type: victoriametrics-logs-datasource
+    access: proxy
+    url: http://victorialogs:9428
+
+  - name: Elasticsearch
+    uid: ds-elasticsearch
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    jsonData:
+      index: "*,-.*"
+      timeField: dateTime
+      logMessageField: comment
+      logLevelField: severity
+      maxConcurrentShardRequests: 5
+
+  - name: Prometheus
+    uid: ds-prometheus
+    type: prometheus
+    access: proxy
+    url: ${PROMETHEUS_URL:-http://prometheus:9090}
+
+  - name: OpenSearch
+    uid: ds-opensearch
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://opensearch:9200
+    jsonData:
+      database: "*,-.*,-top_queries*"
+      flavor: opensearch
+      version: "2.17.0"
+      timeField: dateTime
+      logMessageField: comment
+      logLevelField: severity
+      maxConcurrentShardRequests: 5

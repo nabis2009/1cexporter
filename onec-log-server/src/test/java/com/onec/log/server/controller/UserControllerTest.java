@@ -1,0 +1,127 @@
+package com.onec.log.server.controller;
+
+import tools.jackson.databind.json.JsonMapper;
+import com.onec.log.manager.Configuration;
+import com.onec.log.manager.ExportersManager;
+import com.onec.log.server.security.UserCredentials;
+import com.onec.log.server.security.UserCredentialsStore;
+import com.onec.log.server.security.UserRole;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+
+import java.util.List;
+
+import static org.mockito.Mockito.mock;
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
+class UserControllerTest {
+
+    @Autowired
+    private WebApplicationContext context;
+
+    @Autowired
+    private UserCredentialsStore credentialsStore;
+
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
+    private MockMvc mockMvc;
+
+    @TestConfiguration
+    static class TestConfig {
+        @Bean
+        @Primary
+        public Configuration configuration() {
+            return mock(Configuration.class);
+        }
+
+        @Bean
+        @Primary
+        public ExportersManager exportersManager() {
+            return mock(ExportersManager.class);
+        }
+
+        @Bean
+        public JsonMapper fasterxmlObjectMapper() {
+            return new JsonMapper();
+        }
+    }
+
+    @BeforeEach
+    void setUp() {
+        mockMvc = MockMvcBuilders
+                .webAppContextSetup(context)
+                .apply(springSecurity())
+                .build();
+
+        credentialsStore.saveAll(List.of(
+                new UserCredentials("testuser", passwordEncoder.encode("password"), UserRole.USER, true),
+                new UserCredentials("existing", passwordEncoder.encode("pass123"), UserRole.USER, true)
+        ));
+    }
+
+    @Test
+    @WithMockUser(username = "testuser", roles = "USER")
+    void updateUser_changeUsername_returnsOk() throws Exception {
+        mockMvc.perform(put("/api/user")
+                        .header("Origin", "http://localhost")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"newname","currentPassword":"password"}"""))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message").value("Данные обновлены. Выполните повторный вход."));
+    }
+
+    @Test
+    @WithMockUser(username = "testuser", roles = "USER")
+    void updateUser_duplicateUsername_returnsBadRequest() throws Exception {
+        mockMvc.perform(put("/api/user")
+                        .header("Origin", "http://localhost")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"existing","currentPassword":"password"}"""))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Пользователь с таким именем уже существует"));
+    }
+
+    @Test
+    @WithMockUser(username = "testuser", roles = "USER")
+    void updateUser_wrongCurrentPassword_returnsBadRequest() throws Exception {
+        mockMvc.perform(put("/api/user")
+                        .header("Origin", "http://localhost")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"newname","currentPassword":"wrongpass"}"""))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Неверный текущий пароль"));
+    }
+
+    @Test
+    @WithMockUser(username = "testuser", roles = "USER")
+    void updateUser_noChanges_returnsOk() throws Exception {
+        mockMvc.perform(put("/api/user")
+                        .header("Origin", "http://localhost")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"currentPassword":"password"}"""))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message").value("Данные не изменены."));
+    }
+}

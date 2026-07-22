@@ -1,0 +1,50 @@
+{
+    "index_patterns": ["%s-*"],
+    "template": {
+        "settings": {
+            "index.codec": "best_compression",
+            "index.refresh_interval": "%s",
+            "analysis": {
+                "filter": {
+                    "ru_stop": { "type": "stop", "stopwords": "_russian_" },
+                    "ru_stemmer": { "type": "stemmer", "language": "russian" }
+                },
+                "analyzer": {
+                    "ru_msg": {
+                        "type": "custom",
+                        "tokenizer": "standard",
+                        "filter": ["lowercase", "ru_stop", "ru_stemmer"]
+                    }
+                }
+            }
+        },
+        "mappings": {
+            "properties": {
+                "fileName": { "type": "keyword" },
+                "endPosition": { "type": "long" },
+                "lgfEndPosition": { "type": "long" },
+                "Id": { "type": "long" },
+                "dateTime": { "type": "date" },
+                "severity": { "type": "keyword" },
+                "server": { "type": "keyword" },
+                "metadata": { "type": "keyword", "fields": { "text": { "type": "text", "analyzer": "ru_msg" } } },
+                "data": { "type": "text", "analyzer": "ru_msg" },
+                "transactionDateTime": { "type": "date" },
+                "transactionStatus": { "type": "keyword" },
+                "session": { "type": "long" },
+                "mainPort": { "type": "integer" },
+                "transactionNumber": { "type": "long" },
+                "addPort": { "type": "integer" },
+                "computer": { "type": "keyword" },
+                "application": { "type": "keyword" },
+                "userUuid": { "type": "keyword" },
+                "comment": { "type": "text", "analyzer": "ru_msg" },
+                "connection": { "type": "long" },
+                "event": { "type": "keyword" },
+                "metadataUuid": { "type": "keyword" },
+                "dataPresentation": { "type": "text", "analyzer": "ru_msg" },
+                "user": { "type": "keyword" }
+            }
+        }
+    }
+}

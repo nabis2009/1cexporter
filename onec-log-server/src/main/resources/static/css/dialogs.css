@@ -1,0 +1,95 @@
+/*
+ * Modal dialog component.
+ * Adaptive Multi-Density design system.
+ */
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(2px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.dialog-backdrop--open {
+  display: flex;
+}
+
+.dialog {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.12);
+  width: 100%;
+  max-width: 480px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+[data-theme="dark"] .dialog {
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+}
+
+.dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px var(--density-pad-card);
+  border-bottom: 1px solid var(--border);
+}
+
+.dialog-header__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+[data-density="compact"] .dialog-header__title {
+  font-size: 14px;
+}
+
+.dialog-header__close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  color: var(--foreground-muted);
+  background: none;
+  border: none;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.dialog-header__close:hover {
+  background-color: var(--background-alt);
+  color: var(--foreground);
+}
+
+.dialog-body {
+  padding: var(--density-pad-card);
+  overflow-y: auto;
+  flex: 1;
+  font-size: var(--density-font);
+  line-height: 1.5;
+}
+
+.dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px var(--density-pad-card);
+  border-top: 1px solid var(--border);
+}
+
+/* --- Destructive variant --- */
+
+.dialog--destructive .dialog-header__title {
+  color: var(--destructive);
+}

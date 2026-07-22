@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Экспортеры', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/exporters.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Экспортеры</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Управление экспортерами журналов регистрации</p>
+        </div>
+        <button th:if="${isAdmin}" class="btn btn-primary" type="button" data-dialog-open="addExporterDialog">
+            <span class="material-symbols-sharp" style="font-size:18px">add</span>
+            Добавить экспортер
+        </button>
+    </div>
+
+    <!-- Alert placeholder -->
+    <div id="alertPlaceholder"></div>
+
+    <!-- Exporter cards container -->
+    <div class="exporter-cards" id="exporterCards">
+        <div class="card" style="padding:48px;text-align:center">
+            <span class="text-muted">Загрузка экспортеров...</span>
+        </div>
+    </div>
+
+    <!-- ===== Add Exporter Dialog ===== -->
+    <div class="dialog-backdrop" id="addExporterDialog">
+        <div class="dialog" style="max-width:520px">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Добавить экспортер</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="dialog-form">
+                    <div class="form-group">
+                        <label class="form-label" for="exporterMode">Тип добавления</label>
+                        <select class="select" id="exporterMode">
+                            <option value="folder">Папка кластера 1С</option>
+                            <option value="direct">Прямой путь к логам</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="exporterStorage">Хранилище</label>
+                        <select class="select" id="exporterStorage">
+                            <option value="">Загрузка...</option>
+                        </select>
+                    </div>
+
+                    <!-- Cluster folder fields -->
+                    <div id="folderFields">
+                        <div class="form-group">
+                            <label class="form-label" for="clstFolder">Путь к папке кластера</label>
+                            <input class="input font-mono" type="text" id="clstFolder" placeholder="/opt/1cv8/reg_1541">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="clstMask">Маска инфобаз <span class="text-muted">(regexp)</span></label>
+                            <input class="input font-mono" type="text" id="clstMask" placeholder=".*">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="clstTemplate">Шаблон имени</label>
+                            <input class="input" type="text" id="clstTemplate" placeholder="[IBNAME]">
+                        </div>
+                    </div>
+
+                    <!-- Direct path fields -->
+                    <div id="directFields" style="display:none">
+                        <div class="form-group">
+                            <label class="form-label" for="directPath">Путь к инфобазе</label>
+                            <input class="input font-mono" type="text" id="directPath" placeholder="/opt/1cv8/reg_1541/ib-uuid">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="directName">Название базы данных</label>
+                            <input class="input" type="text" id="directName" placeholder="MyDatabase">
+                        </div>
+                    </div>
+
+                    <div class="switch-row" style="margin-top:8px">
+                        <div class="switch-row__info">
+                            <span class="switch-row__label">Включён</span>
+                            <span class="switch-row__desc text-muted">Запустить экспортер сразу после добавления</span>
+                        </div>
+                        <div class="switch-row__control">
+                            <label class="switch">
+                                <input type="checkbox" id="exporterEnabled">
+                                <span class="switch__slider"></span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="alert alert--info" style="margin-top:8px">
+                        <span class="alert__icon material-symbols-sharp">info</span>
+                        <span class="alert__text" id="exporterModeHint">Инфобазы будут обнаружены автоматически из файла 1CV8Clst.lst. Новые инфобазы будут подхвачены при появлении.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-primary" id="btnAddExporter" type="button">Добавить</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Edit Exporter Dialog ===== -->
+    <div class="dialog-backdrop" id="editExporterDialog">
+        <div class="dialog" style="max-width:520px">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Редактировать экспортер</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="dialog-form">
+                    <input type="hidden" id="editId">
+                    <input type="hidden" id="editType">
+
+                    <div class="form-group">
+                        <label class="form-label" for="editStorage">Хранилище</label>
+                        <select class="select" id="editStorage">
+                            <option value="">Загрузка...</option>
+                        </select>
+                    </div>
+
+                    <!-- Folder fields -->
+                    <div id="editFolderFields">
+                        <div class="form-group">
+                            <label class="form-label" for="editFolder">Путь к папке кластера</label>
+                            <input class="input font-mono" type="text" id="editFolder" placeholder="/opt/1cv8/reg_1541">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="editMask">Маска инфобаз <span class="text-muted">(regexp)</span></label>
+                            <input class="input font-mono" type="text" id="editMask" placeholder=".*">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="editTemplate">Шаблон имени</label>
+                            <input class="input" type="text" id="editTemplate" placeholder="[IBNAME]">
+                        </div>
+                    </div>
+
+                    <!-- Direct fields -->
+                    <div id="editDirectFields" style="display:none">
+                        <div class="form-group">
+                            <label class="form-label" for="editPath">Путь к инфобазе</label>
+                            <input class="input font-mono" type="text" id="editPath" placeholder="/opt/1cv8/reg_1541/ib-uuid">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="editName">Название базы данных</label>
+                            <input class="input" type="text" id="editName" placeholder="MyDatabase">
+                        </div>
+                    </div>
+
+                    <div class="switch-row" style="margin-top:8px">
+                        <div class="switch-row__info">
+                            <span class="switch-row__label">Включён</span>
+                            <span class="switch-row__desc text-muted">Экспортер будет запущен</span>
+                        </div>
+                        <div class="switch-row__control">
+                            <label class="switch">
+                                <input type="checkbox" id="editEnabled">
+                                <span class="switch__slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-primary" id="btnSaveExporter" type="button">Сохранить</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Stop Exporter Dialog ===== -->
+    <div class="dialog-backdrop" id="stopExporterDialog">
+        <div class="dialog dialog--destructive" style="max-width:480px">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Остановить экспортер?</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="alert alert--warning">
+                    <span class="alert__icon material-symbols-sharp">warning</span>
+                    <div>
+                        <div class="font-medium" style="margin-bottom:4px">Экспорт будет остановлен</div>
+                        <span class="alert__text">Экспортер <strong id="stopExporterName"></strong> будет остановлен. При следующем запуске экспорт продолжится с последней сохранённой позиции.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-destructive" id="btnConfirmStop" type="button">Остановить</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Delete Exporter Dialog ===== -->
+    <div class="dialog-backdrop" id="deleteExporterDialog">
+        <div class="dialog dialog--destructive" style="max-width:480px">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Удалить экспортер?</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="alert alert--error">
+                    <span class="alert__icon material-symbols-sharp">warning</span>
+                    <div>
+                        <div class="font-medium" style="margin-bottom:4px">Экспортер будет удалён</div>
+                        <span class="alert__text">Экспортер <strong id="deleteExporterName"></strong> будет остановлен и удалён из реестра. Это действие необратимо.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-destructive" id="btnConfirmDelete" type="button">Удалить</button>
+            </div>
+        </div>
+    </div>
+
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/exporters.js}"></script>
+</th:block>
+</body>
+</html>

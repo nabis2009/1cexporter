@@ -1,0 +1,105 @@
+package com.onec.log.server.service;
+
+import com.onec.log.manager.ClstFolder;
+import com.onec.log.manager.ExportersManager;
+import com.onec.log.manager.TemplateItem;
+import com.onec.log.server.dto.ExporterRegistrationDto;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Starts previously registered exporters on application startup.
+ *
+ * <p>Runs after all beans are initialized, reads persisted registrations
+ * from {@link ExporterRegistryService} and starts them via {@link ExportersManager}.
+ */
+@Component
+public class ExporterAutoStarter implements ApplicationRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(ExporterAutoStarter.class);
+
+    private final ExporterRegistryService registryService;
+    private final Optional<ExportersManager> exportersManager;
+
+    public ExporterAutoStarter(ExporterRegistryService registryService,
+                               Optional<ExportersManager> exportersManager) {
+        this.registryService = registryService;
+        this.exportersManager = exportersManager;
+    }
+
+    @Override
+    public void run(ApplicationArguments args) {
+        ExportersManager manager = exportersManager.orElse(null);
+        if (manager == null) {
+            log.debug("ExportersManager not available, skipping auto-start of registered exporters");
+            return;
+        }
+
+        List<ExporterRegistrationDto> registrations = registryService.findAll();
+        if (registrations.isEmpty()) {
+            log.debug("No registered exporters to auto-start");
+            return;
+        }
+
+        log.info("Auto-starting {} registered exporter(s)", registrations.size());
+
+        for (ExporterRegistrationDto reg : registrations) {
+            processRegistration(manager, reg);
+        }
+    }
+
+    private void processRegistration(ExportersManager manager, ExporterRegistrationDto reg) {
+        if (!Boolean.TRUE.equals(reg.getEnabled())) {
+            log.debug("Skipping disabled exporter: {} ({})", reg.getId(),
+                    reg.getName() != null ? reg.getName() : reg.getFolder());
+            return;
+        }
+        if (reg.getStorageIds() == null || reg.getStorageIds().isEmpty()) {
+            log.warn("Skipping exporter {} ({}): no storageIds configured. "
+                    + "Update the exporter with a valid storage binding.",
+                    reg.getId(), reg.getName() != null ? reg.getName() : reg.getFolder());
+            registryService.updateStatus(reg.getId(), "NO_STORAGE");
+            return;
+        }
+        try {
+            startRegistration(manager, reg);
+        } catch (Exception e) {
+            log.warn("Failed to auto-start exporter {}", reg.getId(), e);
+            registryService.updateStatus(reg.getId(), "ERROR");
+        }
+    }
+
+    private void startRegistration(ExportersManager manager, ExporterRegistrationDto reg) {
+        if ("folder".equals(reg.getType())) {
+            startFolderExporter(manager, reg);
+        } else if ("direct".equals(reg.getType())) {
+            boolean started = manager.addDirectExporter(reg.getPath(), reg.getName(), reg.getStorageIds());
+            registryService.updateStatus(reg.getId(), started ? "RUNNING" : "REGISTERED");
+            log.info("Auto-started direct exporter '{}': started={}", reg.getName(), started);
+        }
+    }
+
+    private void startFolderExporter(ExportersManager manager, ExporterRegistrationDto reg) {
+        try {
+            ClstFolder clstFolder = new ClstFolder();
+            clstFolder.setFolder(reg.getFolder());
+            String mask = reg.getMask() != null ? reg.getMask() : ".*";
+            String template = reg.getTemplate() != null ? reg.getTemplate() : "[IBNAME]";
+            clstFolder.setTemplates(List.of(new TemplateItem(mask, template)));
+
+            int started = manager.addClstFolder(clstFolder, reg.getStorageIds(), reg.getId());
+            registryService.updateStatus(reg.getId(), "RUNNING");
+            log.info("Auto-started folder exporter '{}' with {} storage(s): {} info base(s) discovered",
+                    reg.getFolder(), reg.getStorageIds().size(), started);
+        } catch (Exception e) {
+            registryService.updateStatus(reg.getId(), "ERROR");
+            log.warn("Failed to auto-start folder exporter '{}'", reg.getFolder(), e);
+        }
+    }
+}

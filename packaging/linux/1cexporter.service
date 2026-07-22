@@ -1,0 +1,25 @@
+[Unit]
+Description=1C Enterprise Event Log Exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=1cexporter
+EnvironmentFile=-/etc/1cexporter/1cexporter.conf
+ExecStartPre=+/bin/sh -c '[ -f /etc/1cexporter/application.properties ] || { mkdir -p /etc/1cexporter && cp /opt/1cexporter/lib/app/application.properties /etc/1cexporter/application.properties && chmod 640 /etc/1cexporter/application.properties; }'
+ExecStart=/opt/1cexporter/bin/1cexporter
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/1cexporter
+
+[Install]
+WantedBy=multi-user.target

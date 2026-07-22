@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<!--
+  Alert fragment.
+  Usage:
+    th:replace="~{fragments/alert :: alert(type='success', message='Сохранено!')}"
+    th:replace="~{fragments/alert :: alert(type='error',   message='Ошибка подключения')}"
+  Supported types: success, error, warning, info
+-->
+<div th:fragment="alert(type, message)" class="alert"
+     th:classappend="'alert--' + ${type}"
+     th:if="${message}">
+    <span class="alert__icon material-symbols-sharp"
+          th:text="${type == 'success'} ? 'check_circle' :
+                   (${type == 'error'}   ? 'error' :
+                   (${type == 'warning'} ? 'warning' : 'info'))">info</span>
+    <span class="alert__text" th:text="${message}">Message</span>
+</div>
+</html>

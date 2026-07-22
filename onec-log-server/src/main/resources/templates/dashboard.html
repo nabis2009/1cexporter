@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Дашборд', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/dashboard.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div th:replace="~{fragments/page-header :: page-header(
+        title=${pageTitle},
+        subtitle=${pageSubtitle},
+        actionText=null, actionHref=null)}">
+    </div>
+
+    <!-- KPI cards -->
+    <div class="metrics-row">
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">Всего событий</span>
+                <span class="metric-card__value font-mono" id="kpiProcessed">0</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">Скорость экспорта</span>
+                <span class="metric-card__value font-mono" id="kpiSpeed">0 / сек</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">Ошибки</span>
+                <span class="metric-card__value metric-card__value--error font-mono" id="kpiErrors">0</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">Читают</span>
+                <span class="metric-card__value metric-card__value--success font-mono" id="kpiRunning">0</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">В очереди</span>
+                <span class="metric-card__value font-mono" id="kpiWaiting">0</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">Всего</span>
+                <span class="metric-card__value font-mono" id="kpiTotal">0</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Exporters table -->
+    <div class="exporters-section">
+        <div class="exporters-section__header">
+            <h3 class="exporters-section__title font-mono">Экспортеры</h3>
+            <input type="text" class="input exporters-filter" id="exporterFilter"
+                   placeholder="Фильтр по базе данных...">
+        </div>
+        <div class="card">
+            <table class="data-table" id="exportersTable">
+                <thead>
+                <tr>
+                    <th style="width:220px" class="sortable" data-sort="name">База данных</th>
+                    <th style="width:120px" class="sortable" data-sort="eventsPerSecond">Скорость</th>
+                    <th style="width:120px" class="sortable" data-sort="status">Статус</th>
+                    <th style="width:120px" class="sortable" data-sort="queueFill">Очередь</th>
+                    <th style="width:150px" class="sortable" data-sort="storage">Хранилище</th>
+                    <th style="width:120px" class="sortable" data-sort="lastExport">Последний</th>
+                </tr>
+                </thead>
+                <tbody id="exportersBody">
+                <tr>
+                    <td colspan="6" class="text-muted" style="text-align:center">Загрузка...</td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Alerts -->
+    <div id="alertsContainer"></div>
+
+    <!-- System info -->
+    <div class="alert alert--info" id="systemInfo" style="display:none">
+        <span class="alert__icon material-symbols-sharp">info</span>
+        <div>
+            <div class="font-medium" style="margin-bottom:4px">Информация о системе</div>
+            <span class="alert__text" id="systemInfoText"></span>
+        </div>
+    </div>
+
+</section>
+
+<th:block id="page-scripts">
+    <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/stomp.js/2.3.3/stomp.min.js"></script>
+    <script th:src="@{/js/dashboard.js}"></script>
+</th:block>
+</body>
+</html>

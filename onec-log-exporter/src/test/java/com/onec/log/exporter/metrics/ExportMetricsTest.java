@@ -1,0 +1,411 @@
+package com.onec.log.exporter.metrics;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+class ExportMetricsTest {
+
+    @Test
+    void testDeliveryLagRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordDeliveryLag("clickhouse", Duration.ofSeconds(3));
+        metrics.recordDeliveryLag("clickhouse", Duration.ofSeconds(5));
+
+        Timer timer = registry.find("onec.log.delivery.lag").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(2, timer.count());
+        Assertions.assertEquals(8000, timer.totalTime(TimeUnit.MILLISECONDS));
+        Assertions.assertEquals("clickhouse", timer.getId().getTag("destination"));
+    }
+
+    @Test
+    void testIngestLagRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordIngestLag("opensearch", Duration.ofMillis(250));
+
+        Timer timer = registry.find("onec.log.ingest.lag").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(1, timer.count());
+        Assertions.assertEquals("opensearch", timer.getId().getTag("destination"));
+    }
+
+    @Test
+    void testLagIgnoresNullAndNegative() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordDeliveryLag("loki", null);
+        metrics.recordDeliveryLag("loki", Duration.ofSeconds(-5));
+
+        // Nothing recorded for null/negative lag (clock skew / future timestamps), so no meter is created.
+        Assertions.assertNull(registry.find("onec.log.delivery.lag").timer());
+    }
+
+    @Test
+    void testMetricsRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordExport("test-destination", 100, 500);
+
+        Counter counter = registry.find("onec.log.events.exported").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(100.0, counter.count());
+        Assertions.assertEquals("test-destination", counter.getId().getTag("destination"));
+
+        Timer timer = registry.find("onec.log.export.duration").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(1, timer.count());
+        Assertions.assertEquals(500, timer.totalTime(TimeUnit.MILLISECONDS));
+        Assertions.assertEquals("test-destination", timer.getId().getTag("destination"));
+    }
+
+    @Test
+    void testReadMetricsRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordRead("test-source.lgp", 1, 10);
+        metrics.recordRead("test-source.lgp", 1, 15);
+
+        Counter counter = registry.find("onec.log.events.read").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(2.0, counter.count());
+        Assertions.assertEquals("test-source.lgp", counter.getId().getTag("source"));
+
+        Timer timer = registry.find("onec.log.read.duration").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(2, timer.count());
+        Assertions.assertEquals(25, timer.totalTime(TimeUnit.MILLISECONDS));
+        Assertions.assertEquals("test-source.lgp", timer.getId().getTag("source"));
+    }
+
+    @Test
+    void testLostItemsRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordLostItems("clickhouse", 50);
+
+        Counter counter = registry.find("onec.log.events.lost").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(50.0, counter.count());
+        Assertions.assertEquals("clickhouse", counter.getId().getTag("destination"));
+    }
+
+    @Test
+    void testQueryMetricsRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQuery("opensearch", 150);
+
+        Counter counter = registry.find("onec.log.query.executed").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(1.0, counter.count());
+        Assertions.assertEquals("opensearch", counter.getId().getTag("destination"));
+
+        Timer timer = registry.find("onec.log.query.duration").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(1, timer.count());
+        Assertions.assertEquals(150, timer.totalTime(TimeUnit.MILLISECONDS));
+        Assertions.assertEquals("opensearch", timer.getId().getTag("destination"));
+    }
+
+    @Test
+    void testQueryMetricsMultipleInvocations() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQuery("clickhouse", 100);
+        metrics.recordQuery("clickhouse", 200);
+        metrics.recordQuery("clickhouse", 300);
+
+        Counter counter = registry.find("onec.log.query.executed").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(3.0, counter.count());
+
+        Timer timer = registry.find("onec.log.query.duration").timer();
+        Assertions.assertNotNull(timer);
+        Assertions.assertEquals(3, timer.count());
+        Assertions.assertEquals(600, timer.totalTime(TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    void testQueryErrorMetricsRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQueryError("elasticsearch");
+
+        Counter counter = registry.find("onec.log.query.errors").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(1.0, counter.count());
+        Assertions.assertEquals("elasticsearch", counter.getId().getTag("destination"));
+    }
+
+    @Test
+    void testQueryErrorMetricsMultipleInvocations() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQueryError("opensearch");
+        metrics.recordQueryError("opensearch");
+
+        Counter counter = registry.find("onec.log.query.errors").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(2.0, counter.count());
+    }
+
+    @Test
+    void testQueryMetricsPerDestination() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQuery("clickhouse", 100);
+        metrics.recordQuery("opensearch", 200);
+        metrics.recordQueryError("clickhouse");
+        metrics.recordQueryError("opensearch");
+
+        Counter chQueryCounter = registry.find("onec.log.query.executed")
+                .tag("destination", "clickhouse").counter();
+        Counter osQueryCounter = registry.find("onec.log.query.executed")
+                .tag("destination", "opensearch").counter();
+        Assertions.assertNotNull(chQueryCounter);
+        Assertions.assertNotNull(osQueryCounter);
+        Assertions.assertEquals(1.0, chQueryCounter.count());
+        Assertions.assertEquals(1.0, osQueryCounter.count());
+
+        Counter chErrorCounter = registry.find("onec.log.query.errors")
+                .tag("destination", "clickhouse").counter();
+        Counter osErrorCounter = registry.find("onec.log.query.errors")
+                .tag("destination", "opensearch").counter();
+        Assertions.assertNotNull(chErrorCounter);
+        Assertions.assertNotNull(osErrorCounter);
+        Assertions.assertEquals(1.0, chErrorCounter.count());
+        Assertions.assertEquals(1.0, osErrorCounter.count());
+    }
+
+    @Test
+    void testExportWithExporterTag() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordExport("clickhouse", "db1", 100, 500);
+        metrics.recordExport("clickhouse", "db2", 200, 300);
+
+        Counter db1Counter = registry.find("onec.log.events.exported")
+                .tag("destination", "clickhouse")
+                .tag("exporter", "db1").counter();
+        Assertions.assertNotNull(db1Counter);
+        Assertions.assertEquals(100.0, db1Counter.count());
+
+        Counter db2Counter = registry.find("onec.log.events.exported")
+                .tag("destination", "clickhouse")
+                .tag("exporter", "db2").counter();
+        Assertions.assertNotNull(db2Counter);
+        Assertions.assertEquals(200.0, db2Counter.count());
+    }
+
+    @Test
+    void testInitializeForExporter_registersCountersEagerly() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForExporter("loki", "mydb");
+
+        Counter exportedCounter = registry.find("onec.log.events.exported")
+                .tag("destination", "loki")
+                .tag("exporter", "mydb").counter();
+        Assertions.assertNotNull(exportedCounter, "exported counter should be eagerly registered");
+        Assertions.assertEquals(0.0, exportedCounter.count());
+
+        Timer exportTimer = registry.find("onec.log.export.duration")
+                .tag("destination", "loki")
+                .tag("exporter", "mydb").timer();
+        Assertions.assertNotNull(exportTimer, "export timer should be eagerly registered");
+
+        Counter lostCounter = registry.find("onec.log.events.lost")
+                .tag("destination", "loki")
+                .tag("exporter", "mydb").counter();
+        Assertions.assertNotNull(lostCounter, "lost counter should be eagerly registered");
+    }
+
+    @Test
+    void testLostItemsWithExporterTag() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordLostItems("clickhouse", "db1", 10);
+        metrics.recordLostItems("clickhouse", "db2", 20);
+
+        Counter db1Counter = registry.find("onec.log.events.lost")
+                .tag("destination", "clickhouse")
+                .tag("exporter", "db1").counter();
+        Assertions.assertNotNull(db1Counter);
+        Assertions.assertEquals(10.0, db1Counter.count());
+
+        Counter db2Counter = registry.find("onec.log.events.lost")
+                .tag("destination", "clickhouse")
+                .tag("exporter", "db2").counter();
+        Assertions.assertNotNull(db2Counter);
+        Assertions.assertEquals(20.0, db2Counter.count());
+    }
+
+    @Test
+    void testNullRegistryThrowsNPE() {
+        Assertions.assertThrows(NullPointerException.class, () -> new ExportMetrics(null));
+    }
+
+    @Test
+    void testInitializeForDestination_registersCountersEagerly() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForDestination("clickhouse");
+
+        Counter exportedCounter = registry.find("onec.log.events.exported")
+                .tag("destination", "clickhouse").counter();
+        Assertions.assertNotNull(exportedCounter, "exported counter should be eagerly registered");
+        Assertions.assertEquals(0.0, exportedCounter.count());
+
+        Timer exportTimer = registry.find("onec.log.export.duration")
+                .tag("destination", "clickhouse").timer();
+        Assertions.assertNotNull(exportTimer, "export timer should be eagerly registered");
+        Assertions.assertEquals(0, exportTimer.count());
+
+        Counter lostCounter = registry.find("onec.log.events.lost")
+                .tag("destination", "clickhouse").counter();
+        Assertions.assertNotNull(lostCounter, "lost counter should be eagerly registered");
+        Assertions.assertEquals(0.0, lostCounter.count());
+    }
+
+    @Test
+    void testInitializeForDestination_isIdempotent() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForDestination("loki");
+        metrics.initializeForDestination("loki");
+
+        metrics.recordExport("loki", 10, 100);
+
+        Counter counter = registry.find("onec.log.events.exported")
+                .tag("destination", "loki").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(10.0, counter.count());
+    }
+
+    @Test
+    void testInitializeForDestination_nullThrowsNPE() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        Assertions.assertThrows(NullPointerException.class,
+                () -> metrics.initializeForDestination(null));
+    }
+
+    @Test
+    void testRegisterQueueGauge() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        AtomicInteger size = new AtomicInteger(50);
+        AtomicInteger capacity = new AtomicInteger(100);
+
+        metrics.registerQueueGauge("testdb", size::get, capacity::get);
+
+        Gauge sizeGauge = registry.find("onec.log.queue.size")
+                .tag("exporter", "testdb").gauge();
+        Assertions.assertNotNull(sizeGauge, "queue size gauge should be registered");
+        Assertions.assertEquals(50.0, sizeGauge.value());
+
+        Gauge capacityGauge = registry.find("onec.log.queue.capacity")
+                .tag("exporter", "testdb").gauge();
+        Assertions.assertNotNull(capacityGauge, "queue capacity gauge should be registered");
+        Assertions.assertEquals(100.0, capacityGauge.value());
+
+        size.set(75);
+        Assertions.assertEquals(75.0, sizeGauge.value());
+    }
+
+    @Test
+    void testQueueBlockedRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQueueBlocked("testdb");
+        metrics.recordQueueBlocked("testdb");
+
+        Counter counter = registry.find("onec.log.queue.blocked")
+                .tag("exporter", "testdb").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(2.0, counter.count());
+    }
+
+    @Test
+    void testBatchSizeRecording() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordBatchSize("testdb", 500);
+        metrics.recordBatchSize("testdb", 200);
+
+        DistributionSummary summary = registry.find("onec.log.export.batch.size")
+                .tag("exporter", "testdb").summary();
+        Assertions.assertNotNull(summary);
+        Assertions.assertEquals(2, summary.count());
+        Assertions.assertEquals(700.0, summary.totalAmount());
+    }
+
+    @Test
+    void testBatchSizePerExporter() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordBatchSize("db1", 100);
+        metrics.recordBatchSize("db2", 300);
+
+        DistributionSummary db1Summary = registry.find("onec.log.export.batch.size")
+                .tag("exporter", "db1").summary();
+        DistributionSummary db2Summary = registry.find("onec.log.export.batch.size")
+                .tag("exporter", "db2").summary();
+        Assertions.assertNotNull(db1Summary);
+        Assertions.assertNotNull(db2Summary);
+        Assertions.assertEquals(100.0, db1Summary.totalAmount());
+        Assertions.assertEquals(300.0, db2Summary.totalAmount());
+    }
+
+    @Test
+    void testQueueBlockedPerExporter() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordQueueBlocked("db1");
+        metrics.recordQueueBlocked("db2");
+        metrics.recordQueueBlocked("db2");
+
+        Counter db1Counter = registry.find("onec.log.queue.blocked")
+                .tag("exporter", "db1").counter();
+        Counter db2Counter = registry.find("onec.log.queue.blocked")
+                .tag("exporter", "db2").counter();
+        Assertions.assertNotNull(db1Counter);
+        Assertions.assertNotNull(db2Counter);
+        Assertions.assertEquals(1.0, db1Counter.count());
+        Assertions.assertEquals(2.0, db2Counter.count());
+    }
+}

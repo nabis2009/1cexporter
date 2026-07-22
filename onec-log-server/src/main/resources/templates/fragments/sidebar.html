@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<!--
+  Sidebar fragment.
+  Usage:  th:replace="~{fragments/sidebar :: sidebar(activePage='dashboard')}"
+  activePage values: dashboard | exporters | logs | storages | config | health
+-->
+<aside th:fragment="sidebar(activePage)" class="sidebar">
+
+    <!-- ===== Header / Logo ===== -->
+    <div class="sidebar-header">
+        <a href="/" class="sidebar-logo">
+            <span class="sidebar-logo__icon">1C</span>
+            <span class="sidebar-logo__text">1C EXPORTER</span>
+        </a>
+    </div>
+
+    <!-- ===== Density & Theme toggles ===== -->
+    <div class="sidebar-toggles">
+        <div class="toggle-group density-toggle-group">
+            <button type="button" class="toggle-btn"
+                    data-value="comfortable"
+                    onclick="ThemeManager.setDensity('comfortable')">Comfortable</button>
+            <button type="button" class="toggle-btn"
+                    data-value="compact"
+                    onclick="ThemeManager.setDensity('compact')">Compact</button>
+        </div>
+        <div class="toggle-group theme-toggle-group">
+            <button type="button" class="toggle-btn"
+                    data-value="light"
+                    onclick="ThemeManager.setTheme('light')">Light</button>
+            <button type="button" class="toggle-btn"
+                    data-value="dark"
+                    onclick="ThemeManager.setTheme('dark')">Dark</button>
+        </div>
+    </div>
+
+    <!-- ===== Navigation ===== -->
+    <nav class="sidebar-nav">
+
+        <!-- Section: Мониторинг -->
+        <div class="sidebar-section">
+            <span class="sidebar-section__label">Мониторинг</span>
+
+            <a href="/" class="sidebar-nav-item"
+               th:classappend="${activePage == 'dashboard'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">dashboard</span>
+                <span>Дашборд</span>
+            </a>
+            <a href="/exporters" class="sidebar-nav-item"
+               th:classappend="${activePage == 'exporters'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">sync</span>
+                <span>Экспортеры</span>
+            </a>
+        </div>
+
+        <!-- Section: Управление -->
+        <div class="sidebar-section">
+            <span class="sidebar-section__label">Управление</span>
+
+            <a href="/storages" class="sidebar-nav-item"
+               th:if="${isAdmin}"
+               th:classappend="${activePage == 'storages'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">database</span>
+                <span>Хранилища</span>
+            </a>
+            <a href="/settings" class="sidebar-nav-item"
+               th:if="${isAdmin}"
+               th:classappend="${activePage == 'config'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">settings</span>
+                <span>Настройки</span>
+            </a>
+            <a href="/health" class="sidebar-nav-item"
+               th:classappend="${activePage == 'health'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">monitor_heart</span>
+                <span>Health Check</span>
+            </a>
+            <a href="/users" class="sidebar-nav-item"
+               th:if="${isAdmin}"
+               th:classappend="${activePage == 'users'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">group</span>
+                <span>Пользователи</span>
+            </a>
+            <a href="/user" class="sidebar-nav-item"
+               th:classappend="${activePage == 'user'} ? 'sidebar-nav-item--active'">
+                <span class="material-symbols-sharp">person</span>
+                <span>Профиль</span>
+            </a>
+        </div>
+    </nav>
+
+    <!-- ===== Footer ===== -->
+    <div class="sidebar-footer">
+        <span class="sidebar-footer__avatar"
+              th:text="${currentUsername != null ? currentUsername.substring(0, 1).toUpperCase() : 'U'}">A</span>
+        <a href="/user" class="sidebar-footer__profile" style="text-decoration:none;color:inherit">
+            <span class="sidebar-footer__name" th:text="${currentUsername}">Admin</span>
+            <span class="sidebar-footer__role" th:text="${isAdmin} ? 'Администратор' : 'Пользователь'">Администратор</span>
+        </a>
+        <form th:action="@{/logout}" method="post" class="sidebar-footer__logout-form">
+            <button type="submit" class="sidebar-footer__logout" aria-label="Выход" title="Выход">
+                <span class="material-symbols-sharp" aria-hidden="true">logout</span>
+            </button>
+        </form>
+    </div>
+</aside>
+</html>

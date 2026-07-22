@@ -1,0 +1,81 @@
+/*
+ * Exporters page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+.exporter-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Exporter card header --- */
+
+.exp-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--density-pad-card);
+}
+
+.exp-card-header__left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.exp-card-header__name {
+  font-family: var(--font-primary);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+[data-density="compact"] .exp-card-header__name {
+  font-size: 13px;
+}
+
+.exp-card-header__actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* --- Exporter card content --- */
+
+.exp-card-content {
+  display: flex;
+  gap: var(--density-gap);
+  padding: var(--density-pad-card);
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.exp-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.exp-card-field--wide {
+  flex: 1;
+  min-width: 120px;
+}
+
+.exp-card-field__label {
+  font-size: var(--density-font-xs);
+  color: var(--foreground-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 500;
+}
+
+.exp-card-field__value {
+  font-size: var(--density-font);
+  color: var(--foreground);
+}
+
+/* --- Embedded alert in card --- */
+
+.exp-card-alert {
+  margin: 0 var(--density-pad-card) var(--density-pad-card);
+}

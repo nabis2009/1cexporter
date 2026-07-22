@@ -1,0 +1,92 @@
+groups:
+  - name: onec-log-spill
+    rules:
+      - alert: OnecLogSpillStarted
+        expr: increase(onec_log_events_spilled_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Storage {{ $labels.destination }} недоступен, начат spill"
+          description: "За последние 5 минут {{ $value | humanize }} событий ушли в disk spill буфер"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillStarted"
+
+      - alert: OnecLogSpillBacklogGrowing
+        expr: |
+          deriv(onec_log_spill_pending_bytes[15m]) > 0
+          and onec_log_spill_pending_files > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backlog spill {{ $labels.destination }} растёт >15 мин"
+          description: "Pending spill bytes увеличиваются, replay не справляется"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillBacklogGrowing"
+
+      - alert: OnecLogSpillBufferFull
+        expr: increase(onec_log_spill_buffer_full_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Spill buffer {{ $labels.destination }} переполнен — события теряются"
+          description: "Буфер достиг лимита max-size-mb, новые события DROPPED"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillBufferFull"
+
+      - alert: OnecLogSpillReplayFailure
+        expr: |
+          rate(onec_log_events_spill_replayed_total[10m]) == 0
+          and onec_log_spill_pending_files > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replay не прогрессирует для {{ $labels.destination }}"
+          description: "Pending файлы есть, но replay не успевает за 10 минут"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplayFailure"
+
+  - name: onec-log-regression
+    rules:
+      - alert: OnecLogSpillReplaySlow
+        expr: |
+          histogram_quantile(0.95,
+            rate(onec_log_spill_replay_duration_seconds_bucket[10m])) > 5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 replay latency для {{ $labels.destination }} > 5s"
+          description: "Проигрывание spill-файлов стало медленным, может накапливаться backlog"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplaySlow"
+
+      - alert: OnecLogMetricsCardinalityOverflow
+        expr: onec_log_metrics_tracked_exporters >= 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Достигнут лимит cardinality ({{ $value }}) — новые экспортёры → _overflow"
+          description: "Увеличить onec.log.metrics.max-tracked-exporters или оптимизировать число экспортёров"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogMetricsCardinalityOverflow"
+
+      - alert: OnecLogCircuitBreakerMeterLeak
+        expr: count by(name)(onec_log_circuit_breaker_state) > 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CB '{{ $labels.name }}' имеет >1 Gauge → утечка меток"
+          description: "CircuitBreaker.close() не удалил метрики — регрессия, рассмотреть rollback коммита f55a756b"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogCircuitBreakerMeterLeak"
+
+      - alert: OnecLogThreadStarvation
+        expr: |
+          rate(onec_log_queue_blocked_total[5m]) > 10
+          and rate(onec_log_events_exported_total[5m]) < 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Producer blocked, writers idle — возможен pinning на carrier"
+          description: "Проверить JFR на jdk.VirtualThreadPinned; при подтверждении — rollback коммита d7fc7e59"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogThreadStarvation"

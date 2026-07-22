@@ -1,0 +1,76 @@
+{
+  "uid": "1c-loki",
+  "title": "1C Event Log - Loki",
+  "tags": ["1c", "loki"],
+  "timezone": "browser",
+  "time": { "from": "now-7d", "to": "now" },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "database",
+        "type": "query",
+        "label": "Database",
+        "datasource": { "uid": "ds-loki", "type": "loki" },
+        "query": { "type": 1, "label": "database", "stream": "{job=\"1c-eventlog\"}" },
+        "refresh": 2,
+        "includeAll": true,
+        "multi": false,
+        "allValue": ".+"
+      },
+      {
+        "name": "severity",
+        "type": "query",
+        "label": "Severity",
+        "datasource": { "uid": "ds-loki", "type": "loki" },
+        "query": { "type": 1, "label": "severity", "stream": "{job=\"1c-eventlog\"}" },
+        "refresh": 2,
+        "includeAll": true,
+        "multi": false,
+        "allValue": ".+"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events over time",
+      "type": "barchart",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "uid": "ds-loki", "type": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-loki", "type": "loki" },
+          "expr": "sum(count_over_time({job=\"1c-eventlog\", database=~\"$database\", severity=~\"$severity\"} [1h]))",
+          "legendFormat": "events"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Event Log",
+      "type": "logs",
+      "gridPos": { "h": 18, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "uid": "ds-loki", "type": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-loki", "type": "loki" },
+          "expr": "{job=\"1c-eventlog\", database=~\"$database\", severity=~\"$severity\"}",
+          "maxLines": 500
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      }
+    }
+  ],
+  "schemaVersion": 39
+}

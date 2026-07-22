@@ -1,0 +1,436 @@
+package com.onec.log.exporter.clickhouse;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.metrics.micrometer.MicrometerMetricsTrackerFactory;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class ClickHouseClient implements AutoCloseable {
+
+    private static final Logger logger = LoggerFactory.getLogger(ClickHouseClient.class);
+    private static final String JDBC_PREFIX = "jdbc:clickhouse://";
+    // Order matters: longer HTTPS prefixes must precede shorter HTTP ones to avoid false prefix matches
+    private static final List<String> JDBC_PREFIXES = List.of(
+            "jdbc:clickhouse:https://",
+            JDBC_PREFIX,
+            "jdbc:ch:https://",
+            "jdbc:ch://"
+    );
+    private static final String DEFAULT_DATABASE = "default";
+
+    private static final Pattern DB_PARAM_EXTRACT_PATTERN = Pattern.compile("(?i)(?:^|[;?&])Database=([^;?&]+)");
+    private static final Pattern QUERY_PARAM_PATTERN = Pattern.compile("(?i)[;?&]([^=;?&]+)=([^;?&]*)");
+    private static final Pattern SECRET_PARAM_PATTERN = Pattern.compile(
+            "(?i)((?:password|key_store_password)=)[^;?&]*");
+
+    @SuppressWarnings({"java:S5869", "java:S6353"}) // ASCII-only character class is intentional for SQL identifier safety
+    private static final Pattern VALID_DATABASE_NAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_]([a-zA-Z0-9_.\\-]*[a-zA-Z0-9_])?$");
+
+    private static final ConcurrentMap<String, SharedDataSource> SHARED_POOLS = new ConcurrentHashMap<>();
+
+    private final SharedDataSource sharedDataSource;
+    private final String databaseName;
+    private final String poolKey;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    public record PoolSettings(
+            int maxPoolSize,
+            int minIdle,
+            long connectionTimeoutMs,
+            long idleTimeoutMs,
+            long maxLifetimeMs,
+            long leakDetectionThresholdMs
+    ) {
+        public static final PoolSettings DEFAULT = new PoolSettings(10, 2, 30_000, 600_000, 1_800_000, 60_000);
+    }
+
+    private final PoolSettings poolSettings;
+    private final @Nullable MeterRegistry meterRegistry;
+
+    public ClickHouseClient(String connectionString) {
+        this(connectionString, PoolSettings.DEFAULT, null);
+    }
+
+    public ClickHouseClient(String connectionString, PoolSettings poolSettings) {
+        this(connectionString, poolSettings, null);
+    }
+
+    public ClickHouseClient(String connectionString, PoolSettings poolSettings,
+                            @Nullable MeterRegistry meterRegistry) {
+        if (connectionString == null || connectionString.isBlank()) {
+            throw new IllegalArgumentException("Connection string is not specified");
+        }
+        this.poolSettings = poolSettings;
+        this.meterRegistry = meterRegistry;
+
+        String trimmedUrl = connectionString.trim();
+
+        boolean isJdbc = detectJdbcPrefix(trimmedUrl) != null;
+        boolean hasDbParam = DB_PARAM_EXTRACT_PATTERN.matcher(trimmedUrl).find();
+
+        if (!isJdbc && !hasDbParam) {
+            throw new IllegalArgumentException("Invalid connection string format: " + connectionString);
+        }
+
+        this.databaseName = extractDatabaseName(trimmedUrl);
+        ensureDatabaseExists(trimmedUrl, this.databaseName);
+
+        this.poolKey = buildUrlForDatabase(trimmedUrl, this.databaseName);
+        this.sharedDataSource = SHARED_POOLS.compute(poolKey, (key, existing) -> {
+            if (existing != null && !existing.isClosed()) {
+                existing.incrementRefCount();
+                logger.debug("Reusing existing pool for database '{}', refCount={}", databaseName, existing.getRefCount());
+                return existing;
+            }
+            logger.info("Initializing new pool for database '{}' with URL: {}", databaseName, maskSecrets(poolKey));
+            return new SharedDataSource(createDataSource(poolKey, databaseName));
+        });
+    }
+
+    private HikariDataSource createDataSource(String jdbcUrl, String dbName) {
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(jdbcUrl);
+        config.setMaximumPoolSize(poolSettings.maxPoolSize());
+        config.setMinimumIdle(poolSettings.minIdle());
+        config.setConnectionTimeout(poolSettings.connectionTimeoutMs());
+        config.setIdleTimeout(poolSettings.idleTimeoutMs());
+        config.setMaxLifetime(poolSettings.maxLifetimeMs());
+        config.setLeakDetectionThreshold(poolSettings.leakDetectionThresholdMs());
+        config.setPoolName("ClickHousePool-" + dbName);
+        config.setInitializationFailTimeout(10000);
+        if (meterRegistry != null) {
+            config.setMetricsTrackerFactory(new MicrometerMetricsTrackerFactory(meterRegistry));
+        }
+        return new HikariDataSource(config);
+    }
+
+    /**
+     * Подключается к 'default' (или системной базе из URL) и выполняет CREATE DATABASE IF NOT EXISTS.
+     */
+    private void ensureDatabaseExists(String rawConnectionString, String targetDb) {
+        validateDatabaseName(targetDb);
+        String bootstrapUrl = buildUrlForDatabase(rawConnectionString, DEFAULT_DATABASE);
+
+        try (Connection conn = DriverManager.getConnection(bootstrapUrl);
+             Statement stmt = conn.createStatement()) {
+
+            stmt.execute("CREATE DATABASE IF NOT EXISTS `" + targetDb + "`");
+
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                String.format("Failed to ensure database '%s' exists using URL '%s'", targetDb, maskSecrets(bootstrapUrl)), e);
+        }
+    }
+
+    /**
+     * Validates a ClickHouse database name.
+     *
+     * <p>Allowed characters: ASCII letters, digits, underscores, hyphens, and dots.
+     * The name must start with a letter, digit, or underscore. All SQL in this project uses
+     * backtick or double-quote quoting, so ClickHouse accepts these identifiers without issue.
+     *
+     * <p>If the 1C infobase name contains characters outside this set (e.g. Cyrillic, spaces),
+     * use a template in the configuration to sanitize the database name:
+     * {@code onec.log.templates[0].template=my_prefix_[IBNAME]}.
+     *
+     * @param name the database name to validate
+     * @throws IllegalArgumentException if the name is null, blank, or contains invalid characters
+     */
+    public static void validateDatabaseName(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Database name cannot be null or blank");
+        }
+        if (!VALID_DATABASE_NAME_PATTERN.matcher(name).matches()) {
+            throw new IllegalArgumentException(
+                "Invalid database name: " + name +
+                ". Only ASCII letters, digits, underscores, hyphens and dots are allowed");
+        }
+    }
+
+    /**
+     * Извлекает имя базы данных из строки подключения.
+     * Приоритет: Параметр "Database=" > Путь в URL > "default".
+     */
+    public static String extractDatabaseName(String connString) {
+        if (connString == null) {
+            return DEFAULT_DATABASE;
+        }
+        String normalized = connString.trim();
+
+        String fromParam = extractDatabaseFromParam(normalized);
+        if (fromParam != null) {
+            return fromParam;
+        }
+
+        String fromPath = extractDatabaseFromUrlPath(normalized);
+        if (fromPath != null) {
+            return fromPath;
+        }
+
+        return DEFAULT_DATABASE;
+    }
+
+    /**
+     * Returns {@code true} if the connection string explicitly contains a database name
+     * (either as a {@code Database=} parameter or as a path segment after the host).
+     */
+    public static boolean hasDatabaseInUrl(String connectionString) {
+        if (connectionString == null) {
+            return false;
+        }
+        String normalized = connectionString.trim();
+        return extractDatabaseFromParam(normalized) != null
+                || extractDatabaseFromUrlPath(normalized) != null;
+    }
+
+    private static String extractDatabaseFromParam(String connString) {
+        Matcher paramMatcher = DB_PARAM_EXTRACT_PATTERN.matcher(connString);
+        if (paramMatcher.find()) {
+            String val = paramMatcher.group(1).trim();
+            if (!val.isBlank()) {
+                return val;
+            }
+        }
+        return null;
+    }
+
+    private static String extractDatabaseFromUrlPath(String connString) {
+        String prefix = detectJdbcPrefix(connString);
+        if (prefix == null) {
+            return null;
+        }
+
+        String withoutPrefix = connString.substring(prefix.length());
+        int firstSlash = withoutPrefix.indexOf('/');
+        if (firstSlash == -1) {
+            return null;
+        }
+
+        String afterSlash = withoutPrefix.substring(firstSlash + 1);
+        String db = extractFirstPathSegment(afterSlash).trim();
+        return db.isBlank() ? null : db;
+    }
+
+    private static String extractFirstPathSegment(String path) {
+        int endIdx = findFirstIndexOf(path, '/', '?', ';');
+        return endIdx != -1 ? path.substring(0, endIdx) : path;
+    }
+
+    private static int findFirstIndexOf(String str, char... chars) {
+        int minIdx = -1;
+        for (char c : chars) {
+            int idx = str.indexOf(c);
+            if (idx != -1 && (minIdx == -1 || idx < minIdx)) {
+                minIdx = idx;
+            }
+        }
+        return minIdx;
+    }
+
+    /**
+     * Пересобирает URL, принудительно устанавливая имя базы в путь
+     * и преобразуя все параметры в Query формат (?key=val).
+     */
+    private String buildUrlForDatabase(String rawUrl, String targetDb) {
+        String cleanUrl = normalizeToJdbcFormat(rawUrl.trim());
+        // normalizeToJdbcFormat guarantees a known JDBC prefix
+        String prefix = Objects.requireNonNull(detectJdbcPrefix(cleanUrl));
+        String withoutPrefix = cleanUrl.substring(prefix.length());
+
+        HostAndRemainder parsed = splitHostAndRemainder(prefix, withoutPrefix);
+        String queryParams = extractQueryParams(parsed.remainder);
+
+        return parsed.hostPart + "/" + targetDb + queryParams;
+    }
+
+    private String normalizeToJdbcFormat(String url) {
+        if (detectJdbcPrefix(url) != null) {
+            return url;
+        }
+        return JDBC_PREFIX + "localhost:8123/" + url;
+    }
+
+    public static String detectJdbcPrefix(String url) {
+        Objects.requireNonNull(url, "url must not be null");
+        for (String prefix : JDBC_PREFIXES) {
+            if (url.startsWith(prefix)) {
+                return prefix;
+            }
+        }
+        return null;
+    }
+
+    private record HostAndRemainder(String hostPart, String remainder) {}
+
+    private HostAndRemainder splitHostAndRemainder(String prefix, String withoutPrefix) {
+        int firstSlash = withoutPrefix.indexOf('/');
+        int paramSepIdx = findParameterSeparatorIndex(withoutPrefix);
+
+        // Only treat '/' as a path separator if it appears before any parameter separator (';' or '?').
+        // Otherwise the '/' belongs to a parameter value (e.g. trust_store=/Volumes/...).
+        if (firstSlash != -1 && (paramSepIdx == -1 || firstSlash < paramSepIdx)) {
+            return new HostAndRemainder(
+                prefix + withoutPrefix.substring(0, firstSlash),
+                withoutPrefix.substring(firstSlash)
+            );
+        }
+
+        if (paramSepIdx != -1) {
+            return new HostAndRemainder(
+                prefix + withoutPrefix.substring(0, paramSepIdx),
+                withoutPrefix.substring(paramSepIdx)
+            );
+        }
+
+        return new HostAndRemainder(prefix + withoutPrefix, "");
+    }
+
+    private int findParameterSeparatorIndex(String str) {
+        int questionIdx = str.indexOf('?');
+        int semicolonIdx = str.indexOf(';');
+
+        if (questionIdx == -1) return semicolonIdx;
+        if (semicolonIdx == -1) return questionIdx;
+        return Math.min(questionIdx, semicolonIdx);
+    }
+
+    private String extractQueryParams(String remainder) {
+        StringBuilder params = new StringBuilder();
+        Matcher matcher = QUERY_PARAM_PATTERN.matcher(remainder);
+
+        while (matcher.find()) {
+            String key = matcher.group(1).trim();
+            String val = matcher.group(2).trim();
+            if (key.equalsIgnoreCase("Database")) {
+                continue;
+            }
+            if (!params.isEmpty()) {
+                params.append("&");
+            }
+            // Normalize Windows backslashes to forward slashes in path-like values
+            // to prevent URISyntaxException when ClickHouse JDBC driver parses the URL
+            String normalizedVal = val.replace('\\', '/');
+            params.append(key.toLowerCase()).append("=").append(normalizedVal);
+        }
+
+        return params.isEmpty() ? "" : "?" + params;
+    }
+
+    static String maskSecrets(String url) {
+        if (url == null) {
+            return null;
+        }
+        return SECRET_PARAM_PATTERN.matcher(url).replaceAll("$1***");
+    }
+
+    /**
+     * Closes all shared connection pools. Intended for test cleanup (e.g. {@code @AfterAll})
+     * to prevent stale pools pointing to terminated Testcontainers.
+     */
+    public static void closeAllPools() {
+        SHARED_POOLS.keySet().forEach(key -> {
+            SharedDataSource ds = SHARED_POOLS.remove(key);
+            if (ds != null) {
+                ds.close();
+            }
+        });
+    }
+
+    public Connection getConnection() throws SQLException {
+        return sharedDataSource.getConnection();
+    }
+
+    public void execute(String sql) throws SQLException {
+        try (Connection conn = getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute(sql);
+        }
+    }
+
+    public String getDatabaseName() {
+        return databaseName;
+    }
+
+    public boolean isHealthy() {
+        try (Connection conn = getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("SELECT 1");
+            return true;
+        } catch (SQLException e) {
+            logger.warn("Health check failed for database '{}': {}", databaseName, e.getMessage());
+            return false;
+        }
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        if (sharedDataSource != null) {
+            SHARED_POOLS.compute(poolKey, (key, existing) -> {
+                if (existing == null) {
+                    return null;
+                }
+                if (existing.decrementRefCount() <= 0) {
+                    logger.info("Closing pool for database '{}', no more references", databaseName);
+                    existing.close();
+                    return null;
+                }
+                logger.debug("Decremented refCount for database '{}', refCount={}", databaseName, existing.getRefCount());
+                return existing;
+            });
+        }
+    }
+
+    private static class SharedDataSource {
+        private final HikariDataSource dataSource;
+        private final AtomicInteger refCount = new AtomicInteger(1);
+
+        SharedDataSource(HikariDataSource dataSource) {
+            this.dataSource = dataSource;
+        }
+
+        Connection getConnection() throws SQLException {
+            return dataSource.getConnection();
+        }
+
+        void incrementRefCount() {
+            refCount.incrementAndGet();
+        }
+
+        int decrementRefCount() {
+            return refCount.decrementAndGet();
+        }
+
+        int getRefCount() {
+            return refCount.get();
+        }
+
+        boolean isClosed() {
+            return dataSource.isClosed();
+        }
+
+        void close() {
+            if (!dataSource.isClosed()) {
+                dataSource.close();
+            }
+        }
+    }
+}

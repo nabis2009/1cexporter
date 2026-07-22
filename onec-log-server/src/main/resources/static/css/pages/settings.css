@@ -1,0 +1,101 @@
+/*
+ * Settings page styles.
+ * Adaptive Multi-Density design system.
+ */
+
+.settings-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+/* --- Settings card header --- */
+
+.settings-card-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--density-pad-card);
+}
+
+.settings-card-header__title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+[data-density="compact"] .settings-card-header__title {
+  font-size: 13px;
+}
+
+.settings-card-header__desc {
+  font-size: var(--density-font-sm);
+  color: var(--foreground-muted);
+}
+
+/* --- Settings card body --- */
+
+.settings-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--density-gap);
+  padding: var(--density-pad-card);
+  border-top: 1px solid var(--border);
+}
+
+.settings-card-body--switches {
+  gap: calc(var(--density-gap) + 4px);
+}
+
+/* --- Log file settings (collapsible) --- */
+
+.log-file-settings {
+  display: none;
+  flex-direction: column;
+  gap: var(--density-gap);
+}
+
+.log-file-settings--visible {
+  display: flex;
+}
+
+/* --- Log settings --- */
+
+.log-settings-row {
+  display: flex;
+  gap: var(--density-gap);
+}
+
+.log-level-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--density-gap);
+}
+
+.log-level-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.log-level-row__pkg {
+  font-size: var(--density-font);
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.log-level-select {
+  width: 140px;
+  flex-shrink: 0;
+}
+
+[data-density="compact"] .log-level-select {
+  width: 120px;
+}
+
+/* --- Section save button --- */
+
+.settings-section-actions {
+  display: flex;
+  justify-content: flex-end;
+}

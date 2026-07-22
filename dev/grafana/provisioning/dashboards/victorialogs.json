@@ -1,0 +1,82 @@
+{
+  "uid": "1c-victorialogs",
+  "title": "1C Event Log - VictoriaLogs",
+  "tags": ["1c", "victorialogs"],
+  "timezone": "browser",
+  "time": { "from": "now-7d", "to": "now" },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "database",
+        "type": "custom",
+        "label": "Database",
+        "current": { "text": "All", "value": "$__all" },
+        "options": [
+          { "text": "All", "value": "$__all", "selected": true }
+        ],
+        "query": "",
+        "includeAll": true,
+        "allValue": "*"
+      },
+      {
+        "name": "severity",
+        "type": "custom",
+        "label": "Severity",
+        "current": { "text": "All", "value": "$__all" },
+        "options": [
+          { "text": "All", "value": "$__all", "selected": true },
+          { "text": "Error", "value": "Error", "selected": false },
+          { "text": "Warning", "value": "Warning", "selected": false },
+          { "text": "Information", "value": "Information", "selected": false },
+          { "text": "Note", "value": "Note", "selected": false }
+        ],
+        "query": "Error,Warning,Information,Note",
+        "includeAll": true,
+        "allValue": "*"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events over time",
+      "type": "barchart",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "uid": "ds-victorialogs", "type": "victoriametrics-logs-datasource" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-victorialogs", "type": "victoriametrics-logs-datasource" },
+          "expr": "database:${database:raw} AND severity:${severity:raw}",
+          "maxLines": 1000
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Event Log",
+      "type": "logs",
+      "gridPos": { "h": 18, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "uid": "ds-victorialogs", "type": "victoriametrics-logs-datasource" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "uid": "ds-victorialogs", "type": "victoriametrics-logs-datasource" },
+          "expr": "database:${database:raw} AND severity:${severity:raw}",
+          "maxLines": 500
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      }
+    }
+  ],
+  "schemaVersion": 39
+}

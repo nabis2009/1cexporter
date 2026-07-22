@@ -1,0 +1,192 @@
+name: 1cexporter-dev
+
+services:
+  # ============================================
+  # TLS certificate generator (one-off, setup profile)
+  #
+  # Run once before first startup:
+  #   docker compose -f compose.dev.yaml --profile=setup up tls
+  # ============================================
+  tls:
+    profiles:
+      - setup
+    build:
+      context: tls/
+    init: true
+    volumes:
+      - ./tls/entrypoint.sh:/entrypoint.sh:ro
+      - ./tls/certs:/certs
+
+  # ============================================
+  # TLS reverse proxy (nginx) — terminates SSL
+  # for all backends on dedicated ports
+  # ============================================
+  tls-proxy:
+    image: nginx:1.28-alpine
+    ports:
+      - "8443:8443"    # ClickHouse  HTTPS
+      - "9243:9243"    # Elasticsearch HTTPS
+      - "9244:9244"    # OpenSearch HTTPS
+      - "3101:3101"    # Loki HTTPS
+      - "4319:4319"    # Alloy HTTPS
+      - "9429:9429"    # VictoriaLogs HTTPS
+    volumes:
+      - ./tls/certs/server.crt:/etc/tls/server.crt:ro
+      - ./tls/certs/server.key:/etc/tls/server.key:ro
+      - ./tls-proxy/clickhouse.conf:/etc/nginx/conf.d/clickhouse.conf:ro
+      - ./tls-proxy/elasticsearch.conf:/etc/nginx/conf.d/elasticsearch.conf:ro
+      - ./tls-proxy/opensearch.conf:/etc/nginx/conf.d/opensearch.conf:ro
+      - ./tls-proxy/loki.conf:/etc/nginx/conf.d/loki.conf:ro
+      - ./tls-proxy/alloy.conf:/etc/nginx/conf.d/alloy.conf:ro
+      - ./tls-proxy/victorialogs.conf:/etc/nginx/conf.d/victorialogs.conf:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      alloy-backend:
+        condition: service_started
+      victorialogs:
+        condition: service_started
+
+  # ============================================
+  # ClickHouse
+  # ============================================
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    ports:
+      - "8123:8123"   # HTTP (plain)
+      - "9000:9000"   # Native
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: dev
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ============================================
+  # Elasticsearch
+  # ============================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.3.1
+    ports:
+      - "9200:9200"
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ============================================
+  # OpenSearch (plain port 9201 to avoid conflict with ES)
+  # ============================================
+  opensearch:
+    image: opensearchproject/opensearch:3.5.0
+    ports:
+      - "9201:9200"
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ============================================
+  # Logstash (TCP input, codec json_lines)
+  #
+  # 5044 — plain TCP, 5045 — TLS. TLS терминируется самим Logstash
+  # (ssl_enabled в pipeline.conf), а не nginx: nginx из tls-proxy
+  # работает в HTTP-контексте и не может проксировать сырой TCP-поток.
+  # ============================================
+  logstash:
+    image: docker.elastic.co/logstash/logstash:9.3.1
+    ports:
+      - "5044:5044"    # TCP plain
+      - "5045:5045"    # TCP over TLS
+    volumes:
+      # Перекрываем дефолтный logstash.conf из образа: он поднимает beats input
+      # на 5044 и конфликтует с нашим tcp input (Address already in use).
+      - ./logstash/pipeline.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+      - ./tls/certs/server.crt:/etc/tls/server.crt:ro
+      - ./tls/certs/server-pkcs8.key:/etc/tls/server-pkcs8.key:ro
+    environment:
+      LS_JAVA_OPTS: "-Xms1g -Xmx1g"
+      XPACK_MONITORING_ENABLED: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/stats >/dev/null && bash -c 'echo > /dev/tcp/localhost/5044' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ============================================
+  # Loki
+  # ============================================
+  loki:
+    image: grafana/loki:3.6.7
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/loki", "-health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # ============================================
+  # Alloy (plain proxy + backend)
+  # ============================================
+  alloy:
+    image: nginx:1.28-alpine
+    ports:
+      - "4318:4318"
+    volumes:
+      - ./alloy-proxy/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - alloy-backend
+
+  alloy-backend:
+    image: grafana/alloy:v1.13.0
+    command: ["run", "--stability.level=experimental", "--server.http.listen-addr=0.0.0.0:12345", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+
+  # ============================================
+  # VictoriaLogs
+  # ============================================
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.48.0
+    ports:
+      - "9428:9428"
+
+  # ============================================
+  # Grafana (UI for ClickHouse, Elasticsearch, OpenSearch, Loki, VictoriaLogs)
+  # ============================================
+  grafana:
+    build:
+      context: grafana/
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro

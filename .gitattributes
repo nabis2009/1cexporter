@@ -1,0 +1,64 @@
+# Auto-detect text files and perform LF normalization
+* text=auto
+
+# Sonar Scanner
+bin/sonar-scanner text eol=lf
+
+# Custom for Visual Studio
+*.cs     diff=csharp
+*.sln    merge=union
+*.csproj merge=union
+*.vbproj merge=union
+*.fsproj merge=union
+*.dbproj merge=union
+
+# Standard to msysgit
+*.doc    diff=astextplain
+*.DOC    diff=astextplain
+*.docx   diff=astextplain
+*.DOCX   diff=astextplain
+*.dot    diff=astextplain
+*.DOT    diff=astextplain
+*.pdf    diff=astextplain
+*.PDF    diff=astextplain
+*.rtf    diff=astextplain
+*.RTF    diff=astextplain
+
+# Java sources
+*.java text diff=java
+*.properties text
+*.xml text
+*.yml text
+*.yaml text
+*.html text
+*.css text
+*.js text
+*.sql text
+*.md text
+
+# Maven Wrapper
+mvnw text eol=lf
+mvnw.cmd text eol=crlf
+
+# Binary files
+*.jar binary
+*.war binary
+*.ear binary
+*.zip binary
+*.tar.gz binary
+*.rar binary
+*.class binary
+*.dll binary
+*.exe binary
+*.so binary
+*.7z binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+
+# Git LFS: 1C event log test data
+smoke-test/testdata/*.lgp filter=lfs diff=lfs merge=lfs -text
+smoke-test/testdata/*.lgf filter=lfs diff=lfs merge=lfs -text
+smoke-test/testdata/*.lgx filter=lfs diff=lfs merge=lfs -text

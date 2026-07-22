@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layout/base :: layout('Хранилища', ~{:: #head-extra}, ~{:: #content}, ~{:: #page-scripts})}">
+<th:block id="head-extra">
+    <link rel="stylesheet" th:href="@{/css/pages/storages.css}">
+</th:block>
+<section id="content">
+
+    <!-- Page header -->
+    <div class="page-header">
+        <div class="page-header__text">
+            <h2 class="page-header__title" th:text="${pageTitle}">Хранилища</h2>
+            <p class="page-header__subtitle text-muted" th:text="${pageSubtitle}">Управление хранилищами данных</p>
+        </div>
+        <button th:if="${isAdmin}" class="btn btn-primary" type="button" id="btnOpenAddDialog">
+            <span class="material-symbols-sharp" style="font-size:18px">add</span>
+            Добавить хранилище
+        </button>
+    </div>
+
+    <!-- Info alert -->
+    <div class="alert alert--info" style="margin-bottom:24px">
+        <span class="alert__icon material-symbols-sharp">info</span>
+        <span class="alert__text">Поддерживаемые типы хранилищ: ClickHouse, Elasticsearch, OpenSearch, Logstash, Grafana Loki, Grafana Alloy (OTLP), VictoriaLogs, Файл (JSON/CSV/LOG). Каждое хранилище может использоваться несколькими экспортерами одновременно.</span>
+    </div>
+
+    <!-- Alert placeholder -->
+    <div id="alertPlaceholder"></div>
+
+    <!-- Storage cards container -->
+    <div class="storage-cards" id="storageCards">
+        <!-- JS will render cards -->
+    </div>
+
+    <!-- ===== Add Storage Dialog ===== -->
+    <div class="dialog-backdrop" id="addStorageDialog">
+        <div class="dialog" style="max-width:520px">
+            <div class="dialog-header">
+                <span class="dialog-header__title" id="addStorageDialogTitle">Добавить хранилище</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="dialog-form">
+                    <input type="hidden" id="storageId" value="">
+                    <div class="form-group">
+                        <label class="form-label" for="storageType">Тип хранилища</label>
+                        <select class="select" id="storageType">
+                            <option value="clickhouse">ClickHouse</option>
+                            <option value="elasticsearch">Elasticsearch</option>
+                            <option value="opensearch">OpenSearch</option>
+                            <option value="logstash">Logstash</option>
+                            <option value="loki">Grafana Loki</option>
+                            <option value="alloy">Grafana Alloy (OTLP)</option>
+                            <option value="victorialogs">VictoriaLogs</option>
+                            <option value="file">Файл (JSON/CSV/LOG)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="storageName">Название подключения</label>
+                        <input class="input" type="text" id="storageName" placeholder="Production ClickHouse">
+                    </div>
+                    <!-- Common fields (URL, User, Password) — hidden for file type -->
+                    <div id="commonFields">
+                        <div class="form-group">
+                            <label class="form-label" for="storageUrl">URL / JDBC строка</label>
+                            <input class="input font-mono" type="text" id="storageUrl" placeholder="jdbc:clickhouse://localhost:8123/default">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="storageUser">Пользователь</label>
+                            <input class="input" type="text" id="storageUser" placeholder="default">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="storagePassword">Пароль</label>
+                            <input class="input" type="password" id="storagePassword" placeholder="Пароль">
+                        </div>
+                    </div>
+
+                    <!-- File-specific fields -->
+                    <div class="storage-type-fields" id="fileFields" style="display:none">
+                        <div class="form-group">
+                            <label class="form-label" for="fileOutputDir">Путь к директории</label>
+                            <input class="input font-mono" type="text" id="fileOutputDir" placeholder="/var/lib/1cexporter/export">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="fileFormat">Формат файла</label>
+                            <select class="select" id="fileFormat">
+                                <option value="json">JSON</option>
+                                <option value="csv">CSV</option>
+                                <option value="log">LOG</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="fileMaxSize">Макс. размер файла (MB)</label>
+                            <input class="input" type="number" id="fileMaxSize" min="1" value="100" placeholder="100">
+                        </div>
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">Ротация файлов</span>
+                                <span class="switch-row__desc text-muted">Создавать новый файл при превышении размера</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="fileRotation" checked>
+                                    <span class="switch__slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Index rotation / API Key — ES, OpenSearch, Logstash -->
+                    <div class="storage-type-fields" id="indexFields" style="display:none">
+                        <div class="separator"></div>
+                        <div class="form-group">
+                            <label class="form-label" for="storageSeparation">Ротация индексов</label>
+                            <select class="select" id="storageSeparation">
+                                <option value="H">По часам (H)</option>
+                                <option value="D">По дням (D)</option>
+                                <option value="M">По месяцам (M)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="storageApiKey">API Key</label>
+                            <input class="input" type="password" id="storageApiKey" placeholder="API Key">
+                        </div>
+                    </div>
+
+                    <!-- Loki-specific fields -->
+                    <div class="storage-type-fields" id="lokiFields" style="display:none">
+                        <div class="separator"></div>
+                        <div class="form-group">
+                            <label class="form-label" for="lokiBearerToken">Bearer Token</label>
+                            <input class="input" type="password" id="lokiBearerToken" placeholder="Bearer Token">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="lokiTenantId">Tenant ID</label>
+                            <input class="input" type="text" id="lokiTenantId" placeholder="X-Scope-OrgID">
+                        </div>
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">GZIP сжатие</span>
+                                <span class="switch-row__desc text-muted">Сжимать данные при отправке</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="lokiGzip" checked>
+                                    <span class="switch__slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">Protobuf</span>
+                                <span class="switch-row__desc text-muted">Protobuf + Snappy вместо JSON + GZIP</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="lokiProtobuf">
+                                    <span class="switch__slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Alloy-specific fields -->
+                    <div class="storage-type-fields" id="alloyFields" style="display:none">
+                        <div class="separator"></div>
+                        <div class="form-group">
+                            <label class="form-label" for="alloyBearerToken">Bearer Token</label>
+                            <input class="input" type="password" id="alloyBearerToken" placeholder="Bearer Token">
+                        </div>
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">GZIP сжатие</span>
+                                <span class="switch-row__desc text-muted">Сжимать данные при отправке</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="alloyGzip" checked>
+                                    <span class="switch__slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- VictoriaLogs-specific fields -->
+                    <div class="storage-type-fields" id="victoriaLogsFields" style="display:none">
+                        <div class="separator"></div>
+                        <div class="form-group">
+                            <label class="form-label" for="vlBearerToken">Bearer Token</label>
+                            <input class="input" type="password" id="vlBearerToken" placeholder="Bearer Token">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="vlAccountId">Account ID</label>
+                            <input class="input" type="text" id="vlAccountId" placeholder="AccountID">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="vlProjectId">Project ID</label>
+                            <input class="input" type="text" id="vlProjectId" placeholder="ProjectID">
+                        </div>
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">GZIP сжатие</span>
+                                <span class="switch-row__desc text-muted">Сжимать данные при отправке</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="vlGzip" checked>
+                                    <span class="switch__slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="separator"></div>
+
+                    <!-- SSL/TLS section -->
+                    <div class="ssl-section">
+                        <div class="switch-row">
+                            <div class="switch-row__info">
+                                <span class="switch-row__label">SSL / TLS</span>
+                                <span class="switch-row__desc text-muted">Использовать защищённое подключение</span>
+                            </div>
+                            <div class="switch-row__control">
+                                <label class="switch">
+                                    <input type="checkbox" id="storageSsl">
+                                    <span class="switch__slider"></span>
+                                </label>
+                                <span class="switch__status" id="storageSslStatus">Выключен</span>
+                            </div>
+                        </div>
+
+                        <div class="ssl-fields" id="sslFields" style="display:none">
+                            <div class="form-group">
+                                <label class="form-label" for="storageCert">Сертификат (cert)</label>
+                                <input class="input" type="text" id="storageCert" placeholder="/path/to/cert.pem">
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="storageKey">Ключ (key)</label>
+                                <input class="input" type="text" id="storageKey" placeholder="/path/to/key.pem">
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="storageTruststore">Truststore</label>
+                                <input class="input" type="text" id="storageTruststore" placeholder="/path/to/truststore.jks">
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="storageTruststorePassword">Пароль truststore</label>
+                                <input class="input" type="password" id="storageTruststorePassword" placeholder="Пароль (если задан)">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="alert alert--info" style="margin-top:8px">
+                        <span class="alert__icon material-symbols-sharp">info</span>
+                        <span class="alert__text">Подключение будет проверено автоматически после сохранения.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-primary" id="btnAddStorage" type="button">Сохранить</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Delete Storage Dialog ===== -->
+    <div class="dialog-backdrop" id="deleteStorageDialog">
+        <div class="dialog dialog--destructive" style="max-width:480px">
+            <div class="dialog-header">
+                <span class="dialog-header__title">Удалить хранилище?</span>
+                <button class="dialog-header__close" data-dialog-close type="button">
+                    <span class="material-symbols-sharp">close</span>
+                </button>
+            </div>
+            <div class="dialog-body">
+                <div class="alert alert--warning">
+                    <span class="alert__icon material-symbols-sharp">warning</span>
+                    <div>
+                        <div class="font-medium" style="margin-bottom:4px">Это действие необратимо</div>
+                        <span class="alert__text">Хранилище <strong id="deleteStorageName"></strong> будет удалено. Все связанные экспортеры будут остановлены. Данные в хранилище не будут затронуты.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dialog-footer">
+                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
+                <button class="btn btn-destructive" id="btnConfirmDelete" type="button">Удалить</button>
+            </div>
+        </div>
+    </div>
+
+</section>
+
+<th:block id="page-scripts">
+    <script th:src="@{/js/storages.js}"></script>
+</th:block>
+</body>
+</html>
