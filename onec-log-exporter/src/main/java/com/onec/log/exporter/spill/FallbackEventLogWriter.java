@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Decorator over {@link EventLogWriter} providing graceful degradation via disk spill.
@@ -48,6 +49,8 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
     private final SpillReplayService replayService;
     private final @Nullable ExportMetrics metrics;
     private final @Nullable String destination;
+    /** Guards {@link #close()} against repeat entry — see the javadoc there. */
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /**
      * Creates a new fallback writer wrapping the primary storage.
@@ -150,8 +153,26 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
         replayService.setSpillWatermarkCoordinator(coordinator);
     }
 
+    /**
+     * Closes the replay service, the spill writer and the primary writer, aggregating failures.
+     * Idempotent: repeat calls return immediately.
+     *
+     * <p>The guard brings this decorator to the same invariant as the storages it wraps
+     * ({@code ClickHouseStorage}, {@code AbstractHttpStorage} and the others all guard their
+     * {@code close()}). It does not fix a reachable defect today — every delegate below is
+     * already idempotent on its own — but with spill enabled by default this decorator is the
+     * outermost writer, so a non-idempotent resource added here later would break silently.
+     *
+     * <p>Unlike the storages, nothing is lost by not re-running a partially failed close: the
+     * chain below already attempts every delegate and aggregates the failures, so each delegate
+     * has had its {@code close()} either way.
+     */
     @Override
     public void close() throws Exception {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+
         Exception first = null;
 
         try {

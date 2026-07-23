@@ -400,6 +400,111 @@ class ExportersManagerTest {
         assertEquals(5, semaphore.availablePermits());
     }
 
+    // === Владение writer'ом: закрытие ровно один раз в окне до создания экспортёра ===
+
+    /**
+     * Отказ конструктора {@code EventLogExporter} — единственное окно, где writer'ом ещё
+     * никто не владеет и закрыть его больше некому.
+     *
+     * <p>{@code portion = 0} валится в {@code validateSettings()} внутри конструктора:
+     * {@code checkSettings()} менеджера проверяет только {@code writingMaxDop} и
+     * {@code collectedFactor}, поэтому отказ доживает ровно до нужной точки.
+     *
+     * <p>Считать закрытия на одном экземпляре нельзя: отказ уходит в общий catch
+     * {@code runSessionWithErrorHandling}, который не выставляет shutdownToken, поэтому
+     * цикл ретрая повторяется и запрашивает у фабрики новый writer на каждой итерации.
+     * Утверждение — «каждый выданный экземпляр закрыт ровно один раз».
+     */
+    @Test
+    void testExporterConstructorFailure_ClosesEveryIssuedWriterExactlyOnce() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{1,{\"uuid1\",0,0,0,0,\"DB1\"}}}");
+        Path logFolder = tempDir.resolve("uuid1").resolve("1Cv8Log");
+        Files.createDirectories(logFolder);
+        Files.createFile(logFolder.resolve("1Cv8.lgf"));
+
+        ClstFolder folder = new ClstFolder();
+        folder.setFolder(tempDir.toString());
+        folder.setTemplates(Collections.singletonList(new TemplateItem(".*", "[IBNAME]")));
+
+        configuration.setEnabled(true);
+        configuration.setClstFolders(Collections.singletonList(folder));
+        // storageType намеренно не выставляется: фабрика подменена ниже, а
+        // Configuration.storageType читает только DefaultStorageFactory.
+        configuration.setPortion(0);
+
+        var issued = new java.util.concurrent.CopyOnWriteArrayList<CountingWriter>();
+        StorageFactory factory = _ -> {
+            var writer = new CountingWriter();
+            issued.add(writer);
+            return writer;
+        };
+
+        try (ExportersManager manager = new ExportersManager(configuration, factory)) {
+            manager.start();
+            // Ждём именно закрытия, а не выдачи: между созданием writer'а и его закрытием
+            // в createExporter есть промежуток, и проверка сразу после выдачи гонялась бы.
+            assertTrue(awaitCondition(() -> !issued.isEmpty() && issued.get(0).closeCount.get() > 0),
+                    "Expected the first issued writer to be closed by the failing session");
+        }
+
+        assertEquals(1, issued.get(0).closeCount.get(),
+                "Writer must be closed exactly once (leak guard: never zero)");
+        for (CountingWriter writer : issued) {
+            assertTrue(writer.closeCount.get() <= 1,
+                    "No writer may be closed more than once, got " + writer.closeCount.get());
+        }
+    }
+
+    /** Writer, который только считает закрытия: запись до неё не доходит. */
+    private static final class CountingWriter implements com.onec.log.core.EventLogWriter {
+        private final java.util.concurrent.atomic.AtomicInteger closeCount =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        @Override
+        public java.util.concurrent.CompletableFuture<Void> writeEventLogDataAsync(
+                java.util.List<com.onec.log.model.EventLogItem> entities) {
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public void close() {
+            closeCount.incrementAndGet();
+        }
+    }
+
+    // === addClstFolder: типы исключений не должны поехать после рефакторинга ===
+
+    @Test
+    void testAddClstFolder_InvalidTemplateMask_ThrowsConfigurationException() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{1,{\"uuid1\",0,0,0,0,\"DB1\"}}}");
+
+        ClstFolder folder = new ClstFolder();
+        folder.setFolder(tempDir.toString());
+        // Невалидный regex — падает конструктор ClstWatcher, watcher закрывать нечего
+        folder.setTemplates(Collections.singletonList(new TemplateItem("[", "[IBNAME]")));
+
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            manager.start();
+            assertThrows(com.onec.log.core.exception.ConfigurationException.class,
+                    () -> manager.addClstFolder(folder));
+        }
+    }
+
+    @Test
+    void testAddClstFolder_MissingClstFile_WrappedInConfigurationException() {
+        // Каталог существует, но 1CV8Clst.lst нет: LogFileNotFoundException из ClstWatcher
+        // должен приехать наружу завёрнутым в ConfigurationException.
+        ClstFolder folder = new ClstFolder();
+        folder.setFolder(tempDir.toString());
+        folder.setTemplates(Collections.singletonList(new TemplateItem(".*", "[IBNAME]")));
+
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            manager.start();
+            assertThrows(com.onec.log.core.exception.ConfigurationException.class,
+                    () -> manager.addClstFolder(folder));
+        }
+    }
+
     private static boolean awaitCondition(java.util.function.BooleanSupplier condition) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {

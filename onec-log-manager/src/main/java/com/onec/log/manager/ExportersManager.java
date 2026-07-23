@@ -201,17 +201,14 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
                 continue;
             }
 
-            ClstWatcher watcher = null;
             try {
-                watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
-                watcher.getInfoBases().forEach((path, infoBase) ->
-                        startExporter(path, infoBase.name(), infoBase.dataBaseName()));
-                watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
-                watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+                ClstWatcher watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
+                wireWatcher(watcher, null);
                 clstWatchers.add(watcher);
             } catch (Exception e) {
                 logger.error("Failed to start watcher for folder: {}", clstFolder.getFolder(), e);
-                closeWatcherSafely(watcher);
+                // closeWatcherSafely здесь не нужен: отказ wiring'а закрывает wireWatcher,
+                // а отказ конструктора закрывать нечего.
             }
         }
     }
@@ -458,32 +455,61 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
                     .addAll(storageIds);
         }
 
-        var started = new AtomicInteger();
-
-        ClstWatcher watcher = null;
+        int started;
         watcherLock.lock();
         try {
-            watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
-            watcher.getInfoBases().forEach((path, infoBase) -> {
-                int count = startExporter(path, infoBase.name(), infoBase.dataBaseName(), storageIds);
-                started.addAndGet(count);
-            });
-            watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
-            watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+            ClstWatcher watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
+            started = wireWatcher(watcher, storageIds);
             clstWatchers.add(watcher);
             if (tag != null) {
                 taggedWatchers.put(tag, watcher);
             }
         } catch (ConfigurationException e) {
+            // Остаётся только ради типа: не заворачивать своё исключение в своё.
+            // К закрытию ресурсов эта ветка отношения больше не имеет.
             throw e;
         } catch (Exception e) {
-            closeWatcherSafely(watcher);
+            // ClstWatcher объявляет checked IOException, поэтому не RuntimeException.
             throw new ConfigurationException("Failed to start watcher for folder: " + clstFolder.getFolder(), e);
         } finally {
             watcherLock.unlock();
         }
 
-        return started.get();
+        return started;
+    }
+
+    /**
+     * Стартует экспортёры инфобаз watcher'а и подписывает его на изменения состава.
+     *
+     * <p>При отказе закрывает {@code watcher}: владение остаётся у вызывающего до
+     * возврата из этого метода, и регистрировать закрытый watcher в реестрах нельзя.
+     * Поэтому {@code clstWatchers.add} намеренно оставлен в вызывающем коде — иначе
+     * отказ после успешной регистрации оставил бы в реестре закрытый объект.
+     * Экспортёры, успевшие стартовать до отказа, при этом НЕ останавливаются —
+     * поведение обоих исходных блоков сохранено.
+     *
+     * <p>{@code catch (RuntimeException)} перехватывает и {@link ConfigurationException}:
+     * {@code OnecLogException} наследует {@code RuntimeException}. На этом держится
+     * вся конструкция — checked-исключений тело метода не бросает.
+     *
+     * @param storageIds идентификаторы хранилищ или {@code null} для конфигурации по умолчанию
+     * @return количество запущенных экспортёров
+     */
+    private int wireWatcher(ClstWatcher watcher, @Nullable List<String> storageIds) {
+        try {
+            int started = 0;
+            for (var entry : watcher.getInfoBases().entrySet()) {
+                ClstWatcher.InfoBase infoBase = entry.getValue();
+                started += startExporter(entry.getKey(), infoBase.name(),
+                        infoBase.dataBaseName(), storageIds);
+            }
+            watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
+            watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+            return started;
+        } catch (RuntimeException e) {
+            closeWatcherSafely(watcher);
+            throw e;
+        }
     }
 
     /**
@@ -901,6 +927,11 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         } finally {
             sessionCancelled = sessionToken.get();
             sessionTokens.remove(compositeKey, sessionToken);
+            // storageType выставляется до создания экспортёра, поэтому при отказе сессии
+            // остаётся stale на время sleepBeforeRetry и первых строк следующей сессии.
+            // Снимаем здесь, а не в createExporter: обработчики выше логируют ошибку на
+            // этом же потоке и должны видеть тип хранилища.
+            MdcContextManager.clearStorageType();
         }
         return sessionCancelled;
     }
@@ -933,37 +964,57 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
                                         AtomicBoolean cancellationToken, ExportContext baseContext,
                                         @Nullable String storageId,
                                         @Nullable String storageQualifier) throws InterruptedException {
-        EventLogWriter storage = getStorage(dataBaseName, storageId, storageQualifier);
-        try {
-            runExporter(storage, dataBaseName, logFolder, cancellationToken, baseContext);
-        } catch (Exception e) {
-            closeStorageSafely(storage, dataBaseName);
-            throw e;
-        }
+        runExporter(getStorage(dataBaseName, storageId, storageQualifier),
+                dataBaseName, logFolder, cancellationToken, baseContext);
     }
 
     private void runExporter(EventLogWriter storage, String dataBaseName, File logFolder,
                              AtomicBoolean cancellationToken, ExportContext baseContext) throws InterruptedException {
-        EventLogExporterSettings settings = createExporterSettings(logFolder);
-        ParserMetrics pm = this.parserMetrics.get();
-        ConverterMetrics cm = this.converterMetrics.get();
-        EventPresentationMapper mapper = this.presentationMapper;
-        com.onec.log.core.EventLogReaderFactory readerFactory =
-                (s, p) -> new EventLogReaderAdapter(s, p, converter, pm, cm, mapper);
-
-        String resolvedStorageType = StorageDestinationResolver.resolve(storage);
-        MdcContextManager.setStorageType(resolvedStorageType);
-
-        StorageType storageType = resolveStorageType(resolvedStorageType);
-        ExportContext sessionContext = new ExportContext(
-                baseContext.exporterId(), dataBaseName, null, storageType);
-
-        Logger exporterLogger = LoggerFactory.getLogger(EventLogExporter.class);
-        try (EventLogExporter exporter = new EventLogExporter(settings, storage,
-                storage instanceof com.onec.log.core.EventLogPositionReader positionReader ? positionReader : null,
-                readerFactory, exporterLogger, exportMetrics.get(), sessionContext)) {
+        // Владение storage переходит к экспортёру при успешном создании: его закроет
+        // EventLogExporter.close(). Закрывать storage здесь нельзя — при исчерпании
+        // бюджета shutdown close() возвращает управление, пока поток-закрыватель ещё
+        // жив, и второй close() вошёл бы в writer параллельно первому.
+        try (EventLogExporter exporter = createExporter(storage, dataBaseName, logFolder, baseContext)) {
             exporter.setObservationRegistry(observationRegistry.get());
             exporter.start(cancellationToken);
+        }
+    }
+
+    /**
+     * Собирает экспортёр для сессии.
+     *
+     * <p>При отказе закрывает {@code storage}: до возврата из этого метода writer'ом
+     * ещё никто не владеет, и закрыть его больше некому. Окно достижимо — конструктор
+     * {@code EventLogExporter} валидирует настройки и бросает при некорректных.
+     * Без этого закрытия каждая итерация цикла ретрая утекала бы writer'ом.
+     *
+     * <p>{@code catch (RuntimeException)} достаточно: ни подготовка настроек, ни
+     * резолв типа хранилища, ни конструктор экспортёра checked-исключений не объявляют.
+     */
+    private EventLogExporter createExporter(EventLogWriter storage, String dataBaseName,
+                                            File logFolder, ExportContext baseContext) {
+        try {
+            EventLogExporterSettings settings = createExporterSettings(logFolder);
+            ParserMetrics pm = this.parserMetrics.get();
+            ConverterMetrics cm = this.converterMetrics.get();
+            EventPresentationMapper mapper = this.presentationMapper;
+            com.onec.log.core.EventLogReaderFactory readerFactory =
+                    (s, p) -> new EventLogReaderAdapter(s, p, converter, pm, cm, mapper);
+
+            String resolvedStorageType = StorageDestinationResolver.resolve(storage);
+            MdcContextManager.setStorageType(resolvedStorageType);
+
+            StorageType storageType = resolveStorageType(resolvedStorageType);
+            ExportContext sessionContext = new ExportContext(
+                    baseContext.exporterId(), dataBaseName, null, storageType);
+
+            Logger exporterLogger = LoggerFactory.getLogger(EventLogExporter.class);
+            return new EventLogExporter(settings, storage,
+                    storage instanceof com.onec.log.core.EventLogPositionReader positionReader ? positionReader : null,
+                    readerFactory, exporterLogger, exportMetrics.get(), sessionContext);
+        } catch (RuntimeException e) {
+            closeStorageSafely(storage, dataBaseName);
+            throw e;
         }
     }
 

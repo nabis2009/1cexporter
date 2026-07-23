@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -117,6 +118,20 @@ class CompositeEventLogWriterTest {
 
         verify(writer1).close();
         verify(writer2).close();
+    }
+
+    @Test
+    void close_isIdempotent() throws Exception {
+        EventLogWriter writer1 = mock(EventLogWriter.class);
+        EventLogWriter writer2 = mock(EventLogWriter.class);
+
+        var composite = new CompositeEventLogWriter(List.of(writer1, writer2));
+        composite.close();
+        composite.close();
+
+        // Моки считают вызовы, а не эффекты: без гарда каждый ребёнок получил бы close() дважды.
+        verify(writer1, times(1)).close();
+        verify(writer2, times(1)).close();
     }
 
     @Test

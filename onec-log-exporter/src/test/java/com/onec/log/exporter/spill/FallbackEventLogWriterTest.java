@@ -149,6 +149,17 @@ class FallbackEventLogWriterTest {
     }
 
     @Test
+    void shouldCloseOnlyOnceWhenClosedRepeatedly() throws Exception {
+        fallbackWriter.close();
+        fallbackWriter.close();
+
+        // Моки считают вызовы, а не эффекты: без гарда каждый делегат получил бы close() дважды.
+        verify(replayService, times(1)).close();
+        verify(spillWriter, times(1)).close();
+        verify(primaryWriter, times(1)).close();
+    }
+
+    @Test
     void shouldCloseAllResourcesEvenOnFailure() throws Exception {
         doThrow(new RuntimeException("replay close failed")).when(replayService).close();
 

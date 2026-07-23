@@ -85,6 +85,21 @@ class LokiStorageTest {
     }
 
     @Test
+    void closeIsIdempotent() {
+        LokiStorage local = new LokiStorage(settings, cursorStorage, null, metrics, httpClient, node);
+
+        local.close();
+        local.close();
+
+        // Гард живёт в AbstractHttpStorage и нужен для ПАРАЛЛЕЛЬНОГО входа:
+        // EventLogExporter закрывает writer в отдельном потоке с бюджетом времени и
+        // возвращает управление по его исчерпании, поэтому второй закрыватель может
+        // войти, пока первый ещё внутри. Без гарда два потока сошлись бы в
+        // CircuitBreaker.close(), который итерирует обычный список и следом его чистит.
+        verify(cursorStorage, times(1)).close();
+    }
+
+    @Test
     void shouldThrowWhenNoNodesConfigured() {
         LokiStorageSettings emptySettings = new LokiStorageSettings();
         emptySettings.setNodes(List.of());

@@ -10,6 +10,7 @@ import org.jetbrains.annotations.NotNull;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Fan-out writer that delegates writes to multiple child {@link EventLogWriter}s in parallel.
@@ -31,6 +32,8 @@ public final class CompositeEventLogWriter implements EventLogWriter, EventLogPo
     private final List<EventLogWriter> writers;
     private final List<EventLogPositionReader> positionReaders;
     private final List<EventLogPositionWriter> positionWriters;
+    /** Guards {@link #close()} against repeat entry — see the javadoc there. */
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /**
      * Creates a composite writer that fans out to the given child writers.
@@ -114,8 +117,25 @@ public final class CompositeEventLogWriter implements EventLogWriter, EventLogPo
         return CompletableFuture.allOf(futures);
     }
 
+    /**
+     * Closes every child writer, aggregating failures. Idempotent: repeat calls return immediately.
+     *
+     * <p>The guard brings this class to the same invariant as every other writer in the module,
+     * where {@code close()} is guarded. It protects no live chain today: this composite is not
+     * instantiated in production at all — {@code StorageFactory.createStorages(...)} has no
+     * production caller, and multi-storage is implemented as one exporter per {@code storageId}
+     * ({@code ExportersManager.startExporter}), which builds a single writer per exporter. The
+     * guard is here so the public API behaves like the rest of the module if it is ever wired up.
+     *
+     * <p>Nothing is lost by not re-running a partially failed close: the loop already attempts
+     * every child and aggregates the failures, so each child has had its {@code close()} either way.
+     */
     @Override
     public void close() throws Exception {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+
         Exception first = null;
         for (EventLogWriter writer : writers) {
             try {

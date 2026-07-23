@@ -27,6 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -71,6 +72,8 @@ public abstract class AbstractBulkStorage<N extends AbstractStorageNode, C>
     private final CircuitBreaker circuitBreaker;
     private final ExecutorService executor;
     protected final ConnectionManager<C> connectionManager;
+    /** Guards {@link #close()} against concurrent entry — see the javadoc there. */
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public record CursorDoc(String fileName, long endPosition, long lgfEndPosition, long id) {}
 
@@ -291,8 +294,25 @@ public abstract class AbstractBulkStorage<N extends AbstractStorageNode, C>
         });
     }
 
+    /**
+     * Closes the storage. Idempotent: repeat calls return immediately.
+     *
+     * <p>Mirrors {@code AbstractHttpStorage#close()}. The guard exists for concurrent,
+     * not sequential, calls: {@code EventLogExporter} closes the writer on a separate
+     * thread with a time budget and hands control back once that budget expires, so a
+     * second closer can enter while the first is still inside. Without the guard two
+     * threads would race in {@code CircuitBreaker.close()}, which iterates a plain list
+     * and then clears it, and the second would block in {@code executor.close()} until
+     * in-flight sends finish.
+     *
+     * <p>Consequence for the second caller: a returned {@code close()} no longer means
+     * the resources are already closed.
+     */
     @Override
     public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         try {
             connectionManager.close();
         } finally {
