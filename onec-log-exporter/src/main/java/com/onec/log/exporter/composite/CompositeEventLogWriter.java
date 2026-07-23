@@ -25,7 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * @see EventLogWriter
  * @see EventLogPositionReader
+ * @deprecated since 2.6.1, scheduled for removal in 3.0. This composite is never instantiated in
+ * production: {@code StorageFactory.createStorages(...)} has no caller, and multi-storage is implemented
+ * as one isolated exporter per {@code storageId} ({@code ExportersManager.startExporter}) — each with its
+ * own {@code storageQualifier}, cursor, circuit breaker and spill buffer. The fan-out here would instead
+ * share a single resume point (the <b>minimum</b> child position above), regressing the per-backend
+ * gap-free RPO model introduced in 2.5. Retire together with {@code StorageFactory.createStorages}.
  */
+@Deprecated(since = "2.6.1", forRemoval = true)
 public final class CompositeEventLogWriter implements EventLogWriter, EventLogPositionReader,
         EventLogPositionWriter {
 
@@ -121,11 +128,9 @@ public final class CompositeEventLogWriter implements EventLogWriter, EventLogPo
      * Closes every child writer, aggregating failures. Idempotent: repeat calls return immediately.
      *
      * <p>The guard brings this class to the same invariant as every other writer in the module,
-     * where {@code close()} is guarded. It protects no live chain today: this composite is not
-     * instantiated in production at all — {@code StorageFactory.createStorages(...)} has no
-     * production caller, and multi-storage is implemented as one exporter per {@code storageId}
-     * ({@code ExportersManager.startExporter}), which builds a single writer per exporter. The
-     * guard is here so the public API behaves like the rest of the module if it is ever wired up.
+     * where {@code close()} is guarded. It protects no live chain today — this composite is
+     * deprecated for removal and never instantiated in production (see the class Javadoc) — but the
+     * guard keeps the public API behaving like the rest of the module while it still exists.
      *
      * <p>Nothing is lost by not re-running a partially failed close: the loop already attempts
      * every child and aggregates the failures, so each child has had its {@code close()} either way.

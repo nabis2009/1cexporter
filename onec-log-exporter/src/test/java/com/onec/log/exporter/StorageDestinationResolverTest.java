@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 
+@SuppressWarnings("removal") // constructs the deprecated-for-removal CompositeEventLogWriter to cover the resolver's composite branch (removed in the 3.0 sweep)
 class StorageDestinationResolverTest {
 
     @Test

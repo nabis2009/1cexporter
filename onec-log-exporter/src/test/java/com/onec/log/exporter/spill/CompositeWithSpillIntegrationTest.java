@@ -39,6 +39,7 @@ import static org.mockito.Mockito.withSettings;
  * future completes exceptionally (SpilledToBufferException), so the exporter holds the cursor. When the failed
  * backend recovers, its spill replays — at-least-once per child (the healthy child already has the batch).
  */
+@SuppressWarnings("removal") // integrates the deprecated-for-removal CompositeEventLogWriter with per-child spill (removed in the 3.0 sweep)
 class CompositeWithSpillIntegrationTest {
 
     @TempDir

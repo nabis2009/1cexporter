@@ -28,6 +28,10 @@ public final class StorageDestinationResolver {
      * @param writer the writer instance
      * @return lowercase destination name
      */
+    // removal: instanceof branch kept coherent with the still-present (deprecated for removal in 3.0)
+    // CompositeEventLogWriter until it is deleted in the 3.0 sweep. Annotations attach only to
+    // declarations, so method scope is the narrowest available here.
+    @SuppressWarnings("removal")
     public static String resolve(EventLogWriter writer) {
         Objects.requireNonNull(writer, "writer must not be null");
         if (writer instanceof CompositeEventLogWriter composite) {

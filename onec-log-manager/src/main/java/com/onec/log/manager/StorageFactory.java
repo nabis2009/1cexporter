@@ -35,6 +35,18 @@ public interface StorageFactory {
         return createStorage(dataBaseName, storageId);
     }
 
+    /**
+     * Creates a single fan-out writer over several storage backends.
+     *
+     * @deprecated since 2.6.1, scheduled for removal in 3.0. This method has no production caller;
+     * multi-storage is implemented as one isolated exporter per {@code storageId} via
+     * {@code ExportersManager.startExporter} (each with its own {@code storageQualifier}, cursor,
+     * circuit breaker and spill buffer). The composite it returns
+     * ({@link com.onec.log.exporter.composite.CompositeEventLogWriter}) shares a single resume point,
+     * which regresses the per-backend gap-free RPO model introduced in 2.5. Use the singular
+     * {@link #createStorage(String, String, String)} instead.
+     */
+    @Deprecated(since = "2.6.1", forRemoval = true)
     default EventLogWriter createStorages(String dataBaseName, List<String> storageIds) {
         if (storageIds == null || storageIds.size() <= 1) {
             return createStorage(dataBaseName,

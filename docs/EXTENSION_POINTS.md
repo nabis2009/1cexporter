@@ -242,28 +242,32 @@ ParserMetrics customParserMetrics(MeterRegistry registry) {
 
 ---
 
-## 7. `StorageFactory` — multi-storage композиция
+## 7. `StorageFactory` — фабрика писателей хранилищ
 
 Пакет: `com.onec.log.manager`
 
-Для сценариев с несколькими одновременными backend'ами (например, ClickHouse + File в dev-среде). Создаёт `EventLogWriter` по имени БД и списку storage-ID.
+Живой контракт расширения — **сингулярный** `createStorage(...)`: возвращает один `EventLogWriter` по имени БД, `storageId` и `storageQualifier` (per-exporter дискриминатор изоляции). Именно его вызывает `ExportersManager` для каждого экспортёра.
 
 ```java
 public interface StorageFactory {
     EventLogWriter createStorage(String dataBaseName);
     default EventLogWriter createStorage(String dataBaseName, @Nullable String storageId) { ... }
-    default EventLogWriter createStorages(String dataBaseName, List<String> storageIds) { ... }
+    default EventLogWriter createStorage(String dataBaseName,
+                                         @Nullable String storageId,
+                                         @Nullable String storageQualifier) { ... }
 }
 ```
 
-Эталон: `DefaultStorageFactory` в `onec-log-manager` — собирает `CompositeEventLogWriter` при `storageIds.size() > 1`.
+**Мульти-backend делается НЕ фан-аутом.** Для нескольких одновременных backend'ов (например, ClickHouse + File) задайте список `storageIds` — `ExportersManager.startExporter` поднимает **отдельный изолированный экспортёр на каждый `storageId`**, у каждого свой `storageQualifier`, курсор, circuit breaker и spill-буфер (модель изоляции / gap-free RPO из 2.5).
+
+> **Deprecated (удаление в 3.0):** `StorageFactory.createStorages(String, List<String>)` и возвращаемый им `CompositeEventLogWriter` помечены `@Deprecated(forRemoval = true)`. У метода нет продакшен-вызова, а фан-аут разделяет единую точку возобновления (минимальную позицию по всем backend'ам) — это регрессирует per-backend RPO. В новых фабриках не используйте; переопределяйте `createStorage(...)`.
 
 ### Переопределение
 
 ```java
 @Bean
 @Primary
-public StorageFactory loadBalancingStorageFactory(...) { ... }
+public StorageFactory loadBalancingStorageFactory(...) { ... } // переопределяйте createStorage(...)
 ```
 
 ---

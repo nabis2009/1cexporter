@@ -75,6 +75,14 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
         return wrapWithSpill(delegate.createStorage(databaseName, storageId, storageQualifier), databaseName);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @deprecated since 2.6.1, scheduled for removal in 3.0 together with
+     * {@link StorageFactory#createStorages(String, java.util.List)} — no production caller; multi-storage
+     * uses one isolated exporter per {@code storageId}.
+     */
+    @Deprecated(since = "2.6.1", forRemoval = true)
     @Override
     public EventLogWriter createStorages(String databaseName, List<String> storageIds) {
         if (storageIds == null || storageIds.size() <= 1) {

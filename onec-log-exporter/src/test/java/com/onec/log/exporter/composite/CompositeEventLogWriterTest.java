@@ -21,6 +21,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@SuppressWarnings("removal") // exercises the deprecated-for-removal CompositeEventLogWriter (removed in the 3.0 sweep)
 class CompositeEventLogWriterTest {
 
     @Test

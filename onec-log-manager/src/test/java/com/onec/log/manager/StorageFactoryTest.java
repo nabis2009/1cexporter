@@ -13,6 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
+@SuppressWarnings("removal") // exercises the deprecated-for-removal createStorages / CompositeEventLogWriter (removed in the 3.0 sweep)
 class StorageFactoryTest {
 
     @Test
