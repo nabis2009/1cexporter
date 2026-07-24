@@ -2,6 +2,7 @@ package com.onec.log.parser.reader;
 
 import com.onec.log.converter.ConverterMetrics;
 import com.onec.log.converter.EventPresentationMapper;
+import com.onec.log.core.PoisonPositions;
 import org.jetbrains.annotations.Nullable;
 
 import java.time.LocalDateTime;
@@ -22,6 +23,7 @@ import java.util.Objects;
  * @param parserMetrics parser metrics, may be null (defaults to NOOP)
  * @param converterMetrics converter metrics, may be null (defaults to NOOP)
  * @param presentationMapper shared presentation mapper, may be null (creates new instance)
+ * @param poisonPositions positions to skip as poison records, may be null (defaults to NONE)
  */
 public record LgpReaderConfig(
         String lgpPath,
@@ -31,7 +33,8 @@ public record LgpReaderConfig(
         long referenceResolutionTimeoutSec,
         @Nullable ParserMetrics parserMetrics,
         @Nullable ConverterMetrics converterMetrics,
-        @Nullable EventPresentationMapper presentationMapper) {
+        @Nullable EventPresentationMapper presentationMapper,
+        PoisonPositions poisonPositions) {
 
     public static final long DEFAULT_REFERENCE_RESOLUTION_TIMEOUT_SEC = 5;
 
@@ -43,6 +46,9 @@ public record LgpReaderConfig(
             throw new IllegalArgumentException(
                     "referenceResolutionTimeoutSec must be positive, got: " + referenceResolutionTimeoutSec);
         }
+        if (poisonPositions == null) {
+            poisonPositions = PoisonPositions.NONE;
+        }
     }
 
     /**
@@ -51,6 +57,17 @@ public record LgpReaderConfig(
     public LgpReaderConfig(String lgpPath, ZoneId timeZone, LgfReader lgfReader,
                            @Nullable LocalDateTime skipEventsBeforeDate) {
         this(lgpPath, timeZone, lgfReader, skipEventsBeforeDate,
-                DEFAULT_REFERENCE_RESOLUTION_TIMEOUT_SEC, null, null, null);
+                DEFAULT_REFERENCE_RESOLUTION_TIMEOUT_SEC, null, null, null, PoisonPositions.NONE);
+    }
+
+    /**
+     * Convenience constructor preserving the prior 8-arg shape (no poison positions).
+     */
+    public LgpReaderConfig(String lgpPath, ZoneId timeZone, LgfReader lgfReader,
+                           @Nullable LocalDateTime skipEventsBeforeDate, long referenceResolutionTimeoutSec,
+                           @Nullable ParserMetrics parserMetrics, @Nullable ConverterMetrics converterMetrics,
+                           @Nullable EventPresentationMapper presentationMapper) {
+        this(lgpPath, timeZone, lgfReader, skipEventsBeforeDate, referenceResolutionTimeoutSec,
+                parserMetrics, converterMetrics, presentationMapper, PoisonPositions.NONE);
     }
 }

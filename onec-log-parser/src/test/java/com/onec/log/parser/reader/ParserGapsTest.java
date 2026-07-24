@@ -7,11 +7,13 @@ import com.onec.log.model.ObjectType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
@@ -73,6 +75,55 @@ class ParserGapsTest {
             EventLogItem item = reader.readNextEventLogItem(() -> false);
             assertThat(item).as("Malformed event should return null").isNull();
         }
+    }
+
+    @Test
+    void readNextEventLogItem_returnsTailAfterMoreThan100kSkippedEvents() throws IOException {
+        // C-1 regression: more than the old hard cap (MAX_SKIP_ITERATIONS = 100_000) of events
+        // filtered out by skipEventsBeforeDate must NOT truncate the file. The valid tail event
+        // must be returned. Before the fix, readEventLogItemData returned null (an EOF signal)
+        // after 100_000 skips, so EventLogFileReader abandoned the file's tail (silent data loss).
+        Path lgfFile = tempDir.resolve("1Cv8.lgf");
+        Files.writeString(lgfFile, "{}");
+
+        // Decade-wide gaps so the result is independent of the machine time zone (the converter
+        // UTC-normalizes the event date before the skipEventsBeforeDate comparison).
+        LocalDateTime oldBase = LocalDateTime.of(2000, 1, 1, 0, 0);
+        LocalDateTime threshold = LocalDateTime.of(2010, 1, 1, 0, 0);
+        LocalDateTime tailDate = LocalDateTime.of(2020, 1, 1, 0, 0);
+        int skippable = 100_001; // strictly more than the old 100_000 cap
+
+        Path lgpFile = tempDir.resolve("bulk.lgp");
+        writeFilteredThenTail(lgpFile, oldBase, skippable, tailDate, "TAIL");
+
+        try (LgfReader lgfReader = new LgfReader(lgfFile.toString());
+             LgpReader reader = new LgpReader(new LgpReaderConfig(
+                     lgpFile.toString(), ZoneId.systemDefault(), lgfReader, threshold))) {
+
+            EventLogItem item = reader.readNextEventLogItem(() -> false);
+
+            assertThat(item)
+                    .as("tail event after %d skipped events must not be lost", skippable)
+                    .isNotNull();
+            assertThat(item.getComment()).isEqualTo("TAIL");
+        }
+    }
+
+    private static void writeFilteredThenTail(Path lgpFile, LocalDateTime oldBase, int skippable,
+                                              LocalDateTime tailDate, String tailComment) throws IOException {
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+        try (BufferedWriter w = Files.newBufferedWriter(lgpFile)) {
+            for (int i = 0; i < skippable; i++) {
+                w.write(event(oldBase.plusSeconds(i).format(fmt), "old"));
+                w.write(",");
+            }
+            w.write(event(tailDate.format(fmt), tailComment));
+        }
+    }
+
+    private static String event(String date, String comment) {
+        return "{\"" + date + "\", \"N\", {\"0\",\"0\"}, 0, 0, 0, 0, 0, \"I\", \""
+                + comment + "\", 0, \"\", \"\", 0, 0, 0, 1}";
     }
 
     @Test

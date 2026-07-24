@@ -18,6 +18,13 @@ public class OnecLogExporterProperties {
     @Max(value = 1000, message = "maxConcurrentExporters must not exceed 1000")
     private int maxConcurrentExporters = 3;
 
+    /**
+     * Max time (ms) a path may continuously hold a work-admission slot before yielding it so waiting
+     * paths get a turn under sustained backlog. 0 disables the periodic yield. Default: 30000.
+     */
+    @Min(value = 0, message = "busyLeaseMs must not be negative")
+    private long busyLeaseMs = 30_000;
+
     @Min(value = 0, message = "retryAttempts must be non-negative")
     private int retryAttempts = 3;
 

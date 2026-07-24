@@ -15,4 +15,8 @@ public class VictoriaLogsStorageException extends StorageException {
     public VictoriaLogsStorageException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    public VictoriaLogsStorageException(String message, boolean retryable) {
+        super(message, retryable);
+    }
 }

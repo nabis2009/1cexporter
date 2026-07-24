@@ -5,10 +5,14 @@ import com.onec.log.converter.EventLogConverter;
 import com.onec.log.converter.EventPresentationMapper;
 import com.onec.log.manager.reader.EventLogReaderAdapter;
 import com.onec.log.core.EventLogExporterSettings;
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.core.ExportContext;
+import com.onec.log.core.PoisonPositions;
+import com.onec.log.core.WorkAdmission;
 import com.onec.log.core.StorageType;
 import com.onec.log.core.exception.ConfigurationException;
+import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import com.onec.log.exporter.EventLogExporter;
 import com.onec.log.exporter.MdcContextManager;
 import com.onec.log.exporter.StorageDestinationResolver;
@@ -24,7 +28,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +54,10 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     private static final int DEFAULT_MAX_CONCURRENT_EXPORTERS = 3;
     private static final int SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 5;
     private static final int SLEEP_CHECK_INTERVAL_MS = 200;
+    // Consecutive session restarts that time out on the SAME event position before it is
+    // classified as a poison record and skipped (deliberate single-event loss) to avoid a
+    // livelock on a deterministically unresolvable reference.
+    private static final int MAX_POISON_RESTARTS = 3;
 
     private final Configuration configuration;
     private final StorageFactory storageFactory;
@@ -72,8 +79,22 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     private final Set<String> runningExporterKeys = ConcurrentHashMap.newKeySet();
     private final Set<String> activeStorageBindings = ConcurrentHashMap.newKeySet();
     private final Map<String, Set<String>> compositeKeyToBindings = new ConcurrentHashMap<>();
-    record PathPermit(AtomicInteger refCount, CompletableFuture<Boolean> acquired) {}
-    private final Map<String, PathPermit> pathPermits = new ConcurrentHashMap<>();
+    // Per-path admission monitor. max-concurrent-exporters throttles paths that are actively
+    // draining backlog, not live sessions: an exporter holds a semaphore slot only while busy and
+    // releases it when it catches up to the tail, so all infobases make progress (see W-12).
+    private final Map<String, PathAdmission> pathAdmissions = new ConcurrentHashMap<>();
+    // Number of paths currently blocked waiting for a semaphore slot (observability gauge).
+    private final AtomicInteger admissionWaiting = new AtomicInteger();
+
+    /** Identifies a single event by the file it was read from and its end position. */
+    private record PoisonKey(String fileName, long endPosition) {}
+    /** Tracks consecutive reference-resolution timeouts at the same position for one exporter. */
+    private record PositionFailure(String fileName, long endPosition, int count) {}
+    // Per-exporter (compositeKey) set of poison positions the converter must skip.
+    private final Map<String, Set<PoisonKey>> poisonPositionsByExporter = new ConcurrentHashMap<>();
+    // Per-exporter (compositeKey) consecutive-failure counter, keyed by position. Lives here (not in
+    // the converter/reader) so it survives session restarts. Mutated only on the exporter's own thread.
+    private final Map<String, PositionFailure> timeoutFailuresByExporter = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final ReentrantLock watcherLock = new ReentrantLock();
     private final ReentrantLock enabledLock = new ReentrantLock();
@@ -260,7 +281,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         runningExporterKeys.clear();
         activeStorageBindings.clear();
         compositeKeyToBindings.clear();
-        pathPermits.clear();
+        pathAdmissions.clear();
     }
 
     @Override
@@ -278,6 +299,21 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
 
     public int getMaxConcurrentExporters() {
         return exporterSemaphore.getMaxPermits();
+    }
+
+    /** Number of paths currently blocked waiting for an admission slot (observability). */
+    public int getAdmissionWaitingCount() {
+        return admissionWaiting.get();
+    }
+
+    /** Test hook: a per-path WorkAdmission backed by the real monitor and semaphore. */
+    WorkAdmission newWorkAdmissionForTest(String path) {
+        return new PerPathWorkAdmission(registerPath(path));
+    }
+
+    /** Test hook: currently-available admission slots (over-release would push this above the max). */
+    int availableAdmissionSlotsForTest() {
+        return exporterSemaphore.availablePermits();
     }
 
     public Set<String> getActiveExporters() {
@@ -627,6 +663,8 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         AtomicBoolean cts = runExporters.remove(compositeKey);
         String databaseName = exporterDatabaseNames.remove(compositeKey);
         exporterStorageIds.remove(compositeKey);
+        poisonPositionsByExporter.remove(compositeKey);
+        timeoutFailuresByExporter.remove(compositeKey);
         releaseBindings(compositeKey);
         if (cts == null) {
             return false;
@@ -788,78 +826,193 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         }
     }
 
-    private boolean acquirePathPermit(String path, AtomicBoolean shutdownToken) {
-        var isFirst = new AtomicBoolean(false);
-        PathPermit[] holder = {null};
-        pathPermits.compute(path, (_, existing) -> {
-            if (existing == null) {
-                isFirst.set(true);
-                var permit = new PathPermit(new AtomicInteger(1), new CompletableFuture<>());
-                holder[0] = permit;
-                return permit;
-            }
-            existing.refCount().incrementAndGet();
-            holder[0] = existing;
-            return existing;
+    /** Registers an exporter's interest in a path, creating the shared monitor on first use. */
+    private PathAdmission registerPath(String path) {
+        return pathAdmissions.compute(path, (_, existing) -> {
+            PathAdmission admission = existing != null ? existing : new PathAdmission(path);
+            admission.refCount++;
+            return admission;
         });
-
-        if (!isFirst.get()) {
-            // Wait until the first thread actually acquires (or fails to acquire) the permit
-            Boolean success = holder[0].acquired().join();
-            if (!Boolean.TRUE.equals(success)) {
-                releasePathPermit(path);
-                return false;
-            }
-            return true;
-        }
-
-        boolean gotPermit = false;
-        try {
-            gotPermit = awaitSemaphorePermit(shutdownToken);
-        } finally {
-            holder[0].acquired().complete(gotPermit);
-        }
-        if (!gotPermit) {
-            pathPermits.compute(path, (_, permit) -> {
-                if (permit != null && permit.refCount().decrementAndGet() <= 0) return null;
-                return permit;
-            });
-            return false;
-        }
-        return true;
     }
 
-    private void releasePathPermit(String path) {
-        pathPermits.compute(path, (_, permit) -> {
-            if (permit == null) return null;
-            if (permit.refCount().decrementAndGet() <= 0) {
-                exporterSemaphore.release();
+    /** Drops an exporter's interest in a path, removing the monitor when the last one leaves. */
+    private void deregisterPath(String path) {
+        pathAdmissions.compute(path, (_, admission) -> {
+            if (admission == null) {
                 return null;
             }
-            return permit;
+            if (--admission.refCount <= 0) {
+                admission.releaseLeakedPermit();
+                return null;
+            }
+            return admission;
         });
     }
 
-    private boolean awaitSemaphorePermit(AtomicBoolean shutdownToken) {
+    /**
+     * Blocks until a semaphore slot is available or cancellation is requested. Fair semaphore →
+     * waiters are served in order. Counts the wait in the observability gauge.
+     */
+    private boolean awaitSemaphorePermit(CancellationToken token, String path) throws InterruptedException {
+        // tryAcquire(0, ...) honors the fair queue (unlike the no-arg tryAcquire, which barges).
+        if (exporterSemaphore.tryAcquire(0, TimeUnit.MILLISECONDS)) {
+            return true; // slot available immediately — no throttling, no log
+        }
+        int waiting = admissionWaiting.incrementAndGet();
+        logger.info("Exporter path {} throttled: waiting for a work-admission slot ({} path(s) waiting, limit {})",
+                path, waiting, exporterSemaphore.getMaxPermits());
         try {
-            while (!shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
+            while (!token.isCancellationRequested()) {
                 if (exporterSemaphore.tryAcquire(SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                    logger.info("Exporter path {} admitted", path);
                     return true;
                 }
             }
-        } catch (InterruptedException _) {
-            Thread.currentThread().interrupt();
+        } finally {
+            admissionWaiting.decrementAndGet();
         }
         return false;
+    }
+
+    /**
+     * Per-path admission monitor shared by all co-located exporters (same .lgp path, different
+     * storageId). The path holds exactly one semaphore slot while at least one of its exporters is
+     * actively draining backlog ({@code busyHolders > 0}); the slot is released when the last one
+     * goes idle. Invariants: (P1) held slots == paths with busyHolders>0; (P2) a co-located exporter
+     * does not proceed until the path's slot is actually held; (P3) release() runs exactly once on
+     * the 1→0 transition; (P4/P5) covered by the caller's finally + fair semaphore.
+     */
+    private final class PathAdmission {
+        private final String path;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition acquireDone = lock.newCondition();
+        private int busyHolders;      // exporters currently admitted (busy) on this path
+        private boolean permitHeld;   // one semaphore slot currently held for this path
+        private boolean acquiring;    // an exporter is currently blocking to acquire the slot
+        private int refCount;         // lifecycle: alive exporters referencing this path (guarded by pathAdmissions.compute)
+
+        PathAdmission(String path) {
+            this.path = path;
+        }
+
+        /** Idle→busy transition: ensure this path holds a slot. Returns false if cancelled while waiting. */
+        boolean acquireSlot(CancellationToken token) throws InterruptedException {
+            lock.lock();
+            try {
+                while (true) {
+                    if (permitHeld) {
+                        busyHolders++;      // piggyback on the already-held slot
+                        return true;
+                    }
+                    if (acquiring) {
+                        if (token.isCancellationRequested()) {
+                            return false;
+                        }
+                        acquireDone.await(); // another exporter is acquiring; wait for it
+                        continue;
+                    }
+                    acquiring = true;       // become the acquirer
+                    break;
+                }
+            } finally {
+                lock.unlock();
+            }
+
+            // Block on the semaphore OUTSIDE the monitor lock so concurrent releases are not blocked.
+            boolean got = false;
+            try {
+                got = awaitSemaphorePermit(token, path);
+            } finally {
+                lock.lock();
+                try {
+                    acquiring = false;
+                    if (got) {
+                        permitHeld = true;
+                        busyHolders++;
+                    }
+                    acquireDone.signalAll();
+                } finally {
+                    lock.unlock();
+                }
+            }
+            return got;
+        }
+
+        /** Busy→idle transition: release the shared slot when the last busy holder leaves. */
+        void releaseSlot() {
+            lock.lock();
+            try {
+                if (busyHolders > 0) {
+                    busyHolders--;
+                    if (busyHolders == 0 && permitHeld) {
+                        exporterSemaphore.release();
+                        permitHeld = false;
+                    }
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** Defensive: release a still-held slot when the monitor is dropped (should not normally happen). */
+        void releaseLeakedPermit() {
+            lock.lock();
+            try {
+                if (permitHeld) {
+                    logger.warn("Path {} dropped while still holding an admission slot (busyHolders={}); releasing",
+                            path, busyHolders);
+                    exporterSemaphore.release();
+                    permitHeld = false;
+                    busyHolders = 0;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * Per-session {@link WorkAdmission} bound to a path's {@link PathAdmission}. Its {@code held}
+     * flag is confined to the exporter's read thread, making acquire/release idempotent and keeping
+     * the path's busyHolders correctly matched even if the exporter double-releases.
+     */
+    private static final class PerPathWorkAdmission implements WorkAdmission {
+        private final PathAdmission path;
+        private boolean held;
+
+        PerPathWorkAdmission(PathAdmission path) {
+            this.path = path;
+        }
+
+        @Override
+        public boolean acquire(CancellationToken token) throws InterruptedException {
+            if (held) {
+                return true;
+            }
+            boolean got = path.acquireSlot(token);
+            if (got) {
+                held = true;
+            }
+            return got;
+        }
+
+        @Override
+        public void release() {
+            if (!held) {
+                return;
+            }
+            held = false;
+            path.releaseSlot();
+        }
     }
 
     private void runExporterLoop(String compositeKey, String dataBaseName, File logFolder,
                                  AtomicBoolean shutdownToken, @Nullable String storageId) {
         String path = ExporterKey.path(compositeKey);
-        if (!acquirePathPermit(path, shutdownToken)) {
-            releaseOwnership(compositeKey, shutdownToken);
-            return;
-        }
+        // Every exporter starts and registers its path — no upfront blocking on a slot. A semaphore
+        // slot is taken lazily by the session only while it is actively draining backlog, so paths
+        // beyond max-concurrent-exporters make progress instead of starving.
+        PathAdmission pathAdmission = registerPath(path);
 
         runningExporterKeys.add(compositeKey);
 
@@ -868,50 +1021,46 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
                 exporterId, dataBaseName, null, StorageType.PENDING);
 
         MdcContextManager.runWithContext(baseContext, () ->
-                executeExporterLifecycle(compositeKey, dataBaseName, logFolder, shutdownToken, storageId, baseContext));
+                executeExporterLifecycle(compositeKey, dataBaseName, logFolder, shutdownToken, storageId,
+                        baseContext, pathAdmission));
     }
 
     private void executeExporterLifecycle(String compositeKey, String dataBaseName, File logFolder,
                                           AtomicBoolean shutdownToken, @Nullable String storageId,
-                                          ExportContext baseContext) {
+                                          ExportContext baseContext, PathAdmission pathAdmission) {
         String path = ExporterKey.path(compositeKey);
-        boolean permitHeld = true;
         try {
             while (!shutdownToken.get() && !Thread.currentThread().isInterrupted()
-                    && permitHeld && waitUntilEnabled(shutdownToken)) {
+                    && waitUntilEnabled(shutdownToken)) {
 
                 boolean sessionCancelled = runSessionWithErrorHandling(
-                        compositeKey, dataBaseName, logFolder, shutdownToken, baseContext, storageId);
+                        compositeKey, dataBaseName, logFolder, shutdownToken, baseContext, storageId, pathAdmission);
 
                 if (sessionCancelled && !shutdownToken.get()) {
-                    if (!yieldAndReacquirePermitIfNeeded(compositeKey, path, dataBaseName, shutdownToken)) {
-                        permitHeld = false;
-                    } else {
-                        logger.info("Restarting exporter session for {} with updated configuration", dataBaseName);
-                    }
+                    logger.info("Restarting exporter session for {} with updated configuration", dataBaseName);
                 } else if (!shutdownToken.get() && !Thread.currentThread().isInterrupted()) {
                     sleepBeforeRetry(shutdownToken);
                 }
             }
         } finally {
             runningExporterKeys.remove(compositeKey);
-            if (permitHeld) {
-                releasePathPermit(path);
-            }
+            deregisterPath(path);
             releaseOwnership(compositeKey, shutdownToken);
         }
     }
 
     private boolean runSessionWithErrorHandling(String compositeKey, String dataBaseName, File logFolder,
                                                 AtomicBoolean shutdownToken, ExportContext baseContext,
-                                                @Nullable String storageId) {
+                                                @Nullable String storageId, PathAdmission pathAdmission) {
         var sessionToken = new AtomicBoolean(false);
         sessionTokens.put(compositeKey, sessionToken);
         boolean sessionCancelled;
         try {
             String path = ExporterKey.path(compositeKey);
             String storageQualifier = new ExporterKey(path, storageId).storageQualifier();
-            executeExporterSession(dataBaseName, logFolder, sessionToken, baseContext, storageId, storageQualifier);
+            PoisonPositions sessionPoison = (fileName, endPosition) -> isPoison(compositeKey, fileName, endPosition);
+            executeExporterSession(dataBaseName, logFolder, sessionToken, baseContext, storageId,
+                    storageQualifier, sessionPoison, pathAdmission);
         } catch (CancellationException _) {
             shutdownToken.set(true);
         } catch (ConfigurationException e) {
@@ -922,8 +1071,17 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             Thread.currentThread().interrupt();
             logger.warn("EventLogExporter interrupted", e);
         } catch (Exception ex) {
-            logger.error("Failed to execute EventLogExporter for database: {}", dataBaseName, ex);
-            recordExporterError();
+            ReferenceResolutionTimeoutException timeout = findReferenceTimeout(ex);
+            if (timeout != null) {
+                // A reference-resolution timeout is a handled, recovering condition (it drives a
+                // session restart and, past MAX_POISON_RESTARTS, a poison-skip). It is already
+                // observable via onec.log.converter.reference.timeout and .poison.skipped, so it is
+                // NOT counted as a hard exporter error — that counter is for real/unexpected failures.
+                handleReferenceTimeout(compositeKey, dataBaseName, timeout);
+            } else {
+                logger.error("Failed to execute EventLogExporter for database: {}", dataBaseName, ex);
+                recordExporterError();
+            }
         } finally {
             sessionCancelled = sessionToken.get();
             sessionTokens.remove(compositeKey, sessionToken);
@@ -936,19 +1094,57 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         return sessionCancelled;
     }
 
-    private boolean yieldAndReacquirePermitIfNeeded(String compositeKey, String path,
-                                                     String dataBaseName, AtomicBoolean shutdownToken) {
-        if (exporterSemaphore.availablePermits() >= 0) {
-            return true;
+    // Package-private for testing the escape decision directly.
+    boolean isPoison(String compositeKey, String fileName, long endPosition) {
+        Set<PoisonKey> set = poisonPositionsByExporter.get(compositeKey);
+        return set != null && set.contains(new PoisonKey(fileName, endPosition));
+    }
+
+    /** Unwraps the cause chain looking for a reference-resolution timeout (wrapped by EventLogExporter). */
+    private static @Nullable ReferenceResolutionTimeoutException findReferenceTimeout(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof ReferenceResolutionTimeoutException timeout) {
+                return timeout;
+            }
+            if (t.getCause() == t) {
+                break;
+            }
         }
-        logger.info("Yielding permit for {} (concurrent limit reduced)", dataBaseName);
-        runningExporterKeys.remove(compositeKey);
-        releasePathPermit(path);
-        if (!acquirePathPermit(path, shutdownToken)) {
-            return false;
+        return null;
+    }
+
+    /**
+     * Counts consecutive resolution timeouts at the same event position for this exporter. After
+     * {@link #MAX_POISON_RESTARTS} restarts on the same position the event is marked poison; the
+     * next session's converter then skips it (deliberate single-event loss), which advances the
+     * cursor past it and breaks the restart livelock. Runs on the exporter's own thread.
+     */
+    // Package-private for testing the escape decision directly.
+    void handleReferenceTimeout(String compositeKey, String dataBaseName,
+                                ReferenceResolutionTimeoutException timeout) {
+        String fileName = timeout.getFileName();
+        long endPosition = timeout.getEndPosition();
+        PositionFailure updated = timeoutFailuresByExporter.compute(compositeKey, (_, prev) -> {
+            if (prev != null && prev.fileName().equals(fileName) && prev.endPosition() == endPosition) {
+                return new PositionFailure(fileName, endPosition, prev.count() + 1);
+            }
+            return new PositionFailure(fileName, endPosition, 1);
+        });
+
+        if (updated.count() >= MAX_POISON_RESTARTS) {
+            poisonPositionsByExporter
+                    .computeIfAbsent(compositeKey, _ -> ConcurrentHashMap.newKeySet())
+                    .add(new PoisonKey(fileName, endPosition));
+            timeoutFailuresByExporter.remove(compositeKey);
+            logger.error("Reference resolution timed out {} times for {} at file '{}' position {}; "
+                            + "marking the event as poison — it will be SKIPPED (data loss) on the next "
+                            + "session so export can progress. Fix the underlying .lgf reference.",
+                    updated.count(), dataBaseName, fileName, endPosition);
+        } else {
+            logger.warn("Reference resolution timed out for {} at file '{}' position {} "
+                            + "(attempt {}/{}); restarting session to re-read from cursor.",
+                    dataBaseName, fileName, endPosition, updated.count(), MAX_POISON_RESTARTS);
         }
-        runningExporterKeys.add(compositeKey);
-        return true;
     }
 
     private void releaseOwnership(String compositeKey, AtomicBoolean shutdownToken) {
@@ -956,6 +1152,8 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             sessionTokens.remove(compositeKey);
             exporterDatabaseNames.remove(compositeKey);
             exporterStorageIds.remove(compositeKey);
+            poisonPositionsByExporter.remove(compositeKey);
+            timeoutFailuresByExporter.remove(compositeKey);
             releaseBindings(compositeKey);
         }
     }
@@ -963,19 +1161,23 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     private void executeExporterSession(String dataBaseName, File logFolder,
                                         AtomicBoolean cancellationToken, ExportContext baseContext,
                                         @Nullable String storageId,
-                                        @Nullable String storageQualifier) throws InterruptedException {
+                                        @Nullable String storageQualifier,
+                                        PoisonPositions poisonPositions,
+                                        PathAdmission pathAdmission) throws InterruptedException {
         runExporter(getStorage(dataBaseName, storageId, storageQualifier),
-                dataBaseName, logFolder, cancellationToken, baseContext);
+                dataBaseName, logFolder, cancellationToken, baseContext, poisonPositions, pathAdmission);
     }
 
     private void runExporter(EventLogWriter storage, String dataBaseName, File logFolder,
-                             AtomicBoolean cancellationToken, ExportContext baseContext) throws InterruptedException {
+                             AtomicBoolean cancellationToken, ExportContext baseContext,
+                             PoisonPositions poisonPositions, PathAdmission pathAdmission) throws InterruptedException {
         // Владение storage переходит к экспортёру при успешном создании: его закроет
         // EventLogExporter.close(). Закрывать storage здесь нельзя — при исчерпании
         // бюджета shutdown close() возвращает управление, пока поток-закрыватель ещё
         // жив, и второй close() вошёл бы в writer параллельно первому.
-        try (EventLogExporter exporter = createExporter(storage, dataBaseName, logFolder, baseContext)) {
+        try (EventLogExporter exporter = createExporter(storage, dataBaseName, logFolder, baseContext, poisonPositions)) {
             exporter.setObservationRegistry(observationRegistry.get());
+            exporter.setWorkAdmission(new PerPathWorkAdmission(pathAdmission));
             exporter.start(cancellationToken);
         }
     }
@@ -992,9 +1194,11 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
      * резолв типа хранилища, ни конструктор экспортёра checked-исключений не объявляют.
      */
     private EventLogExporter createExporter(EventLogWriter storage, String dataBaseName,
-                                            File logFolder, ExportContext baseContext) {
+                                            File logFolder, ExportContext baseContext,
+                                            PoisonPositions poisonPositions) {
         try {
             EventLogExporterSettings settings = createExporterSettings(logFolder);
+            settings.setPoisonPositions(poisonPositions);
             ParserMetrics pm = this.parserMetrics.get();
             ConverterMetrics cm = this.converterMetrics.get();
             EventPresentationMapper mapper = this.presentationMapper;
@@ -1052,6 +1256,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         settings.setShutdownForceTimeoutSec(configuration.getShutdownForceTimeoutSec());
         settings.setIdlePauseMs(configuration.getIdlePauseMs());
         settings.setReferenceResolutionTimeoutSec(configuration.getReferenceResolutionTimeoutSec());
+        settings.setBusyLeaseMs(configuration.getBusyLeaseMs());
         return settings;
     }
 
@@ -1196,7 +1401,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         private int maxPermits;
 
         DynamicSemaphore(int permits) {
-            super(permits);
+            super(permits, true); // fair: waiting paths are served in arrival order (W-12 fairness)
             this.maxPermits = permits;
         }
 

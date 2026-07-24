@@ -36,6 +36,7 @@ public class Configuration {
     private long retryBaseDelayMs = 1000;
     private long idlePauseMs = 500;
     private long referenceResolutionTimeoutSec = 5;
+    private long busyLeaseMs = 30_000;
     private String logPath = DEFAULT_LOG_PATH;
     private int logRetentionDays = 30;
     private int logMaxFileSizeMb = 100;

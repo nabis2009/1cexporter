@@ -1,6 +1,8 @@
 package com.onec.log.converter;
 
 import com.onec.log.core.CancellationToken;
+import com.onec.log.core.PoisonPositions;
+import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import com.onec.log.model.BracketsNode;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
@@ -381,5 +383,49 @@ class BracketsNodeToEventLogItemConverterTest {
 
         assertThrows(IllegalStateException.class,
                 () -> converter.convert(node, "test.lgp", 100L, 200L, cancellationToken));
+    }
+
+    @Test
+    void convert_whenReferenceResolutionTimesOut_throwsTimeoutExceptionNotEmpty() {
+        // A resolution timeout must propagate (so the session restarts and re-reads the event),
+        // NOT be swallowed into Optional.empty() which the reader would silently skip.
+        ConverterMetrics metrics = mock(ConverterMetrics.class);
+        when(referenceProvider.resolveUser(anyInt(), any())).thenAnswer(inv -> {
+            Thread.sleep(2_000); // longer than the 1s timeout below
+            return new ReferencedObject("u", "U");
+        });
+
+        try (var timingOut = new BracketsNodeToEventLogItemConverter(
+                referenceProvider, zoneId, null, null, 1, presentationMapper, metrics)) {
+            BracketsNode node = createEventNode();
+
+            ReferenceResolutionTimeoutException ex = assertThrows(
+                    ReferenceResolutionTimeoutException.class,
+                    () -> timingOut.convert(node, "poison.lgp", 4242L, 0L, CancellationToken.NONE));
+
+            assertEquals("poison.lgp", ex.getFileName());
+            assertEquals(4242L, ex.getEndPosition());
+            verify(metrics).recordReferenceTimeout("poison.lgp");
+        }
+    }
+
+    @Test
+    void convert_whenPositionIsPoison_skipsWithoutResolvingReferences() {
+        ConverterMetrics metrics = mock(ConverterMetrics.class);
+        PoisonPositions poison = (fileName, endPosition) ->
+                "poison.lgp".equals(fileName) && endPosition == 4242L;
+
+        try (var withPoison = new BracketsNodeToEventLogItemConverter(
+                referenceProvider, zoneId, null, null, 5, presentationMapper, metrics, poison)) {
+            BracketsNode node = createEventNode();
+
+            Optional<EventLogItem> result =
+                    withPoison.convert(node, "poison.lgp", 4242L, 0L, CancellationToken.NONE);
+
+            assertTrue(result.isEmpty());
+            verify(metrics).recordPoisonSkipped("poison.lgp");
+            // The poison record is skipped before any reference resolution is attempted.
+            verifyNoInteractions(referenceProvider);
+        }
     }
 }

@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 
 public final class CircuitBreaker implements AutoCloseable {
 
@@ -142,7 +143,20 @@ public final class CircuitBreaker implements AutoCloseable {
     }
 
     public <T> T execute(Callable<T> callable) throws Exception {
+        return execute(callable, _ -> true);
+    }
+
+    /**
+     * Executes {@code callable} through the breaker, counting a thrown exception as a failure only
+     * when {@code countAsFailure} accepts it. Use this to exclude non-retryable client errors (e.g.
+     * HTTP 4xx) from the breaker's health accounting: they indicate a bad request, not an unhealthy
+     * backend, so they must not trip the breaker. The exception is always rethrown regardless.
+     *
+     * @param countAsFailure predicate over the thrown exception; {@code false} means "do not count"
+     */
+    public <T> T execute(Callable<T> callable, Predicate<Throwable> countAsFailure) throws Exception {
         Objects.requireNonNull(callable, "callable must not be null");
+        Objects.requireNonNull(countAsFailure, "countAsFailure must not be null");
 
         if (!tryAcquirePermission()) {
             throw new CircuitBreakerOpenException(name, getRemainingWaitDuration());
@@ -153,7 +167,9 @@ public final class CircuitBreaker implements AutoCloseable {
             onSuccess();
             return result;
         } catch (Exception e) {
-            onFailure();
+            if (countAsFailure.test(e)) {
+                onFailure();
+            }
             throw e;
         }
     }

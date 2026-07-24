@@ -1,6 +1,9 @@
 package com.onec.log.manager;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.StorageType;
+import com.onec.log.core.WorkAdmission;
+import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -8,9 +11,16 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -309,14 +319,12 @@ class ExportersManagerTest {
         try (ExportersManager manager = new ExportersManager(configuration)) {
             manager.start();
 
-            assertTrue(awaitCondition(() -> manager.getActiveExportersCount() >= 4),
-                    "Expected 4 registered exporters");
-
-            // Running count should never exceed maxConcurrentExporters
-            assertTrue(awaitCondition(() -> manager.getRunningExportersCount() > 0),
-                    "Expected some running exporters");
-            assertTrue(manager.getRunningExportersCount() <= 2,
-                    "Running count should not exceed maxConcurrentExporters (2), got: " + manager.getRunningExportersCount());
+            // W-12: a work-admission slot bounds concurrently-DRAINING paths, not started sessions.
+            // With max-concurrent-exporters=2 and 4 infobases, ALL 4 must start (no upfront-permit
+            // starvation, which previously left 2 of them parked forever).
+            assertTrue(awaitCondition(() -> manager.getRunningExportersCount() >= 4),
+                    "all 4 infobases must start despite max-concurrent-exporters=2, got: "
+                            + manager.getRunningExportersCount());
         }
     }
 
@@ -348,16 +356,18 @@ class ExportersManagerTest {
 
             assertTrue(awaitCondition(() -> manager.getRunningExportersCount() >= 4),
                     "Expected 4 running exporters before reduction");
+            assertEquals(4, manager.getMaxConcurrentExporters());
 
-            // Reduce concurrent limit from 4 to 2
+            // Reduce the concurrent limit from 4 to 2. The throttle now bounds concurrently-draining
+            // paths (the semaphore), not started sessions — so the running count stays at 4 while the
+            // effective admission limit drops to 2.
             configuration.setMaxConcurrentExporters(2);
             manager.applyConfigurationChanges();
 
-            // Eventually only 2 should be running
-            assertTrue(awaitCondition(() -> manager.getRunningExportersCount() <= 2),
-                    "Expected running count to decrease to 2 or less after reducing limit");
-            assertTrue(manager.getRunningExportersCount() > 0,
-                    "Expected at least 1 running exporter");
+            assertEquals(2, manager.getMaxConcurrentExporters(),
+                    "reduced limit must propagate to the admission semaphore");
+            assertTrue(manager.getRunningExportersCount() >= 4,
+                    "all sessions keep running; only the number allowed to drain at once shrinks");
         }
     }
 
@@ -514,5 +524,131 @@ class ExportersManagerTest {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
         }
         return condition.getAsBoolean();
+    }
+
+    @Test
+    void handleReferenceTimeout_marksPoisonAfterMaxRestartsAtSamePosition() {
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            String key = "path|storage";
+            assertFalse(manager.isPoison(key, "f.lgp", 100L));
+
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 100L, new RuntimeException("boom")));
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 100L, new RuntimeException("boom")));
+            assertFalse(manager.isPoison(key, "f.lgp", 100L), "not poison before the restart limit");
+
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 100L, new RuntimeException("boom")));
+            assertTrue(manager.isPoison(key, "f.lgp", 100L), "poison after MAX_POISON_RESTARTS at the same position");
+        }
+    }
+
+    @Test
+    void handleReferenceTimeout_resetsStreakWhenPositionChanges() {
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            String key = "path|storage";
+            // two timeouts at position 100, then the streak moves to position 200
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 100L, new RuntimeException()));
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 100L, new RuntimeException()));
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 200L, new RuntimeException()));
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 200L, new RuntimeException()));
+
+            assertFalse(manager.isPoison(key, "f.lgp", 100L), "streak at 100 was reset, must not be poison");
+            assertFalse(manager.isPoison(key, "f.lgp", 200L), "only two consecutive at 200 so far");
+
+            manager.handleReferenceTimeout(key, "db",
+                    new ReferenceResolutionTimeoutException("f.lgp", 200L, new RuntimeException()));
+            assertTrue(manager.isPoison(key, "f.lgp", 200L), "third consecutive at 200 -> poison");
+            assertFalse(manager.isPoison(key, "f.lgp", 100L));
+        }
+    }
+
+    @Test
+    void workAdmission_coLocatedHoldersOnSamePathShareOneSlot() throws Exception {
+        configuration.setMaxConcurrentExporters(2);
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            WorkAdmission a1 = manager.newWorkAdmissionForTest("/ib1");
+            WorkAdmission a2 = manager.newWorkAdmissionForTest("/ib1"); // same path (co-located)
+            WorkAdmission b = manager.newWorkAdmissionForTest("/ib2");
+
+            assertTrue(a1.acquire(CancellationToken.NONE));
+            assertTrue(a2.acquire(CancellationToken.NONE));
+            assertEquals(1, manager.availableAdmissionSlotsForTest(),
+                    "two co-located holders share a single path slot");
+
+            assertTrue(b.acquire(CancellationToken.NONE));
+            assertEquals(0, manager.availableAdmissionSlotsForTest());
+
+            a1.release();
+            assertEquals(0, manager.availableAdmissionSlotsForTest(),
+                    "path slot stays held while the other co-located holder is still busy");
+            a2.release();
+            assertEquals(1, manager.availableAdmissionSlotsForTest(),
+                    "path slot released when the last co-located holder goes idle");
+            b.release();
+            assertEquals(2, manager.availableAdmissionSlotsForTest());
+        }
+    }
+
+    @Test
+    void workAdmission_concurrentCoLocatedCycling_neverOverOrUnderReleases() throws Exception {
+        configuration.setMaxConcurrentExporters(2);
+        try (ExportersManager manager = new ExportersManager(configuration)) {
+            int paths = 4;
+            int holdersPerPath = 3;
+            int iterations = 300;
+
+            List<WorkAdmission> admissions = new ArrayList<>();
+            for (int p = 0; p < paths; p++) {
+                for (int h = 0; h < holdersPerPath; h++) {
+                    admissions.add(manager.newWorkAdmissionForTest("/p" + p));
+                }
+            }
+
+            // Sampler runs alongside the cycling and records the max number of available slots ever
+            // observed. Over-release would transiently push it above the limit, which the final
+            // ==2 check alone could miss if a later over-acquire rebalanced it.
+            AtomicInteger maxAvailableSeen = new AtomicInteger(0);
+            AtomicBoolean sampling = new AtomicBoolean(true);
+
+            List<Future<?>> futures = new ArrayList<>();
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                Future<?> sampler = pool.submit(() -> {
+                    while (sampling.get()) {
+                        maxAvailableSeen.accumulateAndGet(manager.availableAdmissionSlotsForTest(), Math::max);
+                    }
+                    return null;
+                });
+
+                for (WorkAdmission a : admissions) {
+                    futures.add(pool.submit(() -> {
+                        for (int i = 0; i < iterations; i++) {
+                            if (a.acquire(CancellationToken.NONE)) {
+                                a.release();
+                            }
+                        }
+                        return null;
+                    }));
+                }
+                for (Future<?> f : futures) {
+                    f.get(60, TimeUnit.SECONDS);
+                }
+                sampling.set(false);
+                sampler.get(5, TimeUnit.SECONDS);
+            }
+
+            // Assert in the main thread so a violation actually fails the test.
+            assertTrue(maxAvailableSeen.get() <= 2,
+                    "available admission slots must never exceed the limit at any instant (no transient "
+                            + "over-release); observed max " + maxAvailableSeen.get());
+            assertEquals(2, manager.availableAdmissionSlotsForTest(),
+                    "after balanced concurrent co-located cycling the semaphore must return to full "
+                            + "(P3: no over-release; and no leaked slot)");
+        }
     }
 }

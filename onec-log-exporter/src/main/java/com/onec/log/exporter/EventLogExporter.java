@@ -10,6 +10,7 @@ import com.onec.log.core.exception.EventLogReaderTimeoutException;
 import com.onec.log.core.exception.LogFileNotFoundException;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.core.ExportContext;
+import com.onec.log.core.WorkAdmission;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.cursor.CursorWatermarkPersister;
 import com.onec.log.exporter.cursor.CursorWatermarkTracker;
@@ -100,6 +101,8 @@ public class EventLogExporter implements AutoCloseable {
     private final AtomicReference<ObservationRegistry> observationRegistry = new AtomicReference<>(ObservationRegistry.NOOP);
     /** Per-session parent observation; {@code null} until {@link #doStart} starts it. */
     private final AtomicReference<Observation> sessionObservation = new AtomicReference<>();
+    /** Admission control for active (backlog-draining) work; UNLIMITED unless the manager injects a throttle. */
+    private final AtomicReference<WorkAdmission> workAdmission = new AtomicReference<>(WorkAdmission.UNLIMITED);
 
     /**
      * Serializes batch <em>claiming</em> (poll + drain + sequence assignment) so that the
@@ -190,6 +193,15 @@ public class EventLogExporter implements AutoCloseable {
      */
     public void setObservationRegistry(@Nullable ObservationRegistry registry) {
         this.observationRegistry.set(registry != null ? registry : ObservationRegistry.NOOP);
+    }
+
+    /**
+     * Sets the admission control for active work. {@code null} resets to {@link WorkAdmission#UNLIMITED}
+     * (no throttling). Call before {@link #start}. The manager injects a per-path throttle so that
+     * {@code max-concurrent-exporters} bounds concurrently-draining paths rather than live sessions.
+     */
+    public void setWorkAdmission(@Nullable WorkAdmission admission) {
+        this.workAdmission.set(admission != null ? admission : WorkAdmission.UNLIMITED);
     }
 
     private void validateSettings() {
@@ -366,34 +378,99 @@ public class EventLogExporter implements AutoCloseable {
         }
     }
 
+    /**
+     * Holds the admission state across the read loop. A work-admission slot is acquired only when
+     * there is an item to process (busy) and released as soon as the reader catches up to the tail
+     * (idle), so {@code max-concurrent-exporters} throttles active draining rather than live sessions.
+     */
+    private static final class AdmissionState {
+        boolean held;
+        long sinceMs;
+    }
+
     private void processEventLoop(AtomicBoolean cancellationToken) throws InterruptedException {
         CancellationToken readerCancellationToken = cancellationToken::get;
+        AdmissionState admission = new AdmissionState();
 
-        while (!cancellationToken.get()) {
-            processSingleEvent(cancellationToken, readerCancellationToken);
+        try {
+            while (!cancellationToken.get()) {
+                if (!processSingleEvent(cancellationToken, readerCancellationToken, admission)) {
+                    return; // cancelled while waiting for a work-admission slot
+                }
+            }
+        } finally {
+            releaseAdmission(admission);
         }
     }
 
-    private void processSingleEvent(AtomicBoolean cancellationToken,
-                                    CancellationToken readerCancellationToken) throws InterruptedException {
+    /**
+     * @return {@code false} if cancellation was observed while waiting for an admission slot
+     *         (the loop must stop); {@code true} otherwise.
+     */
+    private boolean processSingleEvent(AtomicBoolean cancellationToken,
+                                       CancellationToken readerCancellationToken,
+                                       AdmissionState admission) throws InterruptedException {
         EventLogItem item = null;
-        boolean shouldPause = false;
+        boolean timedOut = false;
 
         long startTime = System.currentTimeMillis();
         try {
             item = eventLogReader.get().readNextEventLogItem(readerCancellationToken);
         } catch (EventLogReaderTimeoutException _) {
-            shouldPause = true;
+            timedOut = true;
         }
 
         if (item != null) {
+            if (!ensureAdmitted(admission, readerCancellationToken)) {
+                return false;
+            }
             dispatchReadItem(item, startTime, cancellationToken);
-        } else if (settings.isLoadArchive()) {
-            shouldPause = true;
+            return true;
         }
 
-        if (shouldPause) {
+        // No item: caught up to the live tail (timeout) or reached archive EOF. Release the slot so
+        // another path can drain its backlog, then pause. (item == null without a timeout in live
+        // mode means cancellation — the loop's while-condition will exit and finally releases.)
+        boolean caughtUp = timedOut || settings.isLoadArchive();
+        if (caughtUp) {
+            releaseAdmission(admission);
             pauseIfIdle();
+        }
+        return true;
+    }
+
+    /**
+     * Ensures a work-admission slot is held before processing an item: acquires one on an
+     * idle&rarr;busy transition, and — under sustained backlog — periodically yields and re-acquires
+     * (busy-lease) so waiting paths get a fair turn. The already-read item is kept by the caller and
+     * dispatched only after this returns, so blocking here never drops it.
+     *
+     * @return {@code true} if a slot is held; {@code false} if cancelled while waiting.
+     */
+    private boolean ensureAdmitted(AdmissionState admission, CancellationToken token) throws InterruptedException {
+        long busyLeaseMs = settings.getBusyLeaseMs();
+        if (!admission.held) {
+            if (!workAdmission.get().acquire(token)) {
+                return false;
+            }
+            admission.held = true;
+            admission.sinceMs = System.currentTimeMillis();
+        } else if (busyLeaseMs > 0 && System.currentTimeMillis() - admission.sinceMs > busyLeaseMs) {
+            workAdmission.get().release();
+            admission.held = false;
+            if (!workAdmission.get().acquire(token)) {
+                return false;
+            }
+            admission.held = true;
+            admission.sinceMs = System.currentTimeMillis();
+        }
+        return true;
+    }
+
+    private void releaseAdmission(AdmissionState admission) {
+        if (admission.held) {
+            workAdmission.get().release();
+            admission.held = false;
         }
     }
 

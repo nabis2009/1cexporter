@@ -1,5 +1,6 @@
 package com.onec.log.manager.reader;
 
+import com.onec.log.core.PoisonPositions;
 import lombok.Data;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -19,4 +20,5 @@ public class EventLogReaderSettings {
     // C# DateTime defaults to 0001-01-01
     private LocalDateTime skipEventsBeforeDate = LocalDateTime.of(1, 1, 1, 0, 0);
     private long referenceResolutionTimeoutSec = 5;
+    private PoisonPositions poisonPositions = PoisonPositions.NONE;
 }

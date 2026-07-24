@@ -99,7 +99,8 @@ public class LgpReader implements AutoCloseable {
                 ? config.presentationMapper() : new EventPresentationMapper();
         this.converter = new BracketsNodeToEventLogItemConverter(
                 referenceProvider, config.timeZone(), config.skipEventsBeforeDate(), null,
-                config.referenceResolutionTimeoutSec(), effectiveMapper, config.converterMetrics());
+                config.referenceResolutionTimeoutSec(), effectiveMapper, config.converterMetrics(),
+                config.poisonPositions());
     }
 
     static EventLogReferenceProvider createReferenceProvider(LgfReader lgfReader) {
@@ -350,21 +351,35 @@ public class LgpReader implements AutoCloseable {
         return new ReadResult(data, startOffset + bracketsReader.getPosition());
     }
 
-    private static final int MAX_SKIP_ITERATIONS = 100_000;
+    // Cadence for the "still scanning" WARN while skipping filtered/malformed events.
+    // NOT a stop condition: the loop below terminates only on a real EOF or cancellation
+    // (returning null for either is the contract of EventLogReader.readNextEventLogItem).
+    // Bounding by a skip count here would make null indistinguishable from EOF and cause
+    // EventLogFileReader to abandon the current file's tail (silent data loss).
+    private static final int SKIP_WARN_INTERVAL = 100_000;
 
     private EventLogItem readEventLogItemData(CancellationToken cancellationToken) {
-        int iterations = 0;
-        while (iterations < MAX_SKIP_ITERATIONS) {
-            if (cancellationToken.isCancellationRequested()) {
-                return null;
-            }
-
+        long prevEndPosition = startOffset + bracketsReader.getPosition();
+        int skipped = 0;
+        while (!cancellationToken.isCancellationRequested()) {
             long parseStart = System.currentTimeMillis();
 
             ReadResult result = readNextEventLogItemData();
             if (result.data() == null || result.data().isEmpty()) {
                 return null;
             }
+
+            // Defensive progress guard. A non-empty node must have advanced the stream
+            // position (proven for the current BracketsListReader: a CompleteNode is only
+            // produced once the closing '}' has been consumed). If it ever fails to advance,
+            // surface a visible failure (-> session restart) rather than spinning forever or
+            // returning null (which would be a silent EOF). Never triggers on legitimate skips.
+            if (result.endPosition() <= prevEndPosition) {
+                parserMetrics.recordParseError(lgpFileName, "no-progress");
+                throw new LogParseException("LGP reader made no progress at position "
+                        + result.endPosition() + " in file: " + lgpPath);
+            }
+            prevEndPosition = result.endPosition();
 
             BracketsNode parsedData = BracketsParser.parseBlock(result.data());
             var eventLogItem = converter.convert(parsedData, lgpFileName, result.endPosition(), lgfReader.getPosition(), cancellationToken);
@@ -376,9 +391,10 @@ public class LgpReader implements AutoCloseable {
             }
 
             parserMetrics.recordEventSkipped(lgpFileName);
-            iterations++;
+            if (++skipped % SKIP_WARN_INTERVAL == 0) {
+                logger.warn("Skipped {} consecutive events while scanning file: {}", skipped, lgpPath);
+            }
         }
-        logger.warn("Exceeded max skip iterations ({}) in file: {}", MAX_SKIP_ITERATIONS, lgpPath);
         return null;
     }
 

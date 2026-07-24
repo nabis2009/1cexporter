@@ -42,6 +42,7 @@ public class EventLogReaderAdapter implements EventLogReader {
         readerSettings.setReadingTimeout(settings.getReadingTimeout());
         readerSettings.setTimeZone(settings.getTimeZone());
         readerSettings.setReferenceResolutionTimeoutSec(settings.getReferenceResolutionTimeoutSec());
+        readerSettings.setPoisonPositions(settings.getPoisonPositions());
 
         if (settings.getSkipEventsBeforeDate() != null) {
             readerSettings.setSkipEventsBeforeDate(

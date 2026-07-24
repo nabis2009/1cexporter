@@ -40,10 +40,11 @@ class MicrometerConverterMetrics implements ConverterMetrics {
     private static final String METRIC_DURATION = "onec.log.converter.duration";
     private static final String METRIC_TIMEOUT = "onec.log.converter.reference.timeout";
     private static final String METRIC_FAILURES = "onec.log.converter.failures";
+    private static final String METRIC_POISON = "onec.log.converter.poison.skipped";
 
     private final MeterRegistry registry;
 
-    private record FileMeters(Timer duration, Counter timeout, Counter failures) {}
+    private record FileMeters(Timer duration, Counter timeout, Counter failures, Counter poison) {}
 
     private final Cache<String, FileMeters> fileMetersCache;
 
@@ -60,6 +61,7 @@ class MicrometerConverterMetrics implements ConverterMetrics {
                         removeMeter(meters.duration().getId());
                         removeMeter(meters.timeout().getId());
                         removeMeter(meters.failures().getId());
+                        removeMeter(meters.poison().getId());
                         log.debug("Evicted converter meters for file: {} (cause: {})", key, cause);
                     }
                 });
@@ -86,6 +88,10 @@ class MicrometerConverterMetrics implements ConverterMetrics {
                 Counter.builder(METRIC_FAILURES)
                         .description("Failed event conversions")
                         .tag(TAG_FILE, f)
+                        .register(registry),
+                Counter.builder(METRIC_POISON)
+                        .description("Poison events skipped after repeated reference resolution timeouts")
+                        .tag(TAG_FILE, f)
                         .register(registry)
         ));
     }
@@ -106,6 +112,12 @@ class MicrometerConverterMetrics implements ConverterMetrics {
     public void recordConversionFailure(String fileName) {
         FileMeters meters = getOrCreateMeters(fileName);
         meters.failures().increment();
+    }
+
+    @Override
+    public void recordPoisonSkipped(String fileName) {
+        FileMeters meters = getOrCreateMeters(fileName);
+        meters.poison().increment();
     }
 
     long cacheSize() {

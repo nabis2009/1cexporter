@@ -67,6 +67,20 @@ class ManagerMetricsTest {
     }
 
     @Test
+    void admissionWaitingGauge_isRegisteredAndReflectsSupplierValue() {
+        AtomicInteger waiting = new AtomicInteger(0);
+        SimpleMeterRegistry reg = new SimpleMeterRegistry();
+        new ManagerMetrics(reg, () -> 0, waiting::get);
+
+        Gauge gauge = reg.find("onec.log.exporter.admission.waiting").gauge();
+        assertNotNull(gauge, "onec.log.exporter.admission.waiting gauge must be registered");
+        assertEquals(0.0, gauge.value());
+
+        waiting.set(3);
+        assertEquals(3.0, gauge.value());
+    }
+
+    @Test
     void recordConfigReload_incrementsCounter() {
         metrics.recordConfigReload();
 

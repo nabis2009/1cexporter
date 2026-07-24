@@ -140,10 +140,16 @@ public class ConfigService {
     public void save(ConfigDto configDto) {
         fileLock.writeLock().lock();
         try {
+            // Persist first: persistToFile writes the incoming dto (not the live Configuration),
+            // so on failure it throws before any live state is mutated and before the manager is
+            // notified — the client gets a 503 instead of a false success with a half-applied
+            // runtime. NOTE: if an apply* step below fails after a successful persist, the live
+            // Configuration is left partially mutated and is not rolled back (persisted == true);
+            // rare, and self-heals on restart from the persisted file.
+            persistToFile(configDto);
             applyToConfiguration(configDto);
             applyLogLevels(configDto.getLogLevels());
             applyFileLogging(configDto);
-            persistToFile(configDto);
         } finally {
             fileLock.writeLock().unlock();
         }
@@ -305,7 +311,9 @@ public class ConfigService {
                 deleteTempFileSilently(tempFile);
             }
         } catch (Exception e) {
-            log.error("Failed to persist configuration to {}", configFile.toAbsolutePath(), e);
+            // Catch Exception (not IOException): Jackson serialization throws unchecked. Surface the
+            // failure so save() reports it (HTTP 503) instead of a false success.
+            throw new PersistenceException("Failed to persist configuration to " + configFile.toAbsolutePath(), e);
         }
     }
 

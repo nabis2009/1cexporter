@@ -15,4 +15,8 @@ public class AlloyStorageException extends StorageException {
     public AlloyStorageException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    public AlloyStorageException(String message, boolean retryable) {
+        super(message, retryable);
+    }
 }

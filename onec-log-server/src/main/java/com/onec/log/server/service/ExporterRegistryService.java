@@ -72,8 +72,17 @@ public class ExporterRegistryService {
 
         fileLock.writeLock().lock();
         try {
-            exporters.put(stored.getId(), stored);
-            persistToFile();
+            ExporterRegistrationDto previous = exporters.put(stored.getId(), stored);
+            try {
+                persistToFile();
+            } catch (RuntimeException e) {
+                if (previous != null) {
+                    exporters.put(stored.getId(), previous);
+                } else {
+                    exporters.remove(stored.getId());
+                }
+                throw e;
+            }
         } finally {
             fileLock.writeLock().unlock();
         }
@@ -87,7 +96,12 @@ public class ExporterRegistryService {
         try {
             ExporterRegistrationDto removed = exporters.remove(id);
             if (removed != null) {
-                persistToFile();
+                try {
+                    persistToFile();
+                } catch (RuntimeException e) {
+                    exporters.put(id, removed); // roll back the removal on persist failure
+                    throw e;
+                }
                 log.info("Exporter registration deleted: {} ({})", removed.getName(), removed.getType());
                 return true;
             }
@@ -100,10 +114,16 @@ public class ExporterRegistryService {
     public ExporterRegistrationDto updateStatus(String id, String status) {
         fileLock.writeLock().lock();
         try {
+            ExporterRegistrationDto previous = exporters.get(id);
             ExporterRegistrationDto updated = exporters.computeIfPresent(id,
                     (key, current) -> current.toBuilder().status(status).build());
             if (updated != null) {
-                persistToFile();
+                try {
+                    persistToFile();
+                } catch (RuntimeException e) {
+                    exporters.put(id, previous); // previous is non-null when updated != null
+                    throw e;
+                }
             }
             return updated;
         } finally {
@@ -143,7 +163,10 @@ public class ExporterRegistryService {
                 deleteTempFileSilently(tempFile);
             }
         } catch (Exception e) {
-            log.error("Failed to persist exporter registrations to {}", exportersFile.toAbsolutePath(), e);
+            // Catch Exception (not IOException): Jackson serialization throws unchecked. Surface the
+            // failure so the caller does not report a false success (mapped to HTTP 503).
+            throw new PersistenceException(
+                    "Failed to persist exporter registrations to " + exportersFile.toAbsolutePath(), e);
         }
     }
 

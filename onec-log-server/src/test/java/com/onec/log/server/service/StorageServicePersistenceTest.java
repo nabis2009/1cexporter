@@ -90,4 +90,36 @@ class StorageServicePersistenceTest {
             assertTrue(files.noneMatch(p -> p.toString().endsWith(".tmp")));
         }
     }
+
+    @Test
+    void save_whenPersistFails_throwsAndRollsBackInMemory() throws IOException {
+        var service = new StorageService(properties, new StorageConnectionTester(10), exporterRegistryService);
+        blockStoragesFileWithDirectory();
+
+        StorageDto dto = StorageDto.builder()
+                .type("clickhouse").name("db").url("jdbc:clickhouse://localhost:8123/default").build();
+
+        assertThrows(PersistenceException.class, () -> service.save(dto));
+        assertTrue(service.findAll().isEmpty(), "a failed save must not leave the storage in memory");
+    }
+
+    @Test
+    void delete_whenPersistFails_throwsAndKeepsEntry() throws IOException {
+        var service = new StorageService(properties, new StorageConnectionTester(10), exporterRegistryService);
+        StorageDto saved = service.save(StorageDto.builder()
+                .type("elasticsearch").name("es").url("http://localhost:9200").build());
+
+        blockStoragesFileWithDirectory();
+
+        assertThrows(PersistenceException.class, () -> service.delete(saved.getId()));
+        assertEquals(1, service.findAll().size(), "a failed delete must keep the entry in memory");
+    }
+
+    /** Replaces the storages file with a non-empty directory so the atomic move fails (cross-platform). */
+    private void blockStoragesFileWithDirectory() throws IOException {
+        Path storagesFile = tempDir.resolve("storages.json");
+        Files.deleteIfExists(storagesFile);
+        Files.createDirectory(storagesFile);
+        Files.writeString(storagesFile.resolve("blocker"), "x");
+    }
 }

@@ -15,8 +15,14 @@ public class ManagerMetrics {
     private final Counter configReloadCounter;
 
     public ManagerMetrics(MeterRegistry registry, Supplier<Number> activeExportersGauge) {
+        this(registry, activeExportersGauge, () -> 0);
+    }
+
+    public ManagerMetrics(MeterRegistry registry, Supplier<Number> activeExportersGauge,
+                          Supplier<Number> admissionWaitingGauge) {
         Objects.requireNonNull(registry);
         Objects.requireNonNull(activeExportersGauge);
+        Objects.requireNonNull(admissionWaitingGauge);
 
         this.startedCounter = Counter.builder("onec.log.manager.exporters.started")
                 .description("Total exporter start events")
@@ -36,6 +42,10 @@ public class ManagerMetrics {
 
         Gauge.builder("onec.log.manager.exporters.active", activeExportersGauge)
                 .description("Currently active exporters")
+                .register(registry);
+
+        Gauge.builder("onec.log.exporter.admission.waiting", admissionWaitingGauge)
+                .description("Paths currently waiting for a work-admission slot")
                 .register(registry);
     }
 

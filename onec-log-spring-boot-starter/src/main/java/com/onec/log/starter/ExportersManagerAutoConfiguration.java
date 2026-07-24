@@ -93,6 +93,7 @@ public class ExportersManagerAutoConfiguration {
         config.setRetryBaseDelayMs(properties.getExporter().getRetryBaseDelayMs());
         config.setIdlePauseMs(properties.getExporter().getIdlePauseMs());
         config.setMaxConcurrentExporters(properties.getExporter().getMaxConcurrentExporters());
+        config.setBusyLeaseMs(properties.getExporter().getBusyLeaseMs());
         config.setReferenceResolutionTimeoutSec(properties.getConverter().getReferenceResolutionTimeoutSec());
         return config;
     }
@@ -432,7 +433,8 @@ public class ExportersManagerAutoConfiguration {
         observationRegistryOptional.ifPresent(manager::setObservationRegistry);
 
         registryOptional.ifPresent(registry -> {
-            ManagerMetrics metrics = new ManagerMetrics(registry, manager::getActiveExportersCount);
+            ManagerMetrics metrics = new ManagerMetrics(registry, manager::getActiveExportersCount,
+                    manager::getAdmissionWaitingCount);
             manager.setMetrics(metrics);
         });
 

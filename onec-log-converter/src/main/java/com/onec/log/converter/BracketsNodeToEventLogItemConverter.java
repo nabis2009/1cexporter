@@ -5,7 +5,9 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
 import com.onec.log.core.CancellationToken;
+import com.onec.log.core.PoisonPositions;
 import com.onec.log.core.exception.LogParseException;
+import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.LocalDateTime;
@@ -44,6 +46,7 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
     private final boolean ownsExecutor;
     private final long referenceResolutionTimeoutSeconds;
     private final ConverterMetrics converterMetrics;
+    private final PoisonPositions poisonPositions;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private final AtomicLong skippedInsufficientFields = new AtomicLong();
@@ -55,7 +58,7 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                                                LocalDateTime skipEventsBeforeDate,
                                                EventPresentationMapper presentationMapper) {
         this(referenceProvider, timeZone, skipEventsBeforeDate, null,
-                DEFAULT_REFERENCE_RESOLUTION_TIMEOUT_SECONDS, presentationMapper, null);
+                DEFAULT_REFERENCE_RESOLUTION_TIMEOUT_SECONDS, presentationMapper, null, PoisonPositions.NONE);
     }
 
     public BracketsNodeToEventLogItemConverter(EventLogReferenceProvider referenceProvider,
@@ -65,6 +68,18 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                                                long referenceResolutionTimeoutSeconds,
                                                EventPresentationMapper presentationMapper,
                                                ConverterMetrics converterMetrics) {
+        this(referenceProvider, timeZone, skipEventsBeforeDate, executorService,
+                referenceResolutionTimeoutSeconds, presentationMapper, converterMetrics, PoisonPositions.NONE);
+    }
+
+    public BracketsNodeToEventLogItemConverter(EventLogReferenceProvider referenceProvider,
+                                               ZoneId timeZone,
+                                               LocalDateTime skipEventsBeforeDate,
+                                               ExecutorService executorService,
+                                               long referenceResolutionTimeoutSeconds,
+                                               EventPresentationMapper presentationMapper,
+                                               ConverterMetrics converterMetrics,
+                                               PoisonPositions poisonPositions) {
         this.referenceProvider = Objects.requireNonNull(referenceProvider, "referenceProvider must not be null");
         this.presentationMapper = Objects.requireNonNull(presentationMapper, "presentationMapper must not be null");
         this.timeZone = Objects.requireNonNull(timeZone, "timeZone must not be null");
@@ -77,6 +92,7 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
         this.ownsExecutor = (executorService == null);
         this.executorService = ownsExecutor ? Executors.newVirtualThreadPerTaskExecutor() : executorService;
         this.converterMetrics = converterMetrics != null ? converterMetrics : ConverterMetrics.NOOP;
+        this.poisonPositions = poisonPositions != null ? poisonPositions : PoisonPositions.NONE;
     }
 
     private record ReferenceIds(
@@ -129,6 +145,16 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                 return Optional.empty();
             }
 
+            // Poison record: reference resolution for this exact event has repeatedly timed out
+            // across session restarts. Skip it (deliberate, bounded single-event loss) instead of
+            // looping forever. Loud so the operator can fix the underlying .lgf.
+            if (poisonPositions.contains(fileName, endPosition)) {
+                converterMetrics.recordPoisonSkipped(fileName);
+                log.error("Skipping poison event in file '{}' at position {}: reference resolution "
+                        + "repeatedly timed out; the event is dropped", fileName, endPosition);
+                return Optional.empty();
+            }
+
             TransactionStatus transactionStatus = parseTransactionStatus(parsedData);
             ParsedTransactionData transData = parseTransactionData(parsedData);
 
@@ -143,7 +169,7 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                     parsedData.get(EventLogField.ADD_PORT_ID.index()).asInt().orElse(0)
             );
 
-            ResolvedReferences refs = resolveReferencesInParallel(ids, fileName, cancellationToken);
+            ResolvedReferences refs = resolveReferencesInParallel(ids, fileName, endPosition, cancellationToken);
 
             String applicationPresentation = presentationMapper.getApplicationPresentation(refs.application());
             String event = presentationMapper.getEventPresentation(refs.event());
@@ -190,6 +216,12 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                     addPort,
                     session
             ));
+        } catch (ReferenceResolutionTimeoutException e) {
+            // A resolution timeout is transient, not a malformed event: do NOT turn it into an
+            // empty result (which the reader would silently skip). Propagate so the exporter
+            // session restarts and re-reads this event from the persisted cursor (at-least-once).
+            // The metric was already recorded at the throw site.
+            throw e;
         } catch (LogParseException e) {
             failedConversions.incrementAndGet();
             converterMetrics.recordConversionFailure(fileName);
@@ -269,28 +301,36 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
         return 0;
     }
 
-    private ResolvedReferences resolveReferencesInParallel(ReferenceIds ids, String fileName, CancellationToken cancellationToken) {
+    private ResolvedReferences resolveReferencesInParallel(ReferenceIds ids, String fileName, long endPosition,
+                                                           CancellationToken cancellationToken) {
         ResolvedReferences cached = tryResolveSynchronously(ids);
         if (cached != null) {
             return cached;
         }
 
+        // Combined token: the resolution tasks observe cancellation either from the caller OR
+        // from a local timeout flag. On timeout we set localCancel so the in-flight tasks (which
+        // check isCancellationRequested() inside LgfReader.readTill) return promptly and release
+        // the LgfReader write-lock, instead of lingering and cascading timeouts onto later events.
+        AtomicBoolean localCancel = new AtomicBoolean(false);
+        CancellationToken combined = () -> cancellationToken.isCancellationRequested() || localCancel.get();
+
         var userFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveUser(ids.userId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveUser(ids.userId(), combined), executorService);
         var computerFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveComputer(ids.computerId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveComputer(ids.computerId(), combined), executorService);
         var applicationFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveApplication(ids.applicationId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveApplication(ids.applicationId(), combined), executorService);
         var eventFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveEvent(ids.eventId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveEvent(ids.eventId(), combined), executorService);
         var metadataFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveMetadata(ids.metadataId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveMetadata(ids.metadataId(), combined), executorService);
         var serverFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveServer(ids.serverId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveServer(ids.serverId(), combined), executorService);
         var mainPortFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveMainPort(ids.mainPortId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveMainPort(ids.mainPortId(), combined), executorService);
         var addPortFuture = CompletableFuture.supplyAsync(
-                () -> referenceProvider.resolveAddPort(ids.addPortId(), cancellationToken), executorService);
+                () -> referenceProvider.resolveAddPort(ids.addPortId(), combined), executorService);
 
         List<CompletableFuture<?>> allFutures = List.of(
                 userFuture, computerFuture, applicationFuture, eventFuture,
@@ -300,15 +340,17 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
             CompletableFuture.allOf(allFutures.toArray(CompletableFuture[]::new))
                     .get(referenceResolutionTimeoutSeconds, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            cancelAllFutures(allFutures);
+            localCancel.set(true);       // the real stop signal for the in-flight tasks
+            cancelAllFutures(allFutures); // cosmetic for CompletableFuture (does NOT interrupt running tasks)
             converterMetrics.recordReferenceTimeout(fileName);
-            throw new LogParseException("Reference resolution timed out after " +
-                    referenceResolutionTimeoutSeconds + " seconds", e);
+            throw new ReferenceResolutionTimeoutException(fileName, endPosition, e);
         } catch (InterruptedException e) {
+            localCancel.set(true);
             cancelAllFutures(allFutures);
             Thread.currentThread().interrupt();
             throw new LogParseException("Reference resolution was interrupted", e);
         } catch (Exception e) {
+            localCancel.set(true);
             cancelAllFutures(allFutures);
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException re) {
@@ -349,6 +391,10 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
         return new ResolvedReferences(user, computer, application, event, metadata, server, mainPort, addPort);
     }
 
+    // NOTE: for CompletableFuture, cancel(true) does NOT interrupt a running supplyAsync task —
+    // it only completes the future exceptionally. The actual stop signal is the localCancel flag
+    // wired into the combined CancellationToken (see resolveReferencesInParallel). Do not rely on
+    // this call to halt in-flight resolution.
     private void cancelAllFutures(List<CompletableFuture<?>> futures) {
         futures.forEach(f -> f.cancel(true));
     }

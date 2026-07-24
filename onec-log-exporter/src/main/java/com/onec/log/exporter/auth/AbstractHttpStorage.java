@@ -27,6 +27,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import com.onec.log.core.exception.StorageException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,6 +68,7 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
     protected static final int NODE_RETRY_MULTIPLIER = 3;
 
     protected static final int HTTP_OK = 200;
+    protected static final int HTTP_REQUEST_TIMEOUT = 408;
     protected static final int HTTP_TOO_MANY_REQUESTS = 429;
     protected static final int HTTP_SERVICE_UNAVAILABLE = 503;
 
@@ -289,7 +292,7 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
                         .thenCompose(_ -> doSendAsync(entities, 0))
                         .join();
                 return null;
-            });
+            }, AbstractHttpStorage::countsAsBackendFailure);
             return CompletableFuture.completedFuture(null);
         } catch (CircuitBreakerOpenException e) {
             logger.warn("Circuit breaker is open, rejecting write of {} items", entities.size());
@@ -299,6 +302,33 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
+    }
+
+    /**
+     * A non-retryable client error: HTTP 4xx other than 429 (rate limited, retried with backoff)
+     * and 408 (request timeout, transient). The request is bad, not the backend — the batch is
+     * failed fast (no retry, no reconnect) but is still eligible for the disk spill buffer, and it
+     * must not trip the circuit breaker (see {@link #countsAsBackendFailure}).
+     */
+    protected static boolean isNonRetryableClientError(int statusCode) {
+        return statusCode >= 400 && statusCode < 500
+                && statusCode != HTTP_TOO_MANY_REQUESTS
+                && statusCode != HTTP_REQUEST_TIMEOUT;
+    }
+
+    /**
+     * Circuit-breaker failure predicate: a non-retryable {@link StorageException} (a 4xx client
+     * error) reflects a bad request, not backend health, so it does not count. Everything else
+     * (5xx, connection errors, timeouts) does. The cause is unwrapped from the
+     * CompletionException/ExecutionException that {@code .join()} adds.
+     */
+    private static boolean countsAsBackendFailure(Throwable thrown) {
+        Throwable cause = thrown;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        return !(cause instanceof StorageException storage && !storage.isRetryable());
     }
 
     @Override

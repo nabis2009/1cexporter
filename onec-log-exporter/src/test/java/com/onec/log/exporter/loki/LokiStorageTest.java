@@ -1,5 +1,6 @@
 package com.onec.log.exporter.loki;
 
+import com.onec.log.core.exception.StorageException;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
@@ -501,6 +502,54 @@ class LokiStorageTest {
             storage.writeEventLogDataAsync(items).get();
 
             assertEquals(CircuitBreaker.State.CLOSED, storage.getCircuitBreakerState());
+        }
+    }
+
+    @Nested
+    @DisplayName("Non-Retryable Client Error (4xx) Tests")
+    class NonRetryableClientErrorTests {
+
+        @Test
+        @SuppressWarnings("unchecked")
+        @DisplayName("Should fail fast (no retry) on a 4xx client error, even with retries configured")
+        void shouldNotRetryOn4xxClientError() {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(400);
+
+            storage = createTestStorageWithRetries(3); // retries are available but must NOT be used
+            List<EventLogItem> items = List.of(createTestEvent(1L));
+
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                    () -> storage.writeEventLogDataAsync(items).get());
+
+            assertInstanceOf(LokiStorageException.class, ex.getCause());
+            assertFalse(((StorageException) ex.getCause()).isRetryable(),
+                    "a 4xx client error must be marked non-retryable");
+            verify(httpClient, times(1)).sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+            assertEquals(CircuitBreaker.State.CLOSED, storage.getCircuitBreakerState(),
+                    "a 4xx client error must not trip the circuit breaker");
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        @DisplayName("Repeated 4xx errors must not open the circuit breaker")
+        void circuitBreakerStaysClosedOnRepeated4xx() {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(404);
+
+            storage = createTestStorageWithZeroRetries();
+            List<EventLogItem> items = List.of(createTestEvent(1L));
+
+            for (int i = 0; i < 6; i++) { // more than the failure threshold (5)
+                ExecutionException ex = assertThrows(ExecutionException.class,
+                        () -> storage.writeEventLogDataAsync(items).get());
+                assertInstanceOf(LokiStorageException.class, ex.getCause());
+            }
+
+            assertEquals(CircuitBreaker.State.CLOSED, storage.getCircuitBreakerState(),
+                    "the backend is healthy (client sent bad requests) — breaker must stay closed");
         }
     }
 

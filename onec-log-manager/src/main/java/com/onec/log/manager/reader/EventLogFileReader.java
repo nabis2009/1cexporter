@@ -250,7 +250,7 @@ public class EventLogFileReader implements Closeable {
         }
         return new LgpReader(new LgpReaderConfig(filePath, settings.getTimeZone(), currentLgfReader,
                 settings.getSkipEventsBeforeDate(), settings.getReferenceResolutionTimeoutSec(),
-                parserMetrics, converterMetrics, presentationMapper));
+                parserMetrics, converterMetrics, presentationMapper, settings.getPoisonPositions()));
     }
 
     private void startLgpFilesWatcher() {

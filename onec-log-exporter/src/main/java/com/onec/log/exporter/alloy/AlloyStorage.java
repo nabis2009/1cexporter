@@ -246,6 +246,14 @@ public class AlloyStorage extends AbstractHttpStorage<AlloyNode, AlloyStorage.Al
                     retryAfter(response).orElse(null));
         }
 
+        if (isNonRetryableClientError(statusCode)) {
+            logger.error("Non-retryable client error {} from Alloy: {}. Batch of {} items will be "
+                            + "spilled if enabled (not retried; circuit breaker unaffected).",
+                    statusCode, response.body(), entities.size());
+            return CompletableFuture.failedFuture(
+                    new AlloyStorageException("Non-retryable client error: " + statusCode, false));
+        }
+
         if (logger.isErrorEnabled()) {
             logger.error("Unexpected response {} from Alloy: {}",
                     statusCode, response.body());

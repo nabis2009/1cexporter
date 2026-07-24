@@ -35,6 +35,17 @@ public interface ConverterMetrics {
     void recordConversionFailure(String fileName);
 
     /**
+     * Records a poison event skipped after its reference resolution repeatedly timed out.
+     *
+     * <p>Default is a no-op so existing SPI implementations remain source-compatible.
+     *
+     * @param fileName the name of the LGP file being converted
+     */
+    default void recordPoisonSkipped(String fileName) {
+        // no-op by default
+    }
+
+    /**
      * No-op implementation that discards all metrics.
      */
     ConverterMetrics NOOP = new ConverterMetrics() {

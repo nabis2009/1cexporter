@@ -93,8 +93,18 @@ public class StorageService implements ActiveStorageProvider {
         fileLock.writeLock().lock();
         try {
             validateNameUniqueness(stored.getName(), stored.getId());
-            storages.put(stored.getId(), stored);
-            persistToFile();
+            StorageDto previous = storages.put(stored.getId(), stored);
+            try {
+                persistToFile();
+            } catch (RuntimeException e) {
+                // Keep the in-memory map consistent with disk: roll back and surface the failure.
+                if (previous != null) {
+                    storages.put(stored.getId(), previous);
+                } else {
+                    storages.remove(stored.getId());
+                }
+                throw e;
+            }
         } finally {
             fileLock.writeLock().unlock();
         }
@@ -114,7 +124,12 @@ public class StorageService implements ActiveStorageProvider {
             }
             StorageDto removed = storages.remove(id);
             if (removed != null) {
-                persistToFile();
+                try {
+                    persistToFile();
+                } catch (RuntimeException e) {
+                    storages.put(id, removed); // roll back the removal on persist failure
+                    throw e;
+                }
                 log.info("Storage deleted: {} ({})", removed.getName(), removed.getType());
                 return true;
             }
@@ -223,7 +238,9 @@ public class StorageService implements ActiveStorageProvider {
                 deleteTempFileSilently(tempFile);
             }
         } catch (Exception e) {
-            log.error("Failed to persist storages to {}", storagesFile.toAbsolutePath(), e);
+            // Catch Exception (not IOException): Jackson serialization throws unchecked. Surface the
+            // failure to the caller (mapped to HTTP 503) instead of reporting a false success.
+            throw new PersistenceException("Failed to persist storages to " + storagesFile.toAbsolutePath(), e);
         }
     }
 

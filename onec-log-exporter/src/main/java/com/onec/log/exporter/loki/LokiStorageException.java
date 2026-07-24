@@ -15,4 +15,8 @@ public class LokiStorageException extends StorageException {
     public LokiStorageException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    public LokiStorageException(String message, boolean retryable) {
+        super(message, retryable);
+    }
 }

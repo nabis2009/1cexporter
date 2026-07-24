@@ -352,4 +352,24 @@ class ConfigServiceTest {
         assertEquals("Asia/Tokyo", dto.getTimeZone());
         assertEquals("DEBUG", dto.getLogLevels().get("com.onec.log"));
     }
+
+    @Test
+    void save_whenPersistFails_throwsAndDoesNotMutateRuntimeConfiguration() throws Exception {
+        lenient().when(loggingSystem.getLoggerConfiguration(anyString()))
+                .thenReturn(new LoggerConfiguration("com.onec.log", LogLevel.INFO, LogLevel.INFO));
+        var service = createService("config.json");
+        int originalPortion = configuration.getPortion();
+
+        // Make the config file path a non-empty directory so the atomic move fails.
+        Path configFile = tempDir.resolve("config.json");
+        Files.createDirectory(configFile);
+        Files.writeString(configFile.resolve("blocker"), "x");
+
+        ConfigDto dto = new ConfigDto();
+        dto.setPortion(originalPortion + 5000);
+
+        assertThrows(PersistenceException.class, () -> service.save(dto));
+        assertEquals(originalPortion, configuration.getPortion(),
+                "persist-first: a failed save must not mutate the live Configuration");
+    }
 }

@@ -223,6 +223,14 @@ public class VictoriaLogsStorage extends AbstractHttpStorage<VictoriaLogsNode, V
                     retryAfter(response).orElse(null));
         }
 
+        if (isNonRetryableClientError(statusCode)) {
+            logger.error("Non-retryable client error {} from VictoriaLogs: {}. Batch of {} items will "
+                            + "be spilled if enabled (not retried; circuit breaker unaffected).",
+                    statusCode, response.body(), entities.size());
+            return CompletableFuture.failedFuture(
+                    new VictoriaLogsStorageException("Non-retryable client error: " + statusCode, false));
+        }
+
         if (logger.isErrorEnabled()) {
             logger.error("Unexpected response {} from VictoriaLogs: {}",
                     statusCode, response.body());

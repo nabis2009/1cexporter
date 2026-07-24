@@ -1,5 +1,6 @@
 package com.onec.log.server.controller;
 
+import com.onec.log.server.service.PersistenceException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -73,6 +74,16 @@ public class GlobalExceptionHandler {
         log.debug("Static resource not found: {}", ex.getResourcePath());
         Map<String, String> error = Map.of(RESPONSE_ERROR, "Not found");
         return new ResponseEntity<>(error, HttpStatus.NOT_FOUND);
+    }
+
+    @ExceptionHandler(PersistenceException.class)
+    public ResponseEntity<Map<String, String>> handlePersistenceException(PersistenceException ex) {
+        if (log.isErrorEnabled()) {
+            log.error("Failed to persist server state: {}", sanitize(ex.getMessage()), ex);
+        }
+        Map<String, String> error = new HashMap<>();
+        error.put(RESPONSE_ERROR, "Failed to save changes; please retry");
+        return new ResponseEntity<>(error, HttpStatus.SERVICE_UNAVAILABLE);
     }
 
     @ExceptionHandler(Exception.class)

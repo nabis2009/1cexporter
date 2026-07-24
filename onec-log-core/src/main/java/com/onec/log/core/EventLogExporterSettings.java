@@ -116,6 +116,26 @@ public class EventLogExporterSettings {
      */
     private long referenceResolutionTimeoutSec = 5;
 
+    /**
+     * Maximum time (ms) a path may continuously hold a work-admission slot before voluntarily
+     * yielding it (release + re-acquire) so waiting paths get a turn under sustained backlog.
+     * {@code 0} disables the periodic yield (a busy path keeps its slot until it goes idle).
+     * Default: 30000.
+     */
+    private long busyLeaseMs = 30_000;
+
+    /**
+     * Event positions the orchestrator has classified as poison (reference resolution
+     * repeatedly timed out); the converter skips them instead of retrying forever.
+     * Defaults to {@link PoisonPositions#NONE} for CLI/tests/standalone use.
+     */
+    private PoisonPositions poisonPositions = PoisonPositions.NONE;
+
+    /** Never null: a null argument resets to {@link PoisonPositions#NONE}. */
+    public void setPoisonPositions(@Nullable PoisonPositions poisonPositions) {
+        this.poisonPositions = poisonPositions != null ? poisonPositions : PoisonPositions.NONE;
+    }
+
     public void setPortion(int portion) {
         if (portion <= 0) {
             throw new IllegalArgumentException("Portion must be > 0, got: " + portion);
