@@ -11,6 +11,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.Status;
 
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,6 +45,34 @@ class ExportersHealthIndicatorTest {
 
             assertThat(health.getStatus()).isEqualTo(Status.UP);
             assertThat(health.getDetails()).containsEntry("activeExporters", 5);
+        }
+
+
+        @Test
+        @DisplayName("should report dead watchers as a detail without changing status")
+        void shouldReportDeadWatchersAsDetail() {
+            when(exportersManager.isRunning()).thenReturn(true);
+            when(exportersManager.getActiveExportersCount()).thenReturn(2);
+            when(exportersManager.getDeadWatcherFolders()).thenReturn(List.of("/opt/1cv8/srvinfo"));
+
+            Health health = indicator.health();
+
+            // Именно UP: эндпоинт опрашивает анонимный Docker HEALTHCHECK, и DOWN из-за
+            // потерянного watcher'а перезапускал бы работающий контейнер.
+            assertThat(health.getStatus()).isEqualTo(Status.UP);
+            assertThat(health.getDetails()).containsEntry("watchersDead", List.of("/opt/1cv8/srvinfo"));
+        }
+
+        @Test
+        @DisplayName("should omit watchersDead detail when all watchers are alive")
+        void shouldOmitDeadWatchersDetailWhenAllAlive() {
+            when(exportersManager.isRunning()).thenReturn(true);
+            when(exportersManager.getActiveExportersCount()).thenReturn(2);
+            when(exportersManager.getDeadWatcherFolders()).thenReturn(List.of());
+
+            Health health = indicator.health();
+
+            assertThat(health.getDetails()).doesNotContainKey("watchersDead");
         }
 
         @Test

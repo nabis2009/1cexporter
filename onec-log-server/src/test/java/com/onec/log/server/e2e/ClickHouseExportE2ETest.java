@@ -9,6 +9,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -27,6 +28,12 @@ import static org.awaitility.Awaitility.await;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
+// Контекст закрывается вместе с классом, а не в конце всего прогона. Testcontainers гасит
+// ClickHouse сразу после класса, а кэшированный контекст держал бы живым ClickHouseHealthIndicator
+// — и его фоновый поток продолжал бы опрашивать мёртвый порт, засыпая лог стек-трейсами
+// «com.clickhouse…Client: Retrying.» до конца прогона. Ключ контекста уникален из-за
+// @DynamicPropertySource, переиспользовать его всё равно некому, так что закрытие ничего не стоит.
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ClickHouseExportE2ETest extends AbstractClickHouseE2ETest {
 
     private static final String IB_DIR_NAME = "test_ib_dir";

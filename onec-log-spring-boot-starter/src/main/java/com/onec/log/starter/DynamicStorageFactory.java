@@ -361,6 +361,18 @@ final class DynamicStorageFactory implements StorageFactory {
     private EventLogWriter createFileStorage(DynamicStorageConfig config, String databaseName,
                                                 @Nullable String storageId,
                                                 @Nullable String storageQualifier) {
+        FileStorageSettings settings = buildFileSettings(config, databaseName, storageQualifier);
+        Path cursorFilePath = StorageNameUtils.resolveCursorFilePathWithMigration(
+                properties.getFile().getCursorFilePath(), "file", databaseName, storageId, storageQualifier);
+        return new FileStorage(settings, cursorFilePath, null);
+    }
+
+    /**
+     * @apiNote Split out of {@link #createFileStorage} so tests can assert that global properties
+     *          actually reach the settings; constructing the storage would hide that.
+     */
+    FileStorageSettings buildFileSettings(DynamicStorageConfig config, String databaseName,
+                                          @Nullable String storageQualifier) {
         FileStorageSettings settings = new FileStorageSettings();
         settings.setDatabaseName(databaseName);
         settings.setStorageQualifier(storageQualifier);
@@ -369,15 +381,17 @@ final class DynamicStorageFactory implements StorageFactory {
                 : FileExportFormat.JSON);
         settings.setMaxFileSizeMb(config.maxFileSizeMb() != null ? config.maxFileSizeMb() : 100);
         settings.setRotationEnabled(config.rotationEnabled() == null || config.rotationEnabled());
+        // Durability is deliberately global while every other File knob here is per-storage: it is a
+        // property of the host's disk, not of one operator-defined destination. Storages created from
+        // storages.json therefore read onec.log.file.fsync directly — without this line the flag would
+        // be a silent no-op for exactly the storages the server creates at runtime.
+        settings.setFsync(properties.getFile().isFsync());
 
         String dir = config.outputDirectory();
         settings.setOutputDirectory(dir != null && !dir.isBlank()
                 ? Paths.get(dir)
                 : Paths.get(System.getProperty("java.io.tmpdir"), "1cexporter-file"));
-
-        Path cursorFilePath = StorageNameUtils.resolveCursorFilePathWithMigration(
-                properties.getFile().getCursorFilePath(), "file", databaseName, storageId, storageQualifier);
-        return new FileStorage(settings, cursorFilePath, null);
+        return settings;
     }
 
     private static CompressionType resolveCompressionType(Boolean gzipEnabled) {

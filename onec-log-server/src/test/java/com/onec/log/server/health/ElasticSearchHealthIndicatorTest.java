@@ -41,7 +41,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.setElasticsearch(elasticsearch);
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available Elasticsearch connection");
@@ -55,7 +55,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setUrl("");
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -72,7 +72,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setUrl("http://nonexistent-host:9200");
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available Elasticsearch connection");
@@ -85,7 +85,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setUrl("http://nonexistent-host:9200");
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health1 = indicator.health();
+            Health health1 = HealthIndicatorTestSupport.refreshedHealth(indicator);
             Health health2 = indicator.health();
 
             assertThat(health1.getStatus()).isEqualTo(Status.DOWN);
@@ -106,7 +106,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setPassword("password");
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -119,7 +119,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setUsername(null);
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -144,7 +144,7 @@ class ElasticSearchHealthIndicatorTest {
             properties.getElasticsearch().setNodes(List.of(node1, node2));
 
             ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available Elasticsearch connection");

@@ -21,7 +21,11 @@ import java.util.List;
 @Getter
 @Setter
 @ToString
-@ValidStorageConfig
+// schemes: "tcp" covers the documented host:port form (and tcp://host:port); "http"/"https" are kept
+// deliberately for backward compatibility — before 2.8 the default {http, https} made the scheme-prefixed
+// form the ONLY one that passed validation, so live configurations are written that way. Do not "clean
+// up" the http/https entries. optionalPort: LogstashNode falls back to DEFAULT_PORT = 5044.
+@ValidStorageConfig(schemes = {"tcp", "http", "https"}, optionalPort = true)
 public class OnecLogLogstashProperties implements NodeAwareStorageConfig<LogstashNode> {
     /**
      * Whether to enable Logstash storage backend.

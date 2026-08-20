@@ -3,12 +3,15 @@ package com.onec.log.server.controller;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.SequenceWriter;
 import com.onec.log.core.exception.StorageException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.onec.log.core.exception.StorageTimeoutException;
 import com.onec.log.core.exception.StorageUnavailableException;
 import com.onec.log.server.dto.EventLogEntryDto;
 import com.onec.log.server.dto.EventLogPageDto;
 import com.onec.log.server.service.EventLogSearchService;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.constraints.Max;
@@ -29,6 +32,11 @@ import static org.springframework.http.HttpStatus.*;
 @Tag(name = "Events", description = "Event log entries API")
 public class EventLogController {
 
+    private static final Logger log = LoggerFactory.getLogger(EventLogController.class);
+
+    /** Статический потолок номера страницы; фактическую границу задаёт {@code max-search-offset}. */
+    private static final int MAX_PAGE = 1_000_000;
+
     private static final Set<String> SUPPORTED_FORMATS = Set.of("json", "csv");
     private static final String CSV_FORMULA_PREFIXES = "=+-@\t\r";
 
@@ -43,7 +51,13 @@ public class EventLogController {
     @Operation(summary = "Search event log entries")
     @GetMapping
     public EventLogPageDto search(
-            @RequestParam(name = "page", defaultValue = "0") @Min(0) int page,
+            // @Max здесь — статический потолок и источник maximum в OpenAPI, но он НЕ заменяет
+            // проверку смещения в сервисе: page <= max не ограничивает произведение page * size.
+            // При size=1000 разрешённая этой аннотацией страница даёт смещение в миллиард.
+            @Parameter(description = "Номер страницы (с нуля). Фактическую границу задаёт "
+                    + "onec.log.query.max-search-offset / size, а не только этот максимум.")
+            @RequestParam(name = "page", defaultValue = "0") @Min(0) @Max(MAX_PAGE) int page,
+            @Parameter(description = "Размер страницы, 1..1000.")
             @RequestParam(name = "size", defaultValue = "50") @Min(1) @Max(1000) int size,
             @RequestParam(name = "level", required = false) String level,
             @RequestParam(name = "module", required = false) String module,
@@ -79,8 +93,45 @@ public class EventLogController {
                 streamJson(level, module, event, from, to, response);
             }
         } catch (DateTimeParseException | IllegalArgumentException | StorageException e) {
-            throw mapToResponseStatus(e);
+            throw abortOrMapToStatus(e, response);
         }
+    }
+
+    /**
+     * Превращает отказ выгрузки в ответ: либо в HTTP-статус, либо в признак обрыва внутри тела.
+     *
+     * <p>Проверка ровно одна и стоит здесь, а не в {@code streamJson}/{@code streamCsv}: те уже
+     * заворачивают ошибку записи в {@link IOException} и выпускают её наружу, а ответ «200 с
+     * обрезкой» рождается именно тут — {@link ResponseStatusException} на закоммиченном ответе
+     * ничего не меняет, статус и заголовки уже ушли клиенту. Клиент видел усечённую выгрузку
+     * с кодом 200 и считал её полной.
+     *
+     * <p><b>После коммита заголовков сигнал живёт в теле, а не в транспорте.</b> Заманчиво было бы
+     * не дослать терминирующий chunk и дать клиенту ошибку уровня протокола, но из контроллера это
+     * недостижимо: проброшенное исключение контейнер обрабатывает штатно и ответ всё равно
+     * завершает корректно, дописывая {@code 0\r\n\r\n}. Проверено на реальном порту сырым
+     * сокетом — см. {@code EventLogExportAbortIntegrationTest}. Поэтому признак неполноты
+     * передаётся данными:
+     * <ul>
+     *   <li><b>JSON</b> — массив остаётся незакрытым: {@code streamJson} зовёт
+     *       {@code SequenceWriter.close()} (он и дописывает {@code ]}) только на успешном пути;</li>
+     *   <li><b>CSV</b> — дописывается строка {@code #ERROR: export aborted before completion},
+     *       потому что структурного терминатора у формата нет и усечённый файл выглядит валидным.</li>
+     * </ul>
+     *
+     * <p>Контракт зафиксирован в {@code docs/API.md}: клиент обязан проверять завершённость тела,
+     * а не только код ответа. Исключение отсюда пробрасывается ради логов и прекращения обработки,
+     * на то, что увидит клиент, оно уже не влияет.
+     */
+    private ResponseStatusException abortOrMapToStatus(Exception e, HttpServletResponse response)
+            throws IOException {
+        if (!response.isCommitted()) {
+            return mapToResponseStatus(e);
+        }
+        log.error("Export failed after the response was committed — the body is left incomplete "
+                + "(unterminated JSON array or #ERROR line in CSV) so the client can tell "
+                + "it is not a full export", e);
+        throw new IOException("Export aborted after response commit", e);
     }
 
     private static ResponseStatusException mapToResponseStatus(Exception e) {
@@ -104,8 +155,10 @@ public class EventLogController {
         response.setCharacterEncoding("UTF-8");
         response.setHeader("Content-Disposition", "attachment; filename=\"events.json\"");
 
-        try (SequenceWriter seqWriter = objectMapper.writer()
-                .writeValuesAsArray(response.getOutputStream())) {
+        SequenceWriter seqWriter = objectMapper.writer()
+                .writeValuesAsArray(response.getOutputStream());
+        boolean completed = false;
+        try {
             searchService.exportBatched(level, module, event, from, to,
                     batch -> {
                         try {
@@ -116,9 +169,38 @@ public class EventLogController {
                             throw new StreamingExportException("Failed to write JSON batch", e);
                         }
                     });
+            completed = true;
         } catch (StreamingExportException e) {
             throw new IOException("JSON streaming export failed: " + e.getMessage(), e.getCause());
+        } finally {
+            // Закрывать writer ТОЛЬКО на успешном пути. close() дописывает ']', то есть делает
+            // тело синтаксически корректным JSON-массивом — и оборванная выгрузка становится
+            // неотличимой от полной. Оставленный незакрытым массив и есть сигнал об обрыве:
+            // любой парсер на нём упадёт.
+            //
+            // Заманчивая альтернатива — оборвать соединение, не дослав терминирующий chunk, —
+            // не работает: проброшенное из контроллера исключение контейнер обрабатывает штатно и
+            // ответ всё равно завершает корректно (проверено на реальном порту, см.
+            // EventLogExportAbortIntegrationTest). Сигнал возможен только в самих данных.
+            //
+            // Ресурс при этом не течёт: seqWriter обёрнут вокруг потока ответа, который закрывает
+            // контейнер.
+            if (completed) {
+                seqWriter.close();
+            }
         }
+    }
+
+    /**
+     * Дописывает признак обрыва в CSV.
+     *
+     * <p>{@link PrintWriter} глотает {@link IOException}, поэтому запись на уже сломанном
+     * соединении безопасна и молча ничего не сделает — проверять {@code checkError()} тут нечего:
+     * если сентинел не дошёл, клиент и так увидит оборванный поток.
+     */
+    private static void writeCsvAbortSentinel(PrintWriter writer) {
+        writer.println("#ERROR: export aborted before completion");
+        writer.flush();
     }
 
     private void streamCsv(String level, String module, String event,
@@ -149,7 +231,13 @@ public class EventLogController {
                         }
                     });
         } catch (StreamingExportException e) {
+            writeCsvAbortSentinel(writer);
             throw new IOException("CSV streaming export failed: " + e.getMessage(), e.getCause());
+        } catch (RuntimeException e) {
+            // У CSV нет структурного терминатора, поэтому незавершённость выразить нечем:
+            // обрезанный файл выглядит как валидный. Признак обрыва приходится писать в тело.
+            writeCsvAbortSentinel(writer);
+            throw e;
         }
 
         writer.flush();

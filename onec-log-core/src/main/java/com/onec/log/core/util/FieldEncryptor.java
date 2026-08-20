@@ -10,10 +10,12 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.Set;
 
 /**
  * AES-GCM field-level encryptor for sensitive storage credentials.
@@ -113,8 +115,51 @@ public final class FieldEncryptor {
         }
     }
 
+    /**
+     * Приводит права уже существующего ключа к {@code rw-------} и предупреждает о слишком
+     * открытой родительской директории.
+     *
+     * <p>{@link #createRestrictedKeyFile} ставит права только в момент создания, поэтому ключ,
+     * созданный ранней версией, перенесённый с другой машины или распакованный из архива, мог
+     * оставаться читаемым всей группе или всем. Права директории проверяются отдельно: {@code 0600}
+     * на файле внутри {@code 0777} директории от подмены не спасает — файл можно удалить и
+     * заменить своим.
+     *
+     * <p>Отказ здесь не должен ронять старт: на не-POSIX файловых системах (Windows) операция
+     * невозможна в принципе, а на смонтированных томах может быть запрещена. Поэтому любая
+     * неудача — предупреждение с полным путём, а не исключение.
+     */
+    private static void enforceRestrictedPermissions(Path keyFile) {
+        try {
+            Set<PosixFilePermission> current = Files.getPosixFilePermissions(keyFile);
+            Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
+            if (!current.equals(ownerOnly)) {
+                log.warn("Encryption key {} had permissions {} — tightening to rw-------",
+                        keyFile, PosixFilePermissions.toString(current));
+                Files.setPosixFilePermissions(keyFile, ownerOnly);
+            }
+
+            Path parent = keyFile.toAbsolutePath().getParent();
+            if (parent != null) {
+                Set<PosixFilePermission> parentPerms = Files.getPosixFilePermissions(parent);
+                if (parentPerms.contains(PosixFilePermission.OTHERS_WRITE)
+                        || parentPerms.contains(PosixFilePermission.GROUP_WRITE)) {
+                    log.warn("Directory {} holding the encryption key is writable beyond its owner ({}). "
+                                    + "Owner-only permissions on the key itself do not prevent replacing it.",
+                            parent, PosixFilePermissions.toString(parentPerms));
+                }
+            }
+        } catch (UnsupportedOperationException _) {
+            log.debug("POSIX permissions not supported for {} — skipping permission check", keyFile);
+        } catch (IOException | SecurityException e) {
+            log.warn("Could not verify or tighten permissions of encryption key {}: {}",
+                    keyFile, e.toString());
+        }
+    }
+
     private static byte[] loadOrGenerateKey(Path keyFile) {
         if (Files.exists(keyFile)) {
+            enforceRestrictedPermissions(keyFile);
             try {
                 byte[] encoded = Files.readString(keyFile).trim().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
                 byte[] key = Base64.getDecoder().decode(encoded);

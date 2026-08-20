@@ -2,9 +2,9 @@ package com.onec.log.exporter.opensearch;
 
 import com.onec.log.exporter.auth.AuthenticationType;
 import org.apache.hc.core5.http.HttpHost;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -13,7 +13,6 @@ import org.opensearch.client.transport.OpenSearchTransport;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
@@ -183,55 +182,69 @@ class OpenSearchClientFactoryTest {
         }
 
         @Test
+        @Timeout(value = 5, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
         void shouldHandleCyclicCauseChain() {
-            var ex1 = new RuntimeException("ex1");
-            var ex2 = new RuntimeException("ex2", ex1);
-            try {
-                Field causeField = Throwable.class.getDeclaredField("cause");
-                causeField.setAccessible(true);
-                causeField.set(ex1, ex2);
-            } catch (Exception _) {
-                Assumptions.assumeTrue(false, "Reflection not available");
-            }
+            var ex1 = new MutableCauseException("ex1");
+            var ex2 = new MutableCauseException("ex2");
+            ex1.setCause(ex2);
+            ex2.setCause(ex1);
 
             assertThat(OpenSearchClientFactory.isConnectionError(ex1)).isFalse();
         }
 
         @Test
         void shouldRespectDepthLimitWithoutIOException() {
-            Throwable current = new RuntimeException("depth-0");
-            for (int i = 1; i <= 15; i++) {
+            // Цепочка собирается снизу вверх, чтобы IOException оказался глубже предела обхода:
+            // сверху 16 RuntimeException, а обход останавливается на десятом звене.
+            Throwable current = new IOException("too deep");
+            for (int i = 0; i <= 15; i++) {
                 current = new RuntimeException("depth-" + i, current);
             }
-            Throwable deepChain = current;
 
-            try {
-                Throwable innermost = deepChain;
-                for (int i = 0; i < 14; i++) {
-                    innermost = innermost.getCause();
-                }
-                Field causeField = Throwable.class.getDeclaredField("cause");
-                causeField.setAccessible(true);
-                causeField.set(innermost.getCause(), new IOException("too deep"));
-            } catch (Exception _) {
-                Assumptions.assumeTrue(false, "Reflection not available");
-            }
-
-            assertThat(OpenSearchClientFactory.isConnectionError(deepChain)).isFalse();
+            assertThat(OpenSearchClientFactory.isConnectionError(current)).isFalse();
         }
 
         @Test
+        @Timeout(value = 5, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
         void shouldHandleSelfReferencingCause() {
-            var ex = new RuntimeException("self");
-            try {
-                Field causeField = Throwable.class.getDeclaredField("cause");
-                causeField.setAccessible(true);
-                causeField.set(ex, ex);
-            } catch (Exception _) {
-                Assumptions.assumeTrue(false, "Reflection not available");
-            }
+            var ex = new MutableCauseException("self");
+            ex.setCause(ex);
 
             assertThat(OpenSearchClientFactory.isConnectionError(ex)).isFalse();
+        }
+    }
+
+    /**
+     * Исключение с произвольной причиной — в том числе замыкающей цикл или указывающей на себя.
+     *
+     * <p>Штатными средствами такую цепочку не собрать: {@code initCause} запрещает и себя, и
+     * повторную установку, а прямая запись поля {@code Throwable.cause} рефлексией требует
+     * {@code --add-opens java.base/java.lang=ALL-UNNAMED} и на JDK 16+ без него падает с
+     * {@code InaccessibleObjectException}. Раньше эти три теста именно так и уходили в
+     * {@code assumeTrue(false)} — то есть не выполнялись ни на CI, ни локально, ни разу.
+     * Переопределённый {@link #getCause()} даёт ровно тот же обходной путь, что и рефлексия:
+     * {@code isConnectionError} ходит по цепочке только через него.
+     *
+     * <p>{@code @Timeout} на вызывающих тестах — часть проверки. Ограничитель глубины и проверка
+     * {@code cause == current} дублируют друг друга, поэтому снятие любого одного из них тесты
+     * не valит; смысл в том, что снятие обоих обернётся вечным циклом, а он должен падать
+     * тестом, а не вешать пайплайн.
+     */
+    private static final class MutableCauseException extends RuntimeException {
+
+        private transient Throwable cause;
+
+        MutableCauseException(String message) {
+            super(message);
+        }
+
+        void setCause(Throwable cause) {
+            this.cause = cause;
+        }
+
+        @Override
+        public synchronized Throwable getCause() {
+            return cause;
         }
     }
 

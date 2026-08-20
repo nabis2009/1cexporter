@@ -12,6 +12,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -283,6 +286,96 @@ class OnecLogAutoConfigurationTest {
             assertThat(properties.getElasticsearch().getUsername()).isEqualTo("elastic");
             assertThat(properties.getElasticsearch().getPassword()).isEqualTo("changeme");
         });
+    }
+
+    /**
+     * ES+OS without ClickHouse: no bean carries {@code @Primary}, so the context used to fail with
+     * {@code NoUniqueBeanDefinitionException} while resolving the {@code exportersManager} argument —
+     * the graceful-warn branch below it was unreachable.
+     */
+    @Test
+    void esAndOsWithoutClickHouseStartsAndPicksElasticsearch() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
+
+        this.contextRunner.withPropertyValues(
+                "onec.log.elasticsearch.enabled=true",
+                "onec.log.elasticsearch.url=http://localhost:9200",
+                "onec.log.opensearch.enabled=true",
+                "onec.log.opensearch.url=http://localhost:9201",
+                "onec.log.spill.enabled=false", // otherwise the manager holds the spill decorator
+                "onec.log.clst-folders[0].folder=" + tempDir.toString()
+        ).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(ExportersManager.class);
+            assertThat(selectedFactoryOf(context.getBean(ExportersManager.class)))
+                    .isInstanceOf(ElasticSearchStorageFactoryBean.class);
+        });
+    }
+
+    /**
+     * The extension point documented in docs/EXTENSION_POINTS.md: a user factory declared
+     * {@code @Bean @Primary} must win over the starter's ordered factories. Resolving purely by
+     * {@code @Order} would silently pick Elasticsearch instead.
+     */
+    @Test
+    void userPrimaryFactoryWinsOverOrderedStarterFactories() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
+
+        this.contextRunner
+                .withUserConfiguration(UserPrimaryStorageFactoryConfiguration.class)
+                .withPropertyValues(
+                        "onec.log.elasticsearch.enabled=true",
+                        "onec.log.elasticsearch.url=http://localhost:9200",
+                        "onec.log.spill.enabled=false", // otherwise the manager holds the spill decorator
+                        "onec.log.clst-folders[0].folder=" + tempDir.toString()
+                ).run(context -> {
+                    assertThat(context).hasNotFailed();
+                    // The wiring, not the container: getBean(StorageFactory.class) would resolve the
+                    // @Primary bean on its own and stay green even if exportersManager picked by @Order.
+                    assertThat(selectedFactoryOf(context.getBean(ExportersManager.class)))
+                            .isSameAs(context.getBean("userStorageFactory"));
+                });
+    }
+
+    private static Object selectedFactoryOf(ExportersManager manager) {
+        return ReflectionTestUtils.getField(manager, "storageFactory");
+    }
+
+    /**
+     * {@code @Primary} and {@code @Order(0)} both point at ClickHouse; the invariant is checked here
+     * rather than stated in a comment.
+     */
+    @Test
+    void primaryAndOrderAgreeWhenClickHouseEnabled() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
+
+        this.contextRunner.withPropertyValues(
+                "onec.log.clickhouse.enabled=true",
+                "onec.log.clickhouse.url=jdbc:clickhouse://localhost:8123/default",
+                "onec.log.elasticsearch.enabled=true",
+                "onec.log.elasticsearch.url=http://localhost:9200",
+                "onec.log.clst-folders[0].folder=" + tempDir.toString()
+        ).run(context -> {
+            StorageFactory byType = context.getBean(StorageFactory.class);
+            StorageFactory firstOrdered = context.getBeanProvider(StorageFactory.class)
+                    .orderedStream()
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(byType).isSameAs(firstOrdered);
+        });
+    }
+
+    // Fully qualified: com.onec.log.manager.Configuration already owns the simple name here.
+    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+    static class UserPrimaryStorageFactoryConfiguration {
+
+        @Bean
+        @Primary
+        StorageFactory userStorageFactory() {
+            return databaseName -> {
+                throw new UnsupportedOperationException("not used in this test");
+            };
+        }
     }
 
     @Test

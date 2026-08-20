@@ -3,14 +3,21 @@ package com.onec.log.server.security;
 import com.onec.log.server.config.SecurityProperties;
 import tools.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -163,6 +170,94 @@ class UserCredentialsStoreTest {
 
         assertTrue(Files.exists(nested));
         assertEquals(1, nestedStore.loadAll().size());
+    }
+
+    @Nested
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @DisplayName("file permissions")
+    class FilePermissions {
+
+        private static final Set<PosixFilePermission> OWNER_ONLY =
+                PosixFilePermissions.fromString("rw-------");
+
+        @Test
+        void seededFileIsOwnerOnly() throws IOException {
+            assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(usersFile));
+        }
+
+        /**
+         * Ключевой кейс: {@code ATOMIC_MOVE} переносит режим временного файла на целевой, поэтому
+         * права теряются не при создании, а на первой же мутации.
+         */
+        @Test
+        void permissionsSurviveMutations() throws IOException {
+            store.addUser(new UserCredentials("bob", "pass", UserRole.USER, true));
+            assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(usersFile));
+
+            store.updateUser("bob", current ->
+                    new UserCredentials(current.username(), "other", UserRole.ADMIN, true));
+            assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(usersFile));
+
+            store.removeUser("bob");
+            assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(usersFile));
+        }
+
+        @Test
+        void createdParentDirectoryIsOwnerOnly() throws IOException {
+            Path nested = tempDir.resolve("created/users.json");
+            createStore(nested.toString());
+
+            assertEquals(PosixFilePermissions.fromString("rwx------"),
+                    Files.getPosixFilePermissions(nested.getParent()));
+        }
+
+        /**
+         * Каталог обычно общий — в Docker это том {@code /config} со storages.json и spill.
+         * Сужать его права было бы выходом за рамки задачи.
+         */
+        @Test
+        void existingParentDirectoryIsLeftAlone() throws IOException {
+            Path shared = Files.createDirectory(tempDir.resolve("shared"),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+
+            createStore(shared.resolve("users.json").toString());
+
+            assertEquals(PosixFilePermissions.fromString("rwxr-xr-x"),
+                    Files.getPosixFilePermissions(shared));
+        }
+
+        @Test
+        void existingWorldReadableFileIsTightenedOnStartup() throws IOException {
+            Path legacy = tempDir.resolve("legacy.json");
+            Files.writeString(legacy, "[]");
+            Files.setPosixFilePermissions(legacy, PosixFilePermissions.fromString("rw-r--r--"));
+
+            createStore(legacy.toString());
+
+            assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(legacy));
+        }
+    }
+
+    /**
+     * Соседние свойства {@code onec.log.server.*-file} имеют bare-имена прямо в дефолтах, так что
+     * users-file без каталога — рабочая конфигурация; {@code Files.createTempFile} на {@code null}
+     * каталоге бросил бы NPE.
+     */
+    @Test
+    void writeUsersToFile_worksWhenUsersFileHasNoDirectory() throws IOException {
+        String bareName = "users-no-directory-test.json";
+        Path inWorkingDirectory = Path.of(bareName).toAbsolutePath();
+        Files.deleteIfExists(inWorkingDirectory);
+        try {
+            var bareStore = createStore(bareName);
+
+            bareStore.addUser(new UserCredentials("bob", "pass", UserRole.USER, true));
+
+            assertTrue(Files.exists(inWorkingDirectory));
+            assertEquals(2, bareStore.loadAll().size());
+        } finally {
+            Files.deleteIfExists(inWorkingDirectory);
+        }
     }
 
     @Test

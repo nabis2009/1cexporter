@@ -14,6 +14,11 @@
 ```
 dev/
 ├── compose.dev.yaml                    # Docker Compose — все сервисы
+├── compose-perf.yaml                   # Отдельный стек мониторинга: Prometheus + Grafana
+├── prometheus/
+│   ├── prometheus.yml                  # Скрейп /actuator/prometheus приложения
+│   ├── rules-onec-log.yml              # Алерты
+│   └── recording-onec-log.yml          # Recording rules
 ├── tls/
 │   ├── Dockerfile                      # Образ для генерации сертификатов
 │   ├── entrypoint.sh                   # Скрипт генерации CA + server cert
@@ -249,6 +254,46 @@ TLS-терминация для HTTP-бэкендов выполняется е�
 - **Loki** — запросы по журналам в Loki
 - **ClickHouse** — запросы к таблицам событий
 - **VictoriaLogs** — запросы LogsQL
+
+## Perf-стек: Prometheus + Grafana
+
+Отдельный от `compose.dev.yaml` стек (`compose-perf.yaml`) — снимает метрики с уже запущенного
+приложения и рисует их в Grafana. Бэкенды экспорта ему не нужны.
+
+### 1. Создать файл с паролем скрейпа (один раз)
+
+`/actuator/prometheus` закрыт ролью ADMIN, поэтому Prometheus ходит туда с basic auth.
+Пароль читается из файла — переменные окружения в конфиге Prometheus не раскрываются:
+
+```bash
+printf 'admin' > dev/prometheus/scrape_password
+```
+
+Логин зашит как `admin` (`prometheus/prometheus.yml`), в файл кладётся пароль этого
+пользователя из `users.json` приложения. Файл в `.gitignore`.
+
+### 2. Запуск
+
+```bash
+docker compose -f dev/compose-perf.yaml up -d
+```
+
+Приложение при этом должно быть запущено на хосте, на порту `8080`. Prometheus видит его как
+`host.docker.internal:8080` — адрес задан литералом в `prometheus/prometheus.yml`, потому что
+Prometheus не раскрывает `${VAR}`; другой хост или порт правится прямо в этом файле.
+
+### 3. Проверка
+
+```bash
+# Таргет 1cexporter должен быть UP
+open http://localhost:9090/targets
+
+# Grafana с преднастроенным Prometheus
+open http://localhost:3000
+```
+
+Адрес Prometheus для Grafana берётся из `PROMETHEUS_URL` (см. `.env.example`) — эту переменную
+подставляет docker compose, поэтому её можно переопределить в `dev/.env`.
 
 ## Сценарии тестирования
 

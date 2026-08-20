@@ -3,6 +3,7 @@ package com.onec.log.server.controller;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,6 +18,8 @@ import org.springframework.web.context.WebApplicationContext;
 
 import static org.mockito.Mockito.mock;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -73,5 +76,25 @@ class TemplateRenderingTest {
         mockMvc.perform(get(path))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith("text/html"));
+    }
+
+    /**
+     * `/actuator/prometheus` требует роли ADMIN, поэтому обычному пользователю ссылка на него
+     * вела бы в 403 — её не должно быть в разметке.
+     */
+    @Test
+    @WithMockUser(roles = "USER")
+    void healthPage_hidesPrometheusLinkFromPlainUser() throws Exception {
+        mockMvc.perform(get("/health"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(not(containsString("/actuator/prometheus"))));
+    }
+
+    @Test
+    @WithMockUser(roles = "ADMIN")
+    void healthPage_showsPrometheusLinkToAdmin() throws Exception {
+        mockMvc.perform(get("/health"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("/actuator/prometheus")));
     }
 }

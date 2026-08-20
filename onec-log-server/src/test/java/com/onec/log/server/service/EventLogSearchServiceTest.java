@@ -31,6 +31,7 @@ import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -398,6 +399,58 @@ class EventLogSearchServiceTest {
         assertNull(criteria.event());
         assertNull(criteria.dateTimeFrom());
         assertNull(criteria.dateTimeTo());
+    }
+
+    @Test
+    void search_pageTimesSizeOverflowingInt_isRejectedBeforeReachingStorage() {
+        // page * size в int-арифметике переполнялся и давал отрицательный offset: 400 получался
+        // случайно, из проверки внутри критериев, а не по замыслу.
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> searchService.search(2_147_484, 1000, null, null, null, null, null));
+
+        assertTrue(e.getMessage().contains("2147484000"), "в сообщении должно быть само смещение: " + e.getMessage());
+        verify(queryService, never()).searchEvents(any());
+    }
+
+    @Test
+    void search_offsetAboveLimit_isRejected() {
+        properties.getQuery().setMaxSearchOffset(1000);
+        searchService = new EventLogSearchService(Optional.of(queryService), properties);
+
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> searchService.search(11, 100, null, null, null, null, null));
+
+        assertTrue(e.getMessage().contains("1000"), e.getMessage());
+        verify(queryService, never()).searchEvents(any());
+    }
+
+    @Test
+    void search_offsetExactlyAtLimit_isAllowed() {
+        properties.getQuery().setMaxSearchOffset(1000);
+        searchService = new EventLogSearchService(Optional.of(queryService), properties);
+        when(queryService.searchEvents(any()))
+                .thenReturn(CompletableFuture.completedFuture(new EventLogSearchResult(List.of(), 0, 1000, 100)));
+
+        searchService.search(10, 100, null, null, null, null, null);
+
+        ArgumentCaptor<EventLogSearchCriteria> captor = ArgumentCaptor.forClass(EventLogSearchCriteria.class);
+        verify(queryService).searchEvents(captor.capture());
+        assertEquals(1000, captor.getValue().offset(), "граничное значение обязано проходить");
+    }
+
+    @Test
+    void search_maxedOutLimit_stillRejectsOffsetsBeyondIntRange() {
+        // Верхняя граница самого свойства: даже при maxSearchOffset = Integer.MAX_VALUE смещение,
+        // не влезающее в int, до хранилища не доходит — то есть сужение (int) computed ниже по коду
+        // не может получить переполненное значение ни при какой допустимой конфигурации.
+        properties.getQuery().setMaxSearchOffset(Integer.MAX_VALUE);
+        searchService = new EventLogSearchService(Optional.of(queryService), properties);
+
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> searchService.search(3_000_000, 1000, null, null, null, null, null));
+
+        assertTrue(e.getMessage().contains("3000000000"), e.getMessage());
+        verify(queryService, never()).searchEvents(any());
     }
 
     private static EventLogItem createTestItem() {

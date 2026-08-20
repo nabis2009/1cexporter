@@ -63,6 +63,21 @@ import java.util.concurrent.locks.ReentrantLock;
  * over TCP as JSON Lines. If the process crashes before the cursor position is persisted,
  * the same batch will be re-sent on restart.
  *
+ * <h2>Outcome Accounting</h2>
+ *
+ * <p>This storage <strong>never</strong> accounts the outcome of a batch: it either returns
+ * normally or fails the future, and the caller decides what happened. Recording a loss here
+ * would be wrong twice over — the exception thrown on retry exhaustion is retriable, so
+ * {@code FallbackEventLogWriter} spills the batch to disk and the replay delivers it (no loss
+ * at all), and the exporter counts the same batch again once its own retry layer gives up.
+ * The sole owners of {@code events.lost} are {@code EventLogExporter} and
+ * {@code FallbackEventLogWriter}; see the {@code WriteOutcome} javadoc.
+ *
+ * <p>One consequence of that ownership: {@code sendAllBatches} splits a batch by target index
+ * and sends the parts sequentially, so a failure on the third part leaves the first two already
+ * delivered — yet the exporter spills and re-delivers the whole batch. Duplicates are expected
+ * under the at-least-once contract above.
+ *
  * <p>Example Logstash pipeline configuration:
  * <pre>
  * input {
@@ -295,11 +310,12 @@ public class LogstashStorage implements EventLogWriter, EventLogPositionReader,
             logSendFailure(batch, attempt, e, lastAttempt);
 
             if (lastAttempt) {
-                logger.error("{} items lost after {} retry attempts to {}",
+                // Not accounted here on purpose: the batch may still be delivered. The thrown
+                // exception is retriable, so FallbackEventLogWriter spills it to disk and the
+                // replay delivers it later. Only the exporter knows the final outcome — see the
+                // ownership contract in the class javadoc.
+                logger.error("{} items undelivered after {} retry attempts to {}",
                         batch.entities().size(), maximumRetries, batch.indexName());
-                if (metrics != null) {
-                    metrics.recordLostItems(STORAGE_TYPE, batch.entities().size());
-                }
                 throw new LogstashStorageException(
                         "Failed to send batch after " + maximumRetries + " retries", e);
             }

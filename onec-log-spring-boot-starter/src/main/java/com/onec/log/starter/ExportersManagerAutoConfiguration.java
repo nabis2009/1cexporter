@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -32,6 +33,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.annotation.Order;
 
 /**
  * Auto-configuration for 1C Log Exporter components.
@@ -61,6 +63,18 @@ public class ExportersManagerAutoConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(ExportersManagerAutoConfiguration.class);
 
+    // Export precedence when several backends are enabled and none of them is @Primary. Step 10 leaves
+    // room to insert a backend without renumbering. Mirrors the fallback order of the query service
+    // (ClickHouse > Elasticsearch > OpenSearch), extended to the write-only backends.
+    private static final int ORDER_CLICKHOUSE = 0;
+    private static final int ORDER_ELASTICSEARCH = 10;
+    private static final int ORDER_OPENSEARCH = 20;
+    private static final int ORDER_LOGSTASH = 30;
+    private static final int ORDER_LOKI = 40;
+    private static final int ORDER_ALLOY = 50;
+    private static final int ORDER_VICTORIALOGS = 60;
+    private static final int ORDER_FILE = 70;
+
     private final OnecLogProperties properties;
     private final AtomicReference<ExecutorService> storageExecutor = new AtomicReference<>();
 
@@ -84,6 +98,7 @@ public class ExportersManagerAutoConfiguration {
         config.setCollectedFactor(properties.getCollectedFactor());
         config.setLoadArchive(properties.isLoadArchive());
         config.setReadingTimeout(properties.getReadingTimeout());
+        config.setRotationDrainTimeoutMs(properties.getRotationDrainTimeoutMs());
         config.setTimeZone(properties.getTimeZone());
         config.setSkipEventsBeforeDate(properties.getSkipEventsBeforeDate());
         config.setShutdownGracefulTimeoutSec(properties.getShutdown().getGracefulTimeoutSec());
@@ -200,6 +215,7 @@ public class ExportersManagerAutoConfiguration {
     @Bean
     @Primary
     @ConditionalOnMissingBean(name = "clickHouseStorageFactory")
+    @Order(ORDER_CLICKHOUSE)
     @ConditionalOnProperty(prefix = "onec.log.clickhouse", name = "enabled", havingValue = "true")
     StorageFactory clickHouseStorageFactory(Optional<ExportMetrics> metricsOptional,
                                                    @Qualifier("storageExecutorService") ExecutorService storageExecutorService) {
@@ -220,6 +236,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "elasticSearchStorageFactory")
+    @Order(ORDER_ELASTICSEARCH)
     @ConditionalOnProperty(prefix = "onec.log.elasticsearch", name = "enabled", havingValue = "true")
     StorageFactory elasticSearchStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new ElasticSearchStorageFactoryBean(
@@ -238,6 +255,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "openSearchStorageFactory")
+    @Order(ORDER_OPENSEARCH)
     @ConditionalOnProperty(prefix = "onec.log.opensearch", name = "enabled", havingValue = "true")
     StorageFactory openSearchStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new OpenSearchStorageFactoryBean(
@@ -256,6 +274,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "logstashStorageFactory")
+    @Order(ORDER_LOGSTASH)
     @ConditionalOnProperty(prefix = "onec.log.logstash", name = "enabled", havingValue = "true")
     StorageFactory logstashStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new LogstashStorageFactoryBean(
@@ -276,6 +295,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "lokiStorageFactory")
+    @Order(ORDER_LOKI)
     @ConditionalOnProperty(prefix = "onec.log.loki", name = "enabled", havingValue = "true")
     StorageFactory lokiStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new LokiStorageFactoryBean(
@@ -296,6 +316,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "alloyStorageFactory")
+    @Order(ORDER_ALLOY)
     @ConditionalOnProperty(prefix = "onec.log.alloy", name = "enabled", havingValue = "true")
     StorageFactory alloyStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new AlloyStorageFactoryBean(
@@ -316,6 +337,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "victoriaLogsStorageFactory")
+    @Order(ORDER_VICTORIALOGS)
     @ConditionalOnProperty(prefix = "onec.log.victorialogs", name = "enabled", havingValue = "true")
     StorageFactory victoriaLogsStorageFactory(Optional<ExportMetrics> metricsOptional) {
         return new VictoriaLogsStorageFactoryBean(
@@ -334,6 +356,7 @@ public class ExportersManagerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "fileStorageFactory")
+    @Order(ORDER_FILE)
     @ConditionalOnProperty(prefix = "onec.log.file", name = "enabled", havingValue = "true")
     StorageFactory fileStorageFactory() {
         return new FileStorageFactoryBean(properties.getFile());
@@ -387,8 +410,27 @@ public class ExportersManagerAutoConfiguration {
      * provides graceful degradation by spilling events to disk when the primary
      * storage is unavailable.
      *
+     * <p><strong>Choosing the factory.</strong> {@code @Primary} stays the primary mechanism and
+     * {@code @Order} is only a tie-breaker: {@link ObjectProvider#getIfUnique()} returns the single
+     * candidate, or the {@code @Primary} one when several match, and {@code null} only when the choice
+     * is genuinely ambiguous — which is exactly the ES+OS-without-ClickHouse case that used to fail with
+     * {@code NoUniqueBeanDefinitionException}. Resolving by order alone would silently outrank a user
+     * factory declared as {@code @Bean @Primary StorageFactory}, the extension point documented in
+     * docs/EXTENSION_POINTS.md.
+     *
+     * <p>Note that {@code getIfUnique()} does not always return {@code null}: with two {@code @Primary}
+     * beans of this type Spring throws {@code NoUniqueBeanDefinitionException: more than one 'primary'}
+     * before {@code resolveNotUnique} is ever consulted. That exception is deliberately <em>not</em>
+     * caught — wrapping this call in a catch-and-fall-back would turn an honest startup failure into a
+     * silent pick of ClickHouse.
+     *
+     * <p>The precedent in {@code QueryServiceAutoConfiguration} (concrete bean types plus a
+     * {@code @Primary} aggregator) is deliberately not copied here: an aggregator marked {@code @Primary}
+     * would collide with the documented user-declared {@code @Primary} factory and break the extension
+     * point outright.
+     *
      * @param configuration exporter settings
-     * @param storageFactory factory for creating storage instances
+     * @param storageFactories all storage factory candidates
      * @param metricsOptional optional export metrics for spill monitoring
      * @param converterOptional optional event log converter for DI
      * @return the exporters lifecycle manager
@@ -396,8 +438,7 @@ public class ExportersManagerAutoConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
     ExportersManager exportersManager(Configuration configuration,
-                                      StorageFactory storageFactory,
-                                      List<StorageFactory> allStorageFactories,
+                                      ObjectProvider<StorageFactory> storageFactories,
                                       Optional<ExportMetrics> metricsOptional,
                                       Optional<EventLogConverter> converterOptional,
                                       Optional<MeterRegistry> registryOptional,
@@ -405,12 +446,24 @@ public class ExportersManagerAutoConfiguration {
                                       Optional<ParserMetrics> parserMetricsOptional,
                                       Optional<ConverterMetrics> converterMetricsOptional,
                                       EventPresentationMapper eventPresentationMapper) {
+        List<StorageFactory> allStorageFactories = storageFactories.orderedStream().toList();
+        StorageFactory primaryFactory = storageFactories.getIfUnique();
+        StorageFactory storageFactory = primaryFactory != null
+                ? primaryFactory
+                : allStorageFactories.stream()
+                        .findFirst()
+                        .orElseThrow(() -> new IllegalStateException(
+                                "No StorageFactory bean is available; noneStorageFactory should have been "
+                                        + "registered as a fallback"));
+
         if (allStorageFactories.size() > 1) {
-            log.warn("Multiple storage backends enabled ({}). Only the @Primary storage factory will be used for export. "
+            log.warn("Multiple storage backends enabled ({}); export will use {} (chosen by {}). "
                     + "Disable unused backends to avoid confusion.",
                     allStorageFactories.stream()
                             .map(f -> f.getClass().getSimpleName())
-                            .toList());
+                            .toList(),
+                    storageFactory.getClass().getSimpleName(),
+                    primaryFactory != null ? "@Primary" : "@Order");
         }
 
         StorageFactory effectiveFactory = storageFactory;
@@ -419,7 +472,9 @@ public class ExportersManagerAutoConfiguration {
             effectiveFactory = new SpillStorageFactoryDecorator(
                     storageFactory,
                     properties.getSpill(),
-                    metricsOptional.orElse(null));
+                    metricsOptional.orElse(null),
+                    properties.getShutdown().getGracefulTimeoutSec(),
+                    properties.getShutdown().getForceTimeoutSec());
             log.info("Disk spill buffer enabled: maxSize={}MB, replayInterval={}s",
                     properties.getSpill().getMaxSizeMb(),
                     properties.getSpill().getReplayIntervalSeconds());

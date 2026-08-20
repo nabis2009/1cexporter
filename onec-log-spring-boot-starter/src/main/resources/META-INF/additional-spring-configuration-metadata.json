@@ -1,0 +1,9 @@
+{
+  "properties": [
+    {
+      "name": "onec.log.scheduler-parallelism",
+      "type": "java.lang.Integer",
+      "description": "Carrier threads for the virtual thread scheduler (jdk.virtualThreadScheduler.parallelism). Read by SchedulerParallelismEnvironmentPostProcessor rather than bound to @ConfigurationProperties, so it needs an explicit metadata entry. Defaults to the number of available processors. Requires a restart."
+    }
+  ]
+}

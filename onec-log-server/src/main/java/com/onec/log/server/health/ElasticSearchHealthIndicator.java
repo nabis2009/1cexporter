@@ -22,8 +22,9 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
     private final OnecLogProperties properties;
 
     public ElasticSearchHealthIndicator(OnecLogProperties properties) {
+        super(properties.getServer().getHealthCheckTimeoutSec(),
+                properties.getServer().getHealthRefreshIntervalSec());
         this.properties = properties;
-        initializeClient();
     }
 
     @Override
@@ -40,6 +41,10 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
                 HttpHost httpHost = HttpHost.create(node.getHost());
                 RestClientBuilder builder = RestClient.builder(httpHost);
                 ElasticSearchClientFactory.configureConnectionSecurity(builder, node);
+                // Без явных таймаутов зависший узел держал бы поток проверки до таймаута сокета ОС,
+                // а бюджет цикла соблюдается пропуском, а не прерыванием: задача, которую нечем
+                // остановить, блокировала бы обновление health на минуты.
+                builder.setRequestConfigCallback(this::applyTimeouts);
                 newClient = builder.build();
 
                 int statusCode = newClient.performRequest(
@@ -75,6 +80,19 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
     @Override
     protected String storageName() {
         return "Elasticsearch";
+    }
+
+    private org.apache.http.client.config.RequestConfig.Builder applyTimeouts(
+            org.apache.http.client.config.RequestConfig.Builder builder) {
+        // Умножение в long, сужение — через toIntExact: приёмник у HttpClient 4 int'овый, а
+        // произведение в int переполнялось бы на конфиге больше ~24 суток и давало отрицательный
+        // таймаут. Диапазон гарантирует @Max на healthCheckTimeoutSec; toIntExact оставлен как
+        // явная проверка того, что эти два места не разъедутся.
+        int timeoutMs = Math.toIntExact(properties.getServer().getHealthCheckTimeoutSec() * 1000L);
+        return builder
+                .setConnectTimeout(timeoutMs)
+                .setSocketTimeout(timeoutMs)
+                .setConnectionRequestTimeout(timeoutMs);
     }
 
     private List<ElasticSearchNode> resolveNodes() {

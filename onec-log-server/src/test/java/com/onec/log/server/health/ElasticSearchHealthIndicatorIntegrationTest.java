@@ -25,10 +25,9 @@ class ElasticSearchHealthIndicatorIntegrationTest extends AbstractElasticsearchE
         @Test
         @DisplayName("should return UP status when connection succeeds")
         void shouldReturnUpWhenConnectionSucceeds() {
-            OnecLogProperties properties = createElasticsearchProperties();
+            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(createElasticsearchProperties());
 
-            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.UP);
             assertThat(health.getDetails()).containsKey("activeNode");
@@ -37,10 +36,9 @@ class ElasticSearchHealthIndicatorIntegrationTest extends AbstractElasticsearchE
         @Test
         @DisplayName("should include active node in details")
         void shouldIncludeActiveNodeInDetails() {
-            OnecLogProperties properties = createElasticsearchProperties();
+            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(createElasticsearchProperties());
 
-            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             String activeNode = (String) health.getDetails().get("activeNode");
             assertThat(activeNode).isEqualTo(getElasticsearchUrl());
@@ -52,16 +50,36 @@ class ElasticSearchHealthIndicatorIntegrationTest extends AbstractElasticsearchE
     class ConnectionHandling {
 
         @Test
-        @DisplayName("should close REST client after health check")
-        void shouldCloseRestClientAfterHealthCheck() {
-            OnecLogProperties properties = createElasticsearchProperties();
+        @DisplayName("repeated health() calls return the cached snapshot without probing again")
+        void repeatedCallsReturnCachedSnapshot() {
+            // Тест раньше назывался «should close REST client after health check» и гонял health()
+            // десять раз подряд, проверяя, что переиспользование RestClient не ломается. Теперь
+            // health() к бэкенду не ходит вовсе: он отдаёт снимок, а RestClient живёт в фоновом
+            // рефреше. Проверять здесь осталось то, что повторные чтения снимка стабильны.
+            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(createElasticsearchProperties());
 
-            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(properties);
+            assertThat(HealthIndicatorTestSupport.refreshedHealth(indicator).getStatus()).isEqualTo(Status.UP);
 
             for (int i = 0; i < 10; i++) {
                 Health health = indicator.health();
                 assertThat(health.getStatus()).isEqualTo(Status.UP);
+                assertThat(health.getDetails()).containsKey("lastUpdateSeconds");
             }
+        }
+
+        @Test
+        @DisplayName("cleanup closes the REST client and keeps the last snapshot readable")
+        void cleanupClosesClientAndKeepsSnapshot() {
+            ElasticSearchHealthIndicator indicator = new ElasticSearchHealthIndicator(createElasticsearchProperties());
+
+            // Именно startedHealth, а не refreshedHealth: тест проверяет сам cleanup(), поэтому
+            // индикатор обязан быть живым к моменту вызова.
+            HealthIndicatorTestSupport.startedHealth(indicator);
+            indicator.cleanup();
+
+            // Закрытие RestClient не должно ронять чтение health: он к бэкенду не обращается,
+            // а фоновое обновление уже остановлено.
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
         }
     }
 

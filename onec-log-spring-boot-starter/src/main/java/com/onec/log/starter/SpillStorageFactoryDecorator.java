@@ -7,6 +7,7 @@ import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerAware;
 import com.onec.log.exporter.composite.CompositeEventLogWriter;
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.spill.CloseBudget;
 import com.onec.log.exporter.spill.DiskSpillWriter;
 import com.onec.log.exporter.spill.FallbackEventLogWriter;
 import com.onec.log.exporter.spill.SpillReplayService;
@@ -36,16 +37,38 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SpillStorageFactoryDecorator.class);
 
+    /** Defaults of {@code onec.log.shutdown.*}, used by the overload that is not given them. */
+    private static final int DEFAULT_GRACEFUL_TIMEOUT_SEC = 30;
+    private static final int DEFAULT_FORCE_TIMEOUT_SEC = 5;
+
     private final StorageFactory delegate;
     private final OnecLogSpillProperties spillConfig;
     private final @Nullable ExportMetrics metrics;
+    private final CloseBudget closeBudget;
 
     SpillStorageFactoryDecorator(StorageFactory delegate,
                                  OnecLogSpillProperties spillConfig,
                                  @Nullable ExportMetrics metrics) {
+        this(delegate, spillConfig, metrics, DEFAULT_GRACEFUL_TIMEOUT_SEC, DEFAULT_FORCE_TIMEOUT_SEC);
+    }
+
+    /**
+     * @param gracefulTimeoutSec {@code onec.log.shutdown.graceful-timeout-sec}
+     * @param forceTimeoutSec    {@code onec.log.shutdown.force-timeout-sec}
+     */
+    SpillStorageFactoryDecorator(StorageFactory delegate,
+                                 OnecLogSpillProperties spillConfig,
+                                 @Nullable ExportMetrics metrics,
+                                 int gracefulTimeoutSec,
+                                 int forceTimeoutSec) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
         this.spillConfig = Objects.requireNonNull(spillConfig, "spillConfig must not be null");
         this.metrics = metrics;
+        // Computed once per bean, not per infobase: wrapWithSpill runs for every createStorage call.
+        // Mirrors EventLogExporter.closeResourcesInParallel, which is the budget being shared.
+        this.closeBudget = new CloseBudget(
+                spillConfig.getCloseDrainTimeoutMs(),
+                Math.max(1L, (long) gracefulTimeoutSec + forceTimeoutSec) * 1000L);
 
         if ((spillConfig.getDirectory() == null || spillConfig.getDirectory().isBlank())
                 && LOGGER.isWarnEnabled()) {
@@ -137,7 +160,8 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
         LOGGER.info("Spill buffer enabled for {} (database: {}, directory: {}, maxSize: {}MB)",
                 destination, databaseName, spillDirectory, spillConfig.getMaxSizeMb());
 
-        return new FallbackEventLogWriter(primaryWriter, spillWriter, replayService, metrics, destination);
+        return new FallbackEventLogWriter(primaryWriter, spillWriter, replayService, metrics, destination,
+                null, closeBudget);
     }
 
     Supplier<CircuitBreaker.State> resolveStorageStateSupplier(EventLogWriter writer) {

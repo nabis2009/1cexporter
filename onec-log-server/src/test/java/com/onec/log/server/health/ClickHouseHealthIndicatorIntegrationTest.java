@@ -30,7 +30,7 @@ class ClickHouseHealthIndicatorIntegrationTest extends AbstractClickHouseE2ETest
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.UP);
             assertThat(health.getDetails()).containsKey("database");
@@ -48,13 +48,13 @@ class ClickHouseHealthIndicatorIntegrationTest extends AbstractClickHouseE2ETest
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getDetails()).containsEntry("database", "default");
         }
 
         @Test
-        @DisplayName("should properly clean up and reconnect on destroy")
+        @DisplayName("cleanup stops the refresh but keeps the last snapshot readable")
         void shouldProperlyCleanupAndReconnect() {
             OnecLogProperties properties = new OnecLogProperties();
             OnecLogClickHouseProperties clickHouse = new OnecLogClickHouseProperties();
@@ -66,10 +66,14 @@ class ClickHouseHealthIndicatorIntegrationTest extends AbstractClickHouseE2ETest
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
 
-            indicator.health();
+            // Именно startedHealth, а не refreshedHealth: тест проверяет сам cleanup(), поэтому
+            // индикатор обязан быть живым к моменту вызова.
+            HealthIndicatorTestSupport.startedHealth(indicator);
             indicator.cleanup();
             Health healthAfterCleanup = indicator.health();
 
+            // После cleanup фоновое обновление остановлено, но последний снимок остаётся доступным:
+            // health() к бэкенду не ходит и падать на закрытом пуле ему не на чем.
             assertThat(healthAfterCleanup.getStatus()).isEqualTo(Status.UP);
         }
     }
@@ -90,7 +94,7 @@ class ClickHouseHealthIndicatorIntegrationTest extends AbstractClickHouseE2ETest
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isIn(Status.DOWN, Status.UNKNOWN);
         }

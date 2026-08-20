@@ -226,6 +226,41 @@ public class LgpReader implements AutoCloseable {
         }
     }
 
+    /**
+     * Whether the stream is at a clean end: no complete node left <em>and</em> no partial one buffered.
+     *
+     * <p>Exists for the rotation drain in {@code EventLogFileReader}, which has to decide whether the
+     * old {@code .lgp} is finished before abandoning it. A {@code null} from
+     * {@link #readNextEventLogItem} does not answer that question: it also means "1C wrote half an
+     * event and the rest has not arrived yet". Comparing the reader's byte position against the file
+     * size does not answer it either — {@code BracketsListReader} advances its position over every
+     * character it consumes, including the ones it buffers as an incomplete node, so a partially
+     * written event makes position equal file size while the event is still unread. Switching files
+     * on that signal discards the buffer, and nothing ever reads that event: the reader does not go
+     * back, and the cursor never moved past the incomplete node either.
+     *
+     * <p>{@link BracketsListReader#isEndOfStream()} answers it exactly and is position-neutral (the
+     * probing read is unread again, surrogate pairs included).
+     *
+     * @return {@code true} when nothing more is readable right now, including when the file was never
+     *         opened — there is nothing to drain in that case
+     * @throws LogParseException if the stream is in an error state; draining a broken reader is
+     *                           pointless and must be visible rather than silently treated as EOF
+     */
+    public boolean isAtCleanEndOfStream() {
+        lock.lock();
+        try {
+            if (disposedValue || bracketsReader == null) {
+                return true;
+            }
+            return bracketsReader.isEndOfStream();
+        } catch (IOException e) {
+            throw new LogParseException("Failed to probe end of stream for LGP file: " + lgpPath, e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void setPosition(long position) {
         lock.lock();
         try {

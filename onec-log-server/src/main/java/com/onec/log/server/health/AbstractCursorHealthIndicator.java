@@ -69,16 +69,21 @@ abstract class AbstractCursorHealthIndicator implements HealthIndicator {
                     .withDetail(DETAIL_DIRECTORY, cursorDirectory.toString())
                     .build();
         } catch (IOException e) {
-            log.warn("{} cursor directory health check failed: {}", storageName, e.getMessage());
+            // Санитайзер общий с остальными базами: здесь в сообщении ожидаются пути, а не
+            // креды, но полагаться на это нельзя — исключение приходит из произвольного слоя ФС.
+            log.warn("{} cursor directory health check failed: {}",
+                    storageName, HealthMessages.sanitize(e.getMessage()));
             return Health.down()
                     .withDetail(DETAIL_DIRECTORY, cursorDirectory.toString())
-                    .withDetail(DETAIL_ERROR, e.getMessage())
+                    .withDetail(DETAIL_ERROR, HealthMessages.sanitize(e.getMessage()))
                     .build();
         } catch (Exception e) {
-            log.warn("{} cursor directory health check failed unexpectedly: {}", storageName, e.getMessage());
+            log.warn("{} cursor directory health check failed unexpectedly: {}",
+                    storageName, HealthMessages.sanitize(e.getMessage()));
             return Health.down()
                     .withDetail(DETAIL_DIRECTORY, cursorDirectory.toString())
-                    .withDetail(DETAIL_ERROR, e.getClass().getSimpleName() + ": " + e.getMessage())
+                    .withDetail(DETAIL_ERROR,
+                            e.getClass().getSimpleName() + ": " + HealthMessages.sanitize(e.getMessage()))
                     .build();
         }
     }

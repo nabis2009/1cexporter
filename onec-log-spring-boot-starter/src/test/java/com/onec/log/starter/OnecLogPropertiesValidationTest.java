@@ -30,6 +30,22 @@ class OnecLogPropertiesValidationTest {
                 });
     }
 
+    @ParameterizedTest(name = "spill.closeDrainTimeoutMs={0} should fail validation")
+    @CsvSource({
+            "-1",
+            "-2000"
+    })
+    void closeDrainTimeoutMustBeNonNegative(String closeDrainTimeoutMs) {
+        this.contextRunner
+                .withPropertyValues("onec.log.spill.close-drain-timeout-ms=" + closeDrainTimeoutMs)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .rootCause()
+                            .hasMessageContaining("closeDrainTimeoutMs must be non-negative");
+                });
+    }
+
     @ParameterizedTest(name = "writingMaxDop={0} should fail validation")
     @CsvSource({
             "0",

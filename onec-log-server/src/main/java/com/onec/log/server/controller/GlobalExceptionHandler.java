@@ -1,6 +1,7 @@
 package com.onec.log.server.controller;
 
 import com.onec.log.server.service.PersistenceException;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -31,18 +32,20 @@ public class GlobalExceptionHandler {
     );
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<Map<String, String>> handleValidationExceptions(MethodArgumentNotValidException ex) {
+    public ResponseEntity<Map<String, String>> handleValidationExceptions(MethodArgumentNotValidException ex,
+                                                                          HttpServletResponse response) {
         Map<String, String> errors = new HashMap<>();
         ex.getBindingResult().getAllErrors().forEach(error -> {
             String fieldName = error instanceof FieldError fieldError ? fieldError.getField() : error.getObjectName();
             String errorMessage = error.getDefaultMessage();
             errors.put(fieldName, errorMessage);
         });
-        return new ResponseEntity<>(errors, HttpStatus.BAD_REQUEST);
+        return respond(response, HttpStatus.BAD_REQUEST, errors);
     }
 
     @ExceptionHandler(HandlerMethodValidationException.class)
-    public ResponseEntity<Map<String, String>> handleMethodValidationExceptions(HandlerMethodValidationException ex) {
+    public ResponseEntity<Map<String, String>> handleMethodValidationExceptions(HandlerMethodValidationException ex,
+                                                                                HttpServletResponse response) {
         Map<String, String> errors = new HashMap<>();
         ex.getParameterValidationResults().forEach(result ->
                 result.getResolvableErrors().forEach(error -> {
@@ -50,50 +53,83 @@ public class GlobalExceptionHandler {
                     errors.put(paramName != null ? paramName : "unknown", error.getDefaultMessage());
                 })
         );
-        return new ResponseEntity<>(errors, HttpStatus.BAD_REQUEST);
+        return respond(response, HttpStatus.BAD_REQUEST, errors);
     }
 
     @ExceptionHandler(ResponseStatusException.class)
-    public ResponseEntity<Map<String, String>> handleResponseStatusExceptions(ResponseStatusException ex) {
+    public ResponseEntity<Map<String, String>> handleResponseStatusExceptions(ResponseStatusException ex,
+                                                                              HttpServletResponse response) {
         Map<String, String> error = new HashMap<>();
         error.put(RESPONSE_ERROR, ex.getReason() != null ? ex.getReason() : ex.getStatusCode().toString());
-        return new ResponseEntity<>(error, HttpStatus.valueOf(ex.getStatusCode().value()));
+        return respond(response, HttpStatus.valueOf(ex.getStatusCode().value()), error);
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<Map<String, String>> handleHttpMessageNotReadable(HttpMessageNotReadableException ex) {
+    public ResponseEntity<Map<String, String>> handleHttpMessageNotReadable(HttpMessageNotReadableException ex,
+                                                                            HttpServletResponse response) {
         if (log.isDebugEnabled()) {
             log.debug("Malformed request body: {}", sanitize(ex.getMessage()));
         }
         Map<String, String> error = Map.of(RESPONSE_ERROR, "Malformed request body");
-        return new ResponseEntity<>(error, HttpStatus.BAD_REQUEST);
+        return respond(response, HttpStatus.BAD_REQUEST, error);
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
-    public ResponseEntity<Map<String, String>> handleNoResourceFound(NoResourceFoundException ex) {
+    public ResponseEntity<Map<String, String>> handleNoResourceFound(NoResourceFoundException ex,
+                                                                     HttpServletResponse response) {
         log.debug("Static resource not found: {}", ex.getResourcePath());
         Map<String, String> error = Map.of(RESPONSE_ERROR, "Not found");
-        return new ResponseEntity<>(error, HttpStatus.NOT_FOUND);
+        return respond(response, HttpStatus.NOT_FOUND, error);
     }
 
     @ExceptionHandler(PersistenceException.class)
-    public ResponseEntity<Map<String, String>> handlePersistenceException(PersistenceException ex) {
+    public ResponseEntity<Map<String, String>> handlePersistenceException(PersistenceException ex,
+                                                                          HttpServletResponse response) {
         if (log.isErrorEnabled()) {
             log.error("Failed to persist server state: {}", sanitize(ex.getMessage()), ex);
         }
         Map<String, String> error = new HashMap<>();
         error.put(RESPONSE_ERROR, "Failed to save changes; please retry");
-        return new ResponseEntity<>(error, HttpStatus.SERVICE_UNAVAILABLE);
+        return respond(response, HttpStatus.SERVICE_UNAVAILABLE, error);
     }
 
+    /** Последний рубеж для необработанных исключений. */
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, String>> handleGeneralExceptions(Exception ex) {
+    public ResponseEntity<Map<String, String>> handleGeneralExceptions(Exception ex,
+                                                                       HttpServletResponse response) {
         if (log.isErrorEnabled()) {
             log.error("Unhandled exception: {} - {}", ex.getClass().getName(), sanitize(ex.getMessage()));
         }
         Map<String, String> error = new HashMap<>();
         error.put(RESPONSE_ERROR, "Internal server error");
-        return new ResponseEntity<>(error, HttpStatus.INTERNAL_SERVER_ERROR);
+        return respond(response, HttpStatus.INTERNAL_SERVER_ERROR, error);
+    }
+
+    /**
+     * Единственная точка, откуда обработчики этого класса отдают ответ.
+     *
+     * <p>Если ответ уже закоммичен, тело не дописывается и возвращается {@code null}: статус и
+     * заголовки ушли клиенту, менять нечего, а попытка дописать делает только хуже. Видно это
+     * было на потоковой выгрузке {@code /api/events/export}, которая после отказа хранилища
+     * намеренно оставляет тело незавершённым: в JSON поверх оборванного массива приезжал ещё и
+     * {@code {"error":"Internal server error"}}, а в CSV та же попытка валилась второй, уже
+     * необработанной ошибкой — {@code HttpMessageNotWritableException: No converter for
+     * [LinkedHashMap] with preset Content-Type 'text/csv'} — то есть на каждый оборванный экспорт
+     * в лог падало два стектрейса, а поведение двух форматов расходилось.
+     *
+     * <p>Проверка стоит здесь, а не в одном обработчике: дописывать тело в закоммиченный ответ
+     * неверно для любого источника исключения. Сегодня остальные пять обработчиков в это
+     * состояние не попадают ({@code abortOrMapToStatus} отдаёт {@code ResponseStatusException}
+     * только до коммита), но привязывать защиту к текущему набору вызывающих значило бы обещать
+     * больше, чем сделано, — и следующий стриминговый эндпоинт наткнулся бы на то же самое.
+     *
+     * @return {@code null}, если ответ уже отправлен, — {@code HttpEntityMethodProcessor}
+     *         трактует это как «запрос обработан, писать нечего»
+     */
+    private static ResponseEntity<Map<String, String>> respond(HttpServletResponse response,
+                                                               HttpStatus status,
+                                                               Map<String, String> body) {
+        return response.isCommitted() ? null : new ResponseEntity<>(body, status);
     }
 
     private String sanitize(String message) {

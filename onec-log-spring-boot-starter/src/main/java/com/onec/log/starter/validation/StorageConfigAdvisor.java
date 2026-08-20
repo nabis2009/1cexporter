@@ -44,6 +44,21 @@ public final class StorageConfigAdvisor {
                     + "duplicates possible on retry. Set onec.log.opensearch.deterministic-ids=true if dedup is required.");
         }
 
+        // Logstash speaks plain TCP: LogstashNode.stripScheme drops whatever scheme is written in the url,
+        // and TLS is switched on by sslVerificationEnabled/truststore instead. A scheme therefore promises
+        // something the connection does not deliver — https:// in particular reads as "encrypted" while the
+        // socket stays plain. The form is still accepted (it is what every pre-2.8 configuration looks like),
+        // but it must not pass silently.
+        if (props.getLogstash() != null && props.getLogstash().isEnabled()) {
+            String logstashUrl = props.getLogstash().getUrl();
+            if (logstashUrl != null && !logstashUrl.isBlank() && logstashUrl.contains("://")) {
+                out.add("Logstash: onec.log.logstash.url=" + logstashUrl + " carries a URL scheme — a legacy "
+                        + "form. The scheme is ignored (the connection is plain TCP either way) and TLS does "
+                        + "NOT follow from https://; enable it with ssl-verification-enabled / truststore. "
+                        + "Prefer the documented host:port form.");
+            }
+        }
+
         // Spill + file backend: spill buffers to local disk; for a file backend the data is already on the
         // same disk, so spill adds no durability (it is hard-disabled at runtime in SpillStorageFactoryDecorator).
         boolean spillEnabled = props.getSpill() != null && props.getSpill().isEnabled();

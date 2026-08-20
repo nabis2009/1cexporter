@@ -42,4 +42,14 @@ public @interface ValidUrl {
      * For JDBC URLs, use {@code {"jdbc"}}.
      */
     String[] schemes() default {"http", "https"};
+
+    /**
+     * Whether the port may be omitted in a scheme-less {@code host:port} value.
+     *
+     * <p>Enable only for backends that define a default port, such as Logstash
+     * ({@code LogstashNode.DEFAULT_PORT}). Left {@code false}, a scheme-less value without a port
+     * is rejected — that is what keeps a bare hostname from passing as a valid URL for backends
+     * where the port carries meaning.
+     */
+    boolean optionalPort() default false;
 }

@@ -247,6 +247,30 @@ class ClickHouseStorageIntegrationTest {
             verify(client, times(1)).close();
         }
 
+        /**
+         * The clamp has to be wired into the builder path, not merely available (#10).
+         *
+         * <p>{@code ClickHouseStorageTest} covers the decision itself with a mocked client; this one
+         * needs a real pool because the effective {@code maximumPoolSize} is only known once
+         * HikariCP has actually created (or joined) it — and the whole point of the fix is sizing
+         * against the pool the storage really got, not the one it asked for.
+         */
+        @Test
+        void builderSizesWriteConcurrencyAgainstRealPool() throws Exception {
+            Integer mappedPort = ClickHouseE2ETest.clickHouseContainer.getMappedPort(8123);
+            String host = ClickHouseE2ETest.clickHouseContainer.getHost();
+            String connectionUrl = String.format(
+                    "jdbc:clickhouse://%s:%d/default?user=default&password=test", host, mappedPort);
+
+            // Shipped defaults: maxConcurrentWrites=20 against PoolSettings.DEFAULT.maxPoolSize=10.
+            try (ClickHouseStorage storage = ClickHouseStorage.builder(connectionUrl)
+                    .logger(logger).build()) {
+                assertEquals(9, storage.availableWritePermits(),
+                        "write concurrency must be capped at poolMaxSize - 1, with one connection "
+                                + "left for the cursor operations that bypass the semaphore");
+            }
+        }
+
         @Test
         void close_whenOwnsExecutor_shouldCloseExecutorService() throws Exception {
             // Arrange - storage created without external executor (ownsExecutor = true)

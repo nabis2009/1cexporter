@@ -103,6 +103,50 @@ class ValidUrlValidatorTest {
         assertThat(validator.validate(invalidBean)).hasSize(1);
     }
 
+    // --- TCP-style tests (Logstash: host:port, port optional) ---
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "localhost:5044",
+            "logstash",              // port omitted — LogstashNode falls back to DEFAULT_PORT 5044
+            "[::1]:5044",
+            "[::1]",
+            "http://logstash:5044",  // legacy scheme form — the only one that passed before 2.8
+            "tcp://logstash:5044"
+    })
+    void validTcpUrls(String url) {
+        var bean = new TcpUrlBean(url);
+        Set<ConstraintViolation<TcpUrlBean>> violations = validator.validate(bean);
+        assertThat(violations).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "::1",              // unbracketed IPv6 would otherwise parse as host ":" plus port "1"
+            "localhost:",       // trailing colon without a port
+            "logstash:abc",
+            "logstash:0",
+            "logstash:70000",
+            "host with space",
+            "://x"
+    })
+    void invalidTcpUrls(String url) {
+        var bean = new TcpUrlBean(url);
+        Set<ConstraintViolation<TcpUrlBean>> violations = validator.validate(bean);
+        assertThat(violations).hasSize(1);
+    }
+
+    /**
+     * The relaxation must stay inside the annotation that asks for it: {@code StorageDto} in the server
+     * module declares the same scheme set with the default {@code optionalPort = false}, and a bare
+     * hostname must keep failing there.
+     */
+    @Test
+    void strictPortBeanRejectsHostWithoutPort() {
+        assertThat(validator.validate(new StrictPortBean("logstash"))).hasSize(1);
+        assertThat(validator.validate(new StrictPortBean("logstash:5044"))).isEmpty();
+    }
+
     // --- Test helper beans ---
 
     record HttpUrlBean(@ValidUrl String url) {}
@@ -110,4 +154,9 @@ class ValidUrlValidatorTest {
     record JdbcUrlBean(@ValidUrl(schemes = "jdbc") String url) {}
 
     record MixedUrlBean(@ValidUrl(schemes = {"http", "https", "jdbc"}) String url) {}
+
+    record TcpUrlBean(@ValidUrl(schemes = {"tcp", "http", "https"}, optionalPort = true) String url) {}
+
+    /** Scheme set copied verbatim from {@code StorageDto} so the branch order is covered too. */
+    record StrictPortBean(@ValidUrl(schemes = {"http", "https", "jdbc", "tcp"}) String url) {}
 }

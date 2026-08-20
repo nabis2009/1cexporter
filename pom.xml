@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.onec.log</groupId>
   <artifactId>onec-log</artifactId>
-  <version>2.7.0</version>
+  <version>2.8.0</version>
   <packaging>pom</packaging>
   <name>onec-log</name>
   <description>1C:Enterprise Event Log Exporter</description>
@@ -38,6 +38,16 @@
     <skipUTs>false</skipUTs>
     <skipITs>false</skipITs>
     <surefire.excludedGroups>perf</surefire.excludedGroups>
+    <!--
+      Аргументы тестовой JVM живут здесь, а не в <argLine> самих surefire/failsafe.
+      jacoco:prepare-agent дописывает -javaagent именно в свойство argLine, поэтому жёсткий
+      <argLine> в конфигурации плагина затирал агент целиком: сборка выглядела зелёной, но
+      jacoco.exec не появлялся ни в одном модуле и покрытие в SonarQube было нулевым.
+      Свойство читают оба плагина (параметр argLine у них объявлен как property = "argLine"),
+      а jacoco свои -javaagent именно дописывает к текущему значению, так что эти флаги
+      доезжают до форка вместе с агентом.
+    -->
+    <argLine>--add-modules jdk.incubator.vector</argLine>
     <!-- Sonar -->
     <sonar.projectKey>1cexporter</sonar.projectKey>
     <sonar.projectName>1cexporter</sonar.projectName>
@@ -271,7 +281,8 @@
           <artifactId>maven-surefire-plugin</artifactId>
           <version>${maven-surefire-plugin.version}</version>
           <configuration>
-            <argLine>--add-modules jdk.incubator.vector</argLine>
+            <!-- <argLine> намеренно не задан: surefire берёт одноимённое свойство, в которое
+                 jacoco:prepare-agent уже дописал -javaagent. -->
             <skipTests>${skipUTs}</skipTests>
             <excludedGroups>${surefire.excludedGroups}</excludedGroups>
             <excludes>
@@ -287,7 +298,10 @@
           <artifactId>maven-failsafe-plugin</artifactId>
           <version>${maven-failsafe-plugin.version}</version>
           <configuration>
-            <argLine>--add-modules jdk.incubator.vector</argLine>
+            <!-- <argLine> намеренно не задан, как и у surefire. Свойство argLine к моменту
+                 pre-integration-test уже переписано jacoco:prepare-agent-integration на агент
+                 с destfile=jacoco-it.exec (свой -javaagent он не дублирует, а заменяет), так
+                 что интеграционный прогон пишет покрытие в отдельный файл. -->
             <skip>${skipITs}</skip>
             <includes>
               <include>**/*E2ETest.java</include>

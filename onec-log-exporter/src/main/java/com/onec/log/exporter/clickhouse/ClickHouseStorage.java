@@ -68,10 +68,12 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
         this.logger = b.logger != null ? b.logger : LoggerFactory.getLogger(ClickHouseStorage.class);
         this.ownsExecutor = (b.executorService == null);
         this.executorService = ownsExecutor ? Executors.newVirtualThreadPerTaskExecutor() : b.executorService;
-        int concurrency = b.maxConcurrentWrites > 0 ? b.maxConcurrentWrites : DEFAULT_MAX_CONCURRENT_WRITES;
-        this.writeConcurrencyLimit = new Semaphore(concurrency);
+        int configuredConcurrency = b.maxConcurrentWrites > 0
+                ? b.maxConcurrentWrites : DEFAULT_MAX_CONCURRENT_WRITES;
         this.client = new ClickHouseClient(b.connectionString, b.poolSettings,
                 ExportMetrics.registryOf(b.metrics));
+        int concurrency = clampToPool(configuredConcurrency, this.client, this.logger);
+        this.writeConcurrencyLimit = new Semaphore(concurrency);
         this.schemaManager = new ClickHouseSchemaManager(TABLE_NAME, this.logger);
         this.metrics = b.metrics;
         this.circuitBreaker = CircuitBreaker.builder("clickhouse-storage")
@@ -85,8 +87,55 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
         this.insertSql = buildInsertSql();
         this.readPositionSql = buildReadPositionSql();
         this.savePositionSql = buildSavePositionSql();
-        this.logger.info("ClickHouseStorage initialized: maxConcurrentWrites={}, ownsExecutor={}",
-                         concurrency, ownsExecutor);
+        this.logger.info("ClickHouseStorage initialized: maxConcurrentWrites={} (configured {}), "
+                        + "poolMaxSize={}, ownsExecutor={}",
+                         concurrency, configuredConcurrency, this.client.getEffectiveMaxPoolSize(),
+                         ownsExecutor);
+    }
+
+    /**
+     * Caps write concurrency at what the connection pool can actually serve, reserving one
+     * connection for the cursor.
+     *
+     * <p>The semaphore and the pool are sized independently and by different owners: the semaphore
+     * belongs to this storage instance, the pool is shared per {@code (url, database)} and created
+     * by whoever asked first. Letting more writers through than the pool has connections does not
+     * increase throughput — it converts the excess into {@code getConnection()} waits of up to
+     * {@code poolConnectionTimeoutMs} (30 s by default), which surface as {@code SQLException} and
+     * are counted by the circuit breaker as backend failures. A perfectly healthy ClickHouse can
+     * open the breaker that way.
+     *
+     * <p>The reserved connection is not cosmetic: {@code readEventLogPositionAsync} and
+     * {@code saveEventLogPositionAsync} take connections <em>outside</em> the semaphore, so a
+     * semaphore equal to the pool starves the cursor rather than the writers.
+     *
+     * <p>Not enough when several storages share one pool — the reserve is per instance while the
+     * pool is not. That case cannot be capped from here (each instance sees only its own
+     * concurrency), so it is reported instead, with the ref count in the message.
+     */
+    static int clampToPool(int configured, ClickHouseClient client, Logger logger) {
+        int poolSize = client.getEffectiveMaxPoolSize();
+        int refCount = client.getPoolRefCount();
+        int allowed = Math.max(1, poolSize - 1);
+
+        if (configured > allowed) {
+            logger.warn("maxConcurrentWrites={} exceeds what the pool can serve; capping at {} "
+                            + "(pool maximumPoolSize={}, one connection reserved for cursor reads/writes "
+                            + "which bypass the semaphore). The pool is shared per (url, database) and is "
+                            + "currently used by {} storage instance(s); raise onec.log.clickhouse.pool-max-size "
+                            + "if this limits throughput.",
+                    configured, allowed, poolSize, refCount);
+            return allowed;
+        }
+        if (refCount > 1 && (long) refCount * configured > poolSize) {
+            logger.warn("{} storage instances share the ClickHouse pool for database '{}' with "
+                            + "maximumPoolSize={}, but each allows up to {} concurrent writes ({} total). "
+                            + "Writers will queue on getConnection() and may trip the circuit breaker while "
+                            + "ClickHouse is healthy; raise onec.log.clickhouse.pool-max-size or lower "
+                            + "maxConcurrentWrites.",
+                    refCount, client.getDatabaseName(), poolSize, configured, refCount * configured);
+        }
+        return configured;
     }
 
     record Dependencies(ClickHouseClient client, ClickHouseSchemaManager schemaManager,
@@ -115,6 +164,11 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
 
     public static Builder builder(String connectionString) {
         return new Builder(connectionString);
+    }
+
+    /** @apiNote Exposed for tests: the effective write concurrency is otherwise unobservable. */
+    int availableWritePermits() {
+        return writeConcurrencyLimit.availablePermits();
     }
 
     public static final class Builder {

@@ -39,7 +39,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setUrl(null);
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available OpenSearch connection");
@@ -53,7 +53,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setUrl("");
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -69,7 +69,7 @@ class OpenSearchHealthIndicatorTest {
             properties.setOpensearch(null);
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -86,7 +86,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setUrl("http://nonexistent-host:9200");
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available OpenSearch connection");
@@ -103,7 +103,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setNodes(List.of(node));
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -122,7 +122,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setPassword("password");
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -135,7 +135,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setUsername(null);
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -160,7 +160,7 @@ class OpenSearchHealthIndicatorTest {
             properties.getOpensearch().setNodes(List.of(node1, node2));
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health.getDetails()).containsEntry("error", "No available OpenSearch connection");
@@ -168,21 +168,25 @@ class OpenSearchHealthIndicatorTest {
     }
 
     @Nested
-    @DisplayName("Reconnect behavior")
-    class ReconnectBehavior {
+    @DisplayName("Snapshot behavior")
+    class SnapshotBehavior {
 
         @Test
-        @DisplayName("should attempt reconnect on second health() call")
-        void shouldAttemptReconnectOnSecondCall() {
+        @DisplayName("repeated health() calls return the cached snapshot without probing again")
+        void repeatedCallsReturnCachedSnapshot() {
+            // Тест раньше назывался «reconnect on second call» и опирался на то, что проверка
+            // выполняется внутри health(). Теперь health() к бэкенду не ходит вовсе: он отдаёт
+            // снимок, а пересоздание клиента — забота фонового рефреша.
             properties.getOpensearch().setEnabled(true);
             properties.getOpensearch().setUrl("http://nonexistent-host:9200");
 
             OpenSearchHealthIndicator indicator = new OpenSearchHealthIndicator(properties);
-            Health health1 = indicator.health();
+            Health health1 = HealthIndicatorTestSupport.refreshedHealth(indicator);
             Health health2 = indicator.health();
 
             assertThat(health1.getStatus()).isEqualTo(Status.DOWN);
             assertThat(health2.getStatus()).isEqualTo(Status.DOWN);
+            assertThat(health2.getDetails()).containsKey("lastUpdateSeconds");
         }
     }
 

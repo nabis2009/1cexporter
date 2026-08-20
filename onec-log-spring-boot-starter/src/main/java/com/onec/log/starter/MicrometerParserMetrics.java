@@ -25,6 +25,7 @@ import java.util.function.Supplier;
  *   <li>{@code onec.log.parser.events.parsed} - counter of successfully parsed events (tag: file)</li>
  *   <li>{@code onec.log.parser.events.skipped} - counter of skipped events (tag: file)</li>
  *   <li>{@code onec.log.parser.parse.duration} - timer for per-event parse duration (tag: file)</li>
+ *   <li>{@code onec.log.reader.rotation.forced} - counter of rotations forced by the drain deadline (tag: file)</li>
  *   <li>{@code onec.log.parser.cache.hit.rate} - gauge for LGF cache hit rate (tag: lgf_path)</li>
  *   <li>{@code onec.log.parser.cache.size} - gauge for LGF cache size (tag: lgf_path)</li>
  *   <li>{@code onec.log.parser.cache.evictions} - gauge for LGF cache eviction count (tag: lgf_path)</li>
@@ -50,6 +51,7 @@ class MicrometerParserMetrics implements ParserMetrics {
     private static final String METRIC_DURATION = "onec.log.parser.parse.duration";
     private static final String METRIC_LOCK_WAIT = "onec.log.reader.lock.wait";
     private static final String METRIC_PARSE_ERRORS = "onec.log.parser.errors";
+    private static final String METRIC_ROTATION_FORCED = "onec.log.reader.rotation.forced";
 
     private final MeterRegistry registry;
 
@@ -58,6 +60,8 @@ class MicrometerParserMetrics implements ParserMetrics {
     private final Cache<String, FileMeters> fileMetersCache;
     /** Bounded cache of parse-error counters keyed by {@code "file|reason"} to cap meter cardinality. */
     private final Cache<String, Counter> errorCountersCache;
+    /** Bounded cache of forced-rotation counters keyed by file name to cap meter cardinality. */
+    private final Cache<String, Counter> rotationCountersCache;
 
     MicrometerParserMetrics(MeterRegistry registry) {
         this(registry, DEFAULT_MAX_FILES);
@@ -97,6 +101,19 @@ class MicrometerParserMetrics implements ParserMetrics {
             errorBuilder.executor(executor);
         }
         this.errorCountersCache = errorBuilder.build();
+
+        var rotationBuilder = Caffeine.newBuilder()
+                .maximumSize(maxFiles)
+                .removalListener((String key, Counter counter, RemovalCause cause) -> {
+                    if (counter != null) {
+                        removeMeter(counter.getId());
+                        log.debug("Evicted forced-rotation counter for file: {} (cause: {})", key, cause);
+                    }
+                });
+        if (executor != null) {
+            rotationBuilder.executor(executor);
+        }
+        this.rotationCountersCache = rotationBuilder.build();
     }
 
     private void removeMeter(Meter.Id meterId) {
@@ -151,6 +168,17 @@ class MicrometerParserMetrics implements ParserMetrics {
                         .description("Total parse errors (LogParseException) while reading LGP/LGF files")
                         .tag(TAG_FILE, fileName)
                         .tag(TAG_REASON, safeReason)
+                        .register(registry));
+        counter.increment();
+    }
+
+    @Override
+    public void recordRotationForced(String lgpFileName) {
+        Counter counter = rotationCountersCache.get(lgpFileName, key ->
+                Counter.builder(METRIC_ROTATION_FORCED)
+                        .description("Rotations forced by the drain deadline: the old .lgp was still "
+                                + "being written when the switch happened, tail events are lost")
+                        .tag(TAG_FILE, key)
                         .register(registry));
         counter.increment();
     }

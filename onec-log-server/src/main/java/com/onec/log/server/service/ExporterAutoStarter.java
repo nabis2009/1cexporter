@@ -49,8 +49,36 @@ public class ExporterAutoStarter implements ApplicationRunner {
 
         log.info("Auto-starting {} registered exporter(s)", registrations.size());
 
+        applySuppressions(manager, registrations);
+
         for (ExporterRegistrationDto reg : registrations) {
             processRegistration(manager, reg);
+        }
+    }
+
+    /**
+     * Переносит подавленные ключи из <b>всех</b> регистраций в менеджер до того, как поднимется хоть
+     * один экспортёр.
+     *
+     * <p>Отдельный проход, а не «подавить и сразу стартовать» внутри {@link #processRegistration}:
+     * {@code addClstFolder} заводит watcher, обработчики состава которого поднимают инфобазы
+     * асинхронно, и папка из регистрации A может покрывать путь, подавленный в регистрации B, идущей
+     * по списку позже. С одним проходом такой ключ успел бы стартовать.
+     */
+    private void applySuppressions(ExportersManager manager, List<ExporterRegistrationDto> registrations) {
+        int applied = 0;
+        for (ExporterRegistrationDto reg : registrations) {
+            List<String> keys = reg.getSuppressedKeys();
+            if (keys == null) {
+                continue;
+            }
+            for (String key : keys) {
+                manager.suppressExporter(key);
+                applied++;
+            }
+        }
+        if (applied > 0) {
+            log.info("Applied {} exporter suppression(s) from the registry before auto-start", applied);
         }
     }
 

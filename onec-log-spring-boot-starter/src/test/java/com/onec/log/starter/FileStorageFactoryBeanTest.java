@@ -78,6 +78,23 @@ class FileStorageFactoryBeanTest {
         }
     }
 
+    /**
+     * The flag has to survive the trip properties → settings; a test that only builds a
+     * {@code FileStorage} cannot see it, because the setting is consumed inside its constructor.
+     */
+    @Test
+    void buildSettingsCarriesFsyncFlag() {
+        OnecLogFileProperties config = createConfig();
+        assertThat(new FileStorageFactoryBean(config).buildSettings("db").isFsync())
+                .as("durable by default")
+                .isTrue();
+
+        config.setFsync(false);
+        assertThat(new FileStorageFactoryBean(config).buildSettings("db").isFsync())
+                .as("onec.log.file.fsync=false must reach the storage settings")
+                .isFalse();
+    }
+
     private OnecLogFileProperties createConfig() {
         OnecLogFileProperties config = new OnecLogFileProperties();
         config.setOutputDirectory(tempDir.toString());

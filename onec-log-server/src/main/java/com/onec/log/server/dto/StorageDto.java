@@ -1,8 +1,8 @@
 package com.onec.log.server.dto;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.onec.log.server.validation.ValidStorageUrl;
 import com.onec.log.starter.validation.SafePath;
-import com.onec.log.starter.validation.ValidUrl;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import lombok.AllArgsConstructor;
@@ -16,6 +16,7 @@ import java.util.StringJoiner;
 @Builder(toBuilder = true)
 @NoArgsConstructor
 @AllArgsConstructor
+@ValidStorageUrl
 public class StorageDto {
     private static final String MASKED = "***";
 
@@ -29,7 +30,11 @@ public class StorageDto {
     @NotBlank(message = "Storage name is required")
     private String name;
 
-    @ValidUrl(schemes = {"http", "https", "jdbc", "tcp"})
+    /**
+     * Формат зависит от {@link #type} — правило задаёт {@code @ValidStorageUrl} на классе.
+     * Поле намеренно без собственного {@code @ValidUrl}: два правила на одно поле дали бы две
+     * ошибки на одну причину.
+     */
     private String url;
 
     private String username;

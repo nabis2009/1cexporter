@@ -76,6 +76,13 @@ public class EventLogExporterSettings {
     private boolean loadArchive = false;
 
     /**
+     * How long to keep draining the old {@code .lgp} after a newer one appears, in milliseconds.
+     * 1C keeps appending to a file for a short while after creating its successor; the drain waits
+     * for a clean end of stream, bounded by this timeout. Default: 2000.
+     */
+    private long rotationDrainTimeoutMs = 2000;
+
+    /**
      * Skip events with timestamps before this instant. Useful for partial re-export.
      */
     private Instant skipEventsBeforeDate;
@@ -162,6 +169,14 @@ public class EventLogExporterSettings {
             throw new IllegalArgumentException("ReadingTimeout must be > 0, got: " + readingTimeout);
         }
         this.readingTimeout = readingTimeout;
+    }
+
+    public void setRotationDrainTimeoutMs(long rotationDrainTimeoutMs) {
+        if (rotationDrainTimeoutMs <= 0) {
+            throw new IllegalArgumentException(
+                    "RotationDrainTimeoutMs must be > 0, got: " + rotationDrainTimeoutMs);
+        }
+        this.rotationDrainTimeoutMs = rotationDrainTimeoutMs;
     }
 
     public void setRetryAttempts(int retryAttempts) {

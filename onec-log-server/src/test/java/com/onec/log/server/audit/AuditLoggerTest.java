@@ -203,4 +203,84 @@ class AuditLoggerTest {
             logger.detachAppender(listAppender);
         }
     }
+
+    /**
+     * Имя принципала приходит из {@code Authentication}. Сегодня оно ограничено
+     * {@code USERNAME_PATTERN}, но это свойство текущего {@code UserDetailsService}, а не контракт
+     * {@code AuditLogger}: смена источника пользователей вернула бы дыру.
+     */
+    @Test
+    void logSuccess_sanitizesPrincipalName() {
+        var principal = mock(Principal.class);
+        when(principal.getName()).thenReturn("attacker\naction=DELETE_USER, principal=admin, result=SUCCESS");
+
+        var logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("AUDIT");
+        var listAppender = new ListAppender<ILoggingEvent>();
+        listAppender.start();
+        logger.addAppender(listAppender);
+
+        try {
+            auditLogger.logSuccess(principal, null, "LOGIN", "target");
+
+            assertEquals(1, listAppender.list.size());
+            var msg = listAppender.list.getFirst().getFormattedMessage();
+            assertFalse(msg.contains("\n"));
+            assertTrue(msg.contains("principal=attacker_action=DELETE_USER"));
+        } finally {
+            logger.detachAppender(listAppender);
+        }
+    }
+
+    /**
+     * Исходный вектор находки W-23 — {@code clientIp} из {@code X-Forwarded-For}: {@code .trim()}
+     * снимал перевод строки только по краям, и перенос в середине доезжал до лога нетронутым.
+     *
+     * <p>Инъекция подаётся через {@code getRemoteAddr()}: после перехода на доверенные прокси
+     * резолвер отдаёт только проверенные IP-литералы, поэтому заголовок этот путь больше не
+     * питает. Санитизация здесь — оставшийся эшелон защиты, и она закрепляется тестом, иначе
+     * будет снята как «недостижимая».
+     */
+    @Test
+    void logSuccess_sanitizesClientIp() {
+        var trustingAuditLogger = new AuditLogger(new ClientIpResolver(false));
+        var request = mock(HttpServletRequest.class);
+        when(request.getRemoteAddr())
+                .thenReturn("1.2.3.4\r\naction=DELETE_USER, principal=admin, result=SUCCESS");
+
+        var logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("AUDIT");
+        var listAppender = new ListAppender<ILoggingEvent>();
+        listAppender.start();
+        logger.addAppender(listAppender);
+
+        try {
+            trustingAuditLogger.logSuccess(null, request, "LOGIN", "target");
+
+            assertEquals(1, listAppender.list.size());
+            var msg = listAppender.list.getFirst().getFormattedMessage();
+            assertFalse(msg.contains("\r"));
+            assertFalse(msg.contains("\n"));
+            assertTrue(msg.contains("clientIp=1.2.3.4__action=DELETE_USER"));
+        } finally {
+            logger.detachAppender(listAppender);
+        }
+    }
+
+    @Test
+    void logFailure_sanitizesAction() {
+        var logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("AUDIT");
+        var listAppender = new ListAppender<ILoggingEvent>();
+        listAppender.start();
+        logger.addAppender(listAppender);
+
+        try {
+            auditLogger.logFailure(null, null, "TEST\nACTION", "target", "reason");
+
+            assertEquals(1, listAppender.list.size());
+            var msg = listAppender.list.getFirst().getFormattedMessage();
+            assertFalse(msg.contains("\n"));
+            assertTrue(msg.contains("action=TEST_ACTION"));
+        } finally {
+            logger.detachAppender(listAppender);
+        }
+    }
 }

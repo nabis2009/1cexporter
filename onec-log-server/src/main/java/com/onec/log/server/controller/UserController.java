@@ -1,8 +1,10 @@
 package com.onec.log.server.controller;
 
 import com.onec.log.server.audit.AuditLogger;
+import com.onec.log.server.security.LoginAttemptService;
 import com.onec.log.server.security.UserCredentials;
 import com.onec.log.server.security.UserCredentialsStore;
+import com.onec.log.server.util.ClientIpResolver;
 import com.onec.log.server.validation.UserValidation;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
@@ -29,13 +31,19 @@ public class UserController {
     private final UserCredentialsStore credentialsStore;
     private final PasswordEncoder passwordEncoder;
     private final AuditLogger auditLogger;
+    private final LoginAttemptService loginAttemptService;
+    private final ClientIpResolver clientIpResolver;
 
     public UserController(UserCredentialsStore credentialsStore,
                           PasswordEncoder passwordEncoder,
-                          AuditLogger auditLogger) {
+                          AuditLogger auditLogger,
+                          LoginAttemptService loginAttemptService,
+                          ClientIpResolver clientIpResolver) {
         this.credentialsStore = credentialsStore;
         this.passwordEncoder = passwordEncoder;
         this.auditLogger = auditLogger;
+        this.loginAttemptService = loginAttemptService;
+        this.clientIpResolver = clientIpResolver;
     }
 
     @GetMapping
@@ -71,6 +79,16 @@ public class UserController {
             updated = credentialsStore.updateUser(principal.getName(),
                     (current, allUsers) -> applyUpdate(request, current, allUsers));
         } catch (InvalidCurrentPasswordException _) {
+            // This path never reaches AuthenticationManager, so no authentication event is
+            // published and the lockout would not see it: password changes would remain an
+            // unmetered guessing oracle for anyone holding a session. Counted here, at the
+            // controller level — inside applyUpdate this would run under the store's write lock.
+            //
+            // The resolved client IP, not getRemoteAddr(): a request is available here, so the
+            // ACCOUNT_LOCKED record can name the same address as the audit line below instead of
+            // the proxy in front of it. (The event-driven path in LoginAttemptListener has no
+            // request and falls back to the peer address — documented on logSecurityEvent.)
+            loginAttemptService.recordFailure(principal.getName(), clientIpResolver.resolve(httpRequest));
             auditLogger.logFailure(principal, httpRequest, AUDIT_ACTION_UPDATE_SELF,
                     principal.getName(), "Invalid current password");
             return ResponseEntity.badRequest().body(Map.of(RESPONSE_ERROR, "Неверный текущий пароль"));

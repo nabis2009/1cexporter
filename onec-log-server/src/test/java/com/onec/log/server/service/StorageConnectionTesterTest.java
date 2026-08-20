@@ -1,9 +1,14 @@
 package com.onec.log.server.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.logstash.LogstashNode;
 import com.onec.log.exporter.victorialogs.VictoriaLogsNode;
 import com.onec.log.server.dto.StorageDto;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -12,7 +17,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -439,6 +449,173 @@ class StorageConnectionTesterTest {
             VictoriaLogsNode node = StorageConnectionTester.buildVictoriaLogsNode(dto);
 
             assertThat(node.isSslVerificationEnabled()).isTrue();
+        }
+    }
+
+    /**
+     * Against a real (loopback) HTTP server: WireMock is not on this module's classpath, and the
+     * JDK's own {@link HttpServer} is enough to hand back a body that must not come back out.
+     */
+    @Nested
+    @DisplayName("remote response body is never surfaced")
+    class ResponseBodyLeak {
+
+        private static final String SECRET_BODY =
+                "Authentication failed for user default, secret-token=abc123";
+
+        private HttpServer server;
+
+        @BeforeEach
+        void startServer() throws IOException {
+            server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+            server.start();
+        }
+
+        @AfterEach
+        void stopServer() {
+            server.stop(0);
+        }
+
+        private String baseUrl() {
+            return "http://127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        private void respond(String path, int status, String body) {
+            server.createContext(path, exchange -> {
+                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status, payload.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(payload);
+                }
+            });
+        }
+
+        @Test
+        @DisplayName("ClickHouse: lastError carries the status, not the body")
+        void clickHouseErrorOmitsBody() {
+            respond("/", 403, SECRET_BODY);
+            StorageDto dto = StorageDto.builder()
+                    .name("ch")
+                    .type("clickhouse")
+                    .url("jdbc:clickhouse://127.0.0.1:" + server.getAddress().getPort())
+                    .build();
+
+            var result = tester.test(dto);
+
+            assertThat(result.status()).isEqualTo(ConnectionResult.STATUS_ERROR);
+            assertThat(result.lastError())
+                    .isEqualTo("ClickHouse returned HTTP 403 (authentication/authorization)");
+            assertThat(result.lastError()).doesNotContain("secret-token");
+        }
+
+        @Test
+        @DisplayName("Loki: lastError carries the status, not the body")
+        void lokiErrorOmitsBody() {
+            respond("/ready", 503, SECRET_BODY);
+            StorageDto dto = StorageDto.builder()
+                    .name("loki")
+                    .type("loki")
+                    .url(baseUrl())
+                    .build();
+
+            var result = tester.test(dto);
+
+            assertThat(result.status()).isEqualTo(ConnectionResult.STATUS_ERROR);
+            assertThat(result.lastError())
+                    .isEqualTo("Loki readiness check returned HTTP 503 (server error)");
+            assertThat(result.lastError()).doesNotContain("secret-token");
+        }
+
+        /**
+         * Диагностика не должна пропасть вместе с утечкой: тело по-прежнему доступно оператору,
+         * но только в логе сервера и только на DEBUG.
+         */
+        @Test
+        @DisplayName("the body is still available on DEBUG")
+        void bodyIsLoggedAtDebug() {
+            respond("/ready", 503, SECRET_BODY);
+            StorageDto dto = StorageDto.builder()
+                    .name("loki")
+                    .type("loki")
+                    .url(baseUrl())
+                    .build();
+
+            var logger = (ch.qos.logback.classic.Logger)
+                    LoggerFactory.getLogger(StorageConnectionTester.class);
+            var listAppender = new ListAppender<ILoggingEvent>();
+            listAppender.start();
+            logger.addAppender(listAppender);
+            var previousLevel = logger.getLevel();
+            logger.setLevel(Level.DEBUG);
+
+            try {
+                tester.test(dto);
+
+                assertThat(listAppender.list)
+                        .anySatisfy(event -> assertThat(event.getFormattedMessage()).contains("secret-token"));
+            } finally {
+                logger.setLevel(previousLevel);
+                logger.detachAppender(listAppender);
+            }
+        }
+
+        /**
+         * Исправный OTLP-приёмник принимает на {@code /v1/logs} только POST, поэтому на пробный
+         * GET отвечает 405 — это подтверждение, что он жив, а не отказ. Тот же критерий, что в
+         * {@code AlloyStorage.isSuccessfulStatusCode} в модуле экспортёра.
+         */
+        @Test
+        @DisplayName("Alloy: 405 to the GET probe means the receiver is alive")
+        void alloyMethodNotAllowedIsHealthy() {
+            respond("/v1/logs", 405, "405 method not allowed, supported: [POST]");
+            StorageDto dto = StorageDto.builder()
+                    .name("alloy")
+                    .type("alloy")
+                    .url(baseUrl())
+                    .build();
+
+            var result = tester.test(dto);
+
+            assertThat(result.status()).isEqualTo(ConnectionResult.STATUS_CONNECTED);
+            assertThat(result.lastError()).isNull();
+        }
+
+        /**
+         * Alloy принимал всё, что ниже 500, поэтому 401 от неверного токена показывался
+         * администратору как CONNECTED.
+         */
+        @Test
+        @DisplayName("Alloy: 401 is an error, not CONNECTED")
+        void alloyUnauthorizedIsAnError() {
+            respond("/v1/logs", 401, SECRET_BODY);
+            StorageDto dto = StorageDto.builder()
+                    .name("alloy")
+                    .type("alloy")
+                    .url(baseUrl())
+                    .build();
+
+            var result = tester.test(dto);
+
+            assertThat(result.status()).isEqualTo(ConnectionResult.STATUS_ERROR);
+            assertThat(result.lastError())
+                    .isEqualTo("Alloy returned HTTP 401 (authentication/authorization)");
+        }
+
+        @Test
+        @DisplayName("VictoriaLogs: status only, body discarded")
+        void victoriaLogsErrorOmitsBody() {
+            respond("/health", 500, SECRET_BODY);
+            StorageDto dto = StorageDto.builder()
+                    .name("vl")
+                    .type("victorialogs")
+                    .url(baseUrl())
+                    .build();
+
+            var result = tester.test(dto);
+
+            assertThat(result.status()).isEqualTo(ConnectionResult.STATUS_ERROR);
+            assertThat(result.lastError())
+                    .isEqualTo("VictoriaLogs health check returned HTTP 500 (server error)");
         }
     }
 }

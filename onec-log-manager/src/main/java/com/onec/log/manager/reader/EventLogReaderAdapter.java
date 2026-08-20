@@ -12,6 +12,7 @@ import com.onec.log.parser.reader.ParserMetrics;
 import org.jetbrains.annotations.Nullable;
 
 import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
 
 public class EventLogReaderAdapter implements EventLogReader {
 
@@ -39,7 +40,9 @@ public class EventLogReaderAdapter implements EventLogReader {
         EventLogReaderSettings readerSettings = new EventLogReaderSettings();
         readerSettings.setLogFolder(settings.getLogFolder());
         readerSettings.setLiveMode(!settings.isLoadArchive());
-        readerSettings.setReadingTimeout(settings.getReadingTimeout());
+        // Снаружи таймаут задаётся в секундах, читатель работает в миллисекундах.
+        readerSettings.setReadingTimeoutMs(TimeUnit.SECONDS.toMillis(settings.getReadingTimeout()));
+        readerSettings.setRotationDrainTimeoutMs(settings.getRotationDrainTimeoutMs());
         readerSettings.setTimeZone(settings.getTimeZone());
         readerSettings.setReferenceResolutionTimeoutSec(settings.getReferenceResolutionTimeoutSec());
         readerSettings.setPoisonPositions(settings.getPoisonPositions());
@@ -64,7 +67,9 @@ public class EventLogReaderAdapter implements EventLogReader {
         return delegate.readNextEventLogItem(cancellationToken);
     }
 
+    /** @return {@code null}, пока читатель не выбрал файл — см. {@link EventLogFileReader#getLgpFileName()}. */
     @Override
+    @Nullable
     public String getLgpFileName() {
         return delegate.getLgpFileName();
     }

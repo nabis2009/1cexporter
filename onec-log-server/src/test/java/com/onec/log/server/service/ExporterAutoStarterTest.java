@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -20,7 +21,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -82,6 +85,54 @@ class ExporterAutoStarterTest {
         autoStarter.run(null);
 
         verify(exportersManager).addDirectExporter("/opt/1cv8/ib-uuid", "TestDB", List.of("storage-2"));
+    }
+
+    @Test
+    void run_appliesEverySuppressionBeforeStartingAnyExporter() {
+        registryService.save(ExporterRegistrationDto.builder()
+                .type("direct")
+                .path("/opt/ib-a")
+                .name("A")
+                .storageIds(List.of("storage-1"))
+                .suppressedKeys(List.of("/opt/ib-a|storage-1"))
+                .build());
+        registryService.save(ExporterRegistrationDto.builder()
+                .type("direct")
+                .path("/opt/ib-b")
+                .name("B")
+                .storageIds(List.of("storage-2"))
+                .suppressedKeys(List.of("/opt/ib-b|storage-2"))
+                .build());
+
+        autoStarter.run(null);
+
+        // Реализация «по регистрации: подавить, потом стартовать» даёт suppress, start, suppress,
+        // start — и второй старт оказывается между подавлениями. Проверка идёт обобщёнными
+        // матчерами именно потому, что порядок обхода регистраций не определён: findAll читает
+        // ConcurrentHashMap. Значение имеет только то, что оба подавления легли до обоих стартов.
+        InOrder inOrder = inOrder(exportersManager);
+        inOrder.verify(exportersManager, times(2)).suppressExporter(anyString());
+        inOrder.verify(exportersManager, times(2)).addDirectExporter(anyString(), anyString(), anyList());
+    }
+
+    @Test
+    void run_appliesSuppressionOfKeyCoveredByAnotherRegistrationsFolder() {
+        registryService.save(ExporterRegistrationDto.builder()
+                .type("folder")
+                .folder("/opt/cluster")
+                .storageIds(List.of("storage-1"))
+                .build());
+        registryService.save(ExporterRegistrationDto.builder()
+                .type("direct")
+                .path("/opt/cluster/ib1")
+                .name("IB1")
+                .storageIds(List.of("storage-2"))
+                .suppressedKeys(List.of("/opt/cluster/ib1|storage-2"))
+                .build());
+
+        autoStarter.run(null);
+
+        verify(exportersManager).suppressExporter("/opt/cluster/ib1|storage-2");
     }
 
     @Test

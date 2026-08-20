@@ -40,4 +40,12 @@ public @interface ValidStorageConfig {
      * Allowed URL schemes for this storage type.
      */
     String[] schemes() default {"http", "https"};
+
+    /**
+     * Whether the port may be omitted in a scheme-less {@code host:port} value.
+     *
+     * <p>Enable only for backends that define a default port, such as Logstash
+     * ({@code LogstashNode.DEFAULT_PORT}). See {@link ValidUrl#optionalPort()}.
+     */
+    boolean optionalPort() default false;
 }

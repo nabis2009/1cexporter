@@ -3,6 +3,8 @@ package com.onec.log.server.controller;
 import tools.jackson.databind.json.JsonMapper;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
+import com.onec.log.server.config.SecurityProperties;
+import com.onec.log.server.security.LoginAttemptService;
 import com.onec.log.server.security.UserCredentials;
 import com.onec.log.server.security.UserCredentialsStore;
 import com.onec.log.server.security.UserRole;
@@ -23,6 +25,7 @@ import org.springframework.web.context.WebApplicationContext;
 
 import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -41,6 +44,12 @@ class UserControllerTest {
 
     @Autowired
     private PasswordEncoder passwordEncoder;
+
+    @Autowired
+    private LoginAttemptService loginAttemptService;
+
+    @Autowired
+    private SecurityProperties securityProperties;
 
     private MockMvc mockMvc;
 
@@ -111,6 +120,28 @@ class UserControllerTest {
                                 {"username":"newname","currentPassword":"wrongpass"}"""))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Неверный текущий пароль"));
+    }
+
+    /**
+     * Смена собственного пароля идёт мимо {@code AuthenticationManager}, поэтому события
+     * аутентификации на неверный `currentPassword` не публикуются. Без явного учёта этот путь
+     * остался бы неограниченным оракулом перебора для любого, кто держит сессию.
+     */
+    @Test
+    @WithMockUser(username = "testuser", roles = "USER")
+    void updateUser_repeatedWrongCurrentPassword_locksAccount() throws Exception {
+        int maxAttempts = securityProperties.getLockout().getMaxAttempts();
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            mockMvc.perform(put("/api/user")
+                            .header("Origin", "http://localhost")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"username":"newname","currentPassword":"wrongpass"}"""))
+                    .andExpect(status().isBadRequest());
+        }
+
+        assertThat(loginAttemptService.isLocked("testuser")).isTrue();
     }
 
     @Test

@@ -21,6 +21,7 @@ import com.onec.log.exporter.retry.RetryStrategy;
 import com.onec.log.exporter.spill.FallbackEventLogWriter;
 import com.onec.log.exporter.spill.SpilledToBufferException;
 import com.onec.log.exporter.spill.SpillWatermarkCoordinator;
+import com.onec.log.exporter.util.ExceptionUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import io.micrometer.observation.Observation;
@@ -121,8 +122,65 @@ public class EventLogExporter implements AutoCloseable {
      */
     private final AtomicReference<SpillWatermarkCoordinator> spillCoordinator = new AtomicReference<>();
 
-    /** Outcome of a single batch write, distinguishing spill (hold cursor) from loss (advance cursor). */
-    private enum WriteOutcome { WRITTEN, SPILLED, LOST }
+    /** Sentinel for {@link #forcedDrainDeadlineNanos}: the shutdown has not been forced (yet). */
+    private static final long NOT_FORCED = Long.MIN_VALUE;
+    /**
+     * Wall-clock deadline (in {@link System#nanoTime()} terms) for the forced drain, or
+     * {@link #NOT_FORCED}. Set once, before {@code shutdownNow()}, by {@link #beginForcedShutdown()}.
+     *
+     * <p>Forced mode is tracked explicitly rather than through the thread's interrupt flag: the flag
+     * is consumed by whichever blocking call observes it first, so a drain thread that entered the
+     * loop after its interrupt was spent would see {@code isInterrupted() == false} and run the full
+     * retry schedule — which is exactly what made {@code shutdownForceTimeoutSec} toothless.
+     */
+    private final AtomicLong forcedDrainDeadlineNanos = new AtomicLong(NOT_FORCED);
+
+    /**
+     * Fraction of {@code shutdownForceTimeoutSec} the drain loop may spend, leaving the remainder for
+     * the writer threads to unwind before {@code awaitTermination} gives up on them.
+     */
+    private static final double FORCED_DRAIN_BUDGET_RATIO = 0.8;
+
+    /**
+     * Outcome of a single batch write, distinguishing spill (hold cursor) from loss (advance cursor).
+     *
+     * <h2>Ownership contract</h2>
+     *
+     * <p>The outcome of a batch is owned by exactly two classes, and only they may increment
+     * {@code onec.log.events.lost} / {@code onec.log.events.spilled.exported}:
+     * <ul>
+     *   <li>{@link EventLogExporter} — the default owner. It sees the batch through its retry layer
+     *       and knows whether the data reached storage, reached the spill disk, or is gone.</li>
+     *   <li>{@code FallbackEventLogWriter} — the terminal owner when spill is enabled. When both the
+     *       primary write and the disk spill fail it accounts the loss itself and reports
+     *       {@code LOST}; the exporter then deliberately does not re-count (see
+     *       {@code WriterTask#writeBatch}).</li>
+     * </ul>
+     *
+     * <p>A storage must <strong>never</strong> account its own failure. Doing so is wrong twice
+     * over: the exception it raises is normally retriable, so the batch is spilled and later
+     * replayed (no loss at all — yet {@code events.lost} would grow in exactly the RPO-safe
+     * configuration the spill buffer exists for), and the exporter counts the same batch again once
+     * its own retries are exhausted. {@code ClickHouseStorage}, {@code AbstractBulkStorage} (ES/OS),
+     * {@code LogstashStorage} and {@code AbstractHttpStorage} (Loki/Alloy/VictoriaLogs) all follow
+     * this rule; {@code LostAccountingOwnershipTest} enforces it.
+     *
+     * <p>Consequence for the accounting unit: a storage that internally splits a batch (by target
+     * index, for instance) and fails partway still yields one exporter-level outcome for the whole
+     * batch. Duplicates on replay are expected under the at-least-once contract.
+     *
+     * <h2>The outcomes</h2>
+     * <ul>
+     *   <li>{@code WRITTEN} — durable in storage. Advance the watermark.</li>
+     *   <li>{@code SPILLED} — on the local spill disk only. Hold the watermark until replay.</li>
+     *   <li>{@code LOST} — gone, accounted. Advance the watermark: no replay will ever confirm it.</li>
+     *   <li>{@code ABANDONED} — the forced-shutdown deadline expired while the write was still in
+     *       flight, and the writer is a {@code FallbackEventLogWriter}. Neither accounted nor
+     *       confirmed: the decorator's {@code exceptionally} stage still owns this batch and will
+     *       spill it or account it when the write finally settles. See {@code writeBatchOnce}.</li>
+     * </ul>
+     */
+    private enum WriteOutcome { WRITTEN, SPILLED, LOST, ABANDONED }
 
     /** Result of {@link WriterTask#writeBatch}: the outcome and, for {@code SPILLED}, the spill file. */
     private record WriteResult(WriteOutcome outcome, @Nullable Path spillFile) {}
@@ -306,10 +364,14 @@ public class EventLogExporter implements AutoCloseable {
         // so every dispatched batch (seq 0..N) is tracked. No batch can be claimed earlier
         // because the producer loop runs only after this method returns.
         this.watermarkTracker.set(new CursorWatermarkTracker(position));
-        if (positionWriter == null) {
+        // Warn on the effective behaviour, not on the declared interface: the spill decorator
+        // implements EventLogPositionWriter unconditionally and drops saves on the floor when the
+        // primary writer does not, so with spill enabled this warning used to never fire.
+        if (!cursorIsPersisted()) {
             logger.warn("Writer {} does not support explicit cursor persistence "
                     + "(EventLogPositionWriter); resume position will not advance.", destination);
-        } else {
+        }
+        if (positionWriter != null) {
             this.watermarkPersister.set(new CursorWatermarkPersister(positionWriter, destination,
                     WATERMARK_SAVE_TIMEOUT, WATERMARK_RETRY_DELAY, WATERMARK_WARN_INTERVAL, logger));
         }
@@ -483,10 +545,10 @@ public class EventLogExporter implements AutoCloseable {
         }
         if (cancellationToken.get()) {
             // Cancellation in flight: try to hand the already-read event to the queue so
-            // the consumers' drain phase can still write it. Only count it lost if the
-            // queue cannot accept it (full while shutting down).
+            // the consumers' drain phase can still write it. If the queue cannot accept it
+            // (full while shutting down) it was never dispatched, so it is a discard.
             if (!queue.offer(item)) {
-                recordLostItems(1);
+                recordUndispatched(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
             }
         } else if (!queue.offer(item)) {
             if (metrics != null && exporterName != null) {
@@ -504,8 +566,8 @@ public class EventLogExporter implements AutoCloseable {
                 return;
             }
         }
-        // Cancelled while waiting: do not drop silently, record as lost for accounting.
-        recordLostItems(1);
+        // Cancelled while waiting: never dispatched, so the watermark never passed it.
+        recordUndispatched(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
     }
 
     private void recordReadMetric(long startTime) {
@@ -533,42 +595,180 @@ public class EventLogExporter implements AutoCloseable {
         TimeUnit.MILLISECONDS.sleep(settings.getIdlePauseMs());
     }
 
+    /**
+     * Stops the writer pool: graceful phase first, then a forced phase bounded by
+     * {@code shutdownForceTimeoutSec}.
+     *
+     * <p>The deadline is armed <em>before</em> {@code shutdownNow()} so drain threads observe it no
+     * matter which side of the interrupt they are on, and the remaining queue is accounted exactly
+     * once, in the {@code finally}. Re-entry is harmless: the executor guard normally stops a second
+     * caller, and if one slips through, {@link #discardRemainingQueue()} drains an already-empty queue.
+     *
+     * <p>An interrupt during either wait ends the shutdown immediately: the deadline is armed and
+     * {@code shutdownNow()} is issued, but this thread does not wait again, so the drain threads get
+     * no practical share of the forced budget and the {@code finally} discards whatever is still
+     * queued. That is deliberate — an interrupted shutdown means the caller wants out now — and it
+     * costs no data: the discarded items are re-read on restart.
+     */
     private void shutdownPipeline() {
         if (writerExecutor != null && !writerExecutor.isShutdown()) {
             logger.info("Initiating graceful shutdown. Queue size: {}", queue.size());
 
             writerExecutor.shutdown();
+            boolean terminated = false;
 
             try {
-                if (!writerExecutor.awaitTermination(settings.getShutdownGracefulTimeoutSec(), TimeUnit.SECONDS)) {
+                terminated = writerExecutor.awaitTermination(
+                        settings.getShutdownGracefulTimeoutSec(), TimeUnit.SECONDS);
+                if (!terminated) {
                     logger.warn("Graceful shutdown timeout. Forcing shutdown.");
+                    beginForcedShutdown();
                     writerExecutor.shutdownNow();
 
-                    if (!writerExecutor.awaitTermination(settings.getShutdownForceTimeoutSec(), TimeUnit.SECONDS)) {
+                    terminated = writerExecutor.awaitTermination(
+                            settings.getShutdownForceTimeoutSec(), TimeUnit.SECONDS);
+                    if (!terminated) {
                         logger.error("Writer executor did not terminate after force shutdown.");
-                    }
-                    recordShutdownLostItems();
-                } else {
-                    recordShutdownLostItems();
-                    if (queue.isEmpty()) {
-                        logger.info("All writer threads completed. Queue drained successfully.");
                     }
                 }
             } catch (InterruptedException _) {
                 logger.warn("Interrupted during shutdown. Forcing immediate termination.");
+                beginForcedShutdown();
                 writerExecutor.shutdownNow();
-                recordShutdownLostItems();
                 Thread.currentThread().interrupt();
+            } finally {
+                int discarded = discardRemainingQueue();
+                logWatermarkOnShutdown(terminated, discarded);
             }
         }
     }
 
-    private void recordShutdownLostItems() {
-        int lostCount = queue.size();
-        if (lostCount > 0) {
-            logger.warn("Shutdown with {} items remaining in queue for {}", lostCount, destination);
-            recordLostItems(lostCount);
+    /**
+     * Arms the forced-drain deadline. Idempotent — only the first caller sets it, so a later
+     * {@code shutdownNow()} cannot extend a budget that is already running out.
+     */
+    private void beginForcedShutdown() {
+        long budgetNanos = (long) (TimeUnit.SECONDS.toNanos(settings.getShutdownForceTimeoutSec())
+                * FORCED_DRAIN_BUDGET_RATIO);
+        forcedDrainDeadlineNanos.compareAndSet(NOT_FORCED, System.nanoTime() + budgetNanos);
+    }
+
+    /**
+     * Milliseconds the drain loop may still spend, or {@link Long#MAX_VALUE} while the shutdown is
+     * still graceful. Zero once the budget is exhausted (or when {@code shutdownForceTimeoutSec} is
+     * 0, in which case the forced drain never starts).
+     */
+    private long remainingDrainBudgetMs() {
+        long deadline = forcedDrainDeadlineNanos.get();
+        if (deadline == NOT_FORCED) {
+            return Long.MAX_VALUE;
         }
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+    }
+
+    /**
+     * Reports where the cursor stopped. Without this, a watermark held by an in-flight or abandoned
+     * batch looks like an unexplained gap between the last persisted position and the log tail.
+     */
+    private void logWatermarkOnShutdown(boolean terminated, int discarded) {
+        CursorWatermarkTracker tracker = watermarkTracker.get();
+        if (tracker == null) {
+            return;
+        }
+        int pending = tracker.pendingCount();
+        if (pending > 0) {
+            logger.warn("Cursor watermark for {} stopped at {} with {} unconfirmed batch(es) — "
+                            + "they are re-read on restart (at-least-once)",
+                    destination, tracker.currentWatermark(), pending);
+        } else if (terminated && discarded == 0) {
+            logger.info("All writer threads completed. Queue drained successfully.");
+        }
+    }
+
+    /**
+     * Makes a broken assumption visible: {@code ABANDONED} never confirms the watermark, which is
+     * only safe because the interrupt that produced it comes from our own {@code shutdownNow()} and
+     * the tracker dies with the session.
+     *
+     * <p>Nothing else interrupts writer threads today, but the contract does not forbid it, and an
+     * interrupt from anywhere else would freeze the watermark of a still-running pipeline: the cursor
+     * would stop advancing and the gap-free tracker would accumulate an unconfirmed tail. Without
+     * this warning that reads as "the cursor just stopped for no reason".
+     *
+     * @param batchSize number of events in the abandoned batch, for the log line
+     */
+    private void warnIfInterruptedOutsideShutdown(int batchSize) {
+        if (forcedDrainDeadlineNanos.get() != NOT_FORCED
+                || (writerExecutor != null && writerExecutor.isShutdown())) {
+            return;
+        }
+        logger.warn("Writer thread for {} was interrupted outside shutdown: {} items are abandoned "
+                        + "and the cursor watermark will not advance past them while this session runs",
+                destination, batchSize);
+    }
+
+    /**
+     * Removes whatever is still queued at shutdown and accounts it exactly once.
+     *
+     * <p>The items are <em>drained</em>, not counted: {@code queue.size()} raced with drain threads
+     * that were still pulling from the same queue, so the same batch could be counted as lost here
+     * and written (or spilled) a moment later. Draining under {@code dispatchLock} — the lock that
+     * already serializes {@code claimBatch} and the drain loop — makes each item leave the queue
+     * exactly once, to exactly one owner. That holds even when {@code awaitTermination} expired and
+     * drain threads are still alive, and it makes a repeat call harmless: the second one drains
+     * nothing.
+     *
+     * @return the number of discarded events
+     */
+    private int discardRemainingQueue() {
+        List<EventLogItem> leftover = new ArrayList<>();
+        dispatchLock.lock();
+        try {
+            queue.drainTo(leftover);
+        } finally {
+            dispatchLock.unlock();
+        }
+
+        if (!leftover.isEmpty()) {
+            logger.warn("Shutdown with {} items remaining in queue for {}",
+                    leftover.size(), destination);
+            recordUndispatched(leftover.size(), ExportMetrics.DISCARD_REASON_SHUTDOWN);
+        }
+        return leftover.size();
+    }
+
+    /**
+     * Accounts events that never got a dispatch sequence, so the watermark never moved past them.
+     *
+     * <p>With a persisted cursor they are re-read on restart, which makes them a discard rather than
+     * a loss — counting them as {@code events.lost} would inflate the SLO metric in the most common
+     * situation there is, a restart under load. Without a persisted cursor nothing will bring them
+     * back, so they are a genuine loss.
+     */
+    private void recordUndispatched(int count, String reason) {
+        if (metrics == null) {
+            return;
+        }
+        if (cursorIsPersisted()) {
+            metrics.recordDiscarded(destination, exporterName, reason, count);
+        } else {
+            recordLostItems(count);
+        }
+    }
+
+    /**
+     * Whether this session's cursor actually survives a restart.
+     *
+     * <p>{@code positionWriter != null} is not the answer: {@link FallbackEventLogWriter} implements
+     * {@code EventLogPositionWriter} unconditionally and only forwards saves when the primary writer
+     * does too. With spill enabled the field is therefore never null, exactly in the configuration
+     * where getting this wrong matters most.
+     */
+    private boolean cursorIsPersisted() {
+        if (writer instanceof FallbackEventLogWriter fallback) {
+            return fallback.persistsPosition();
+        }
+        return positionWriter != null;
     }
 
     private void recordLostItems(int count) {
@@ -789,7 +989,14 @@ public class EventLogExporter implements AutoCloseable {
          * permanently at the missing sequence. Callers satisfy this by routing the returned
          * sequence straight into a {@code try { … } finally { confirmAndPersist(seq, …) }} with no
          * interruptible or throwing operation in between (the {@link #positionOf} read is pure and
-         * cannot fail for a non-empty batch).
+         * cannot fail for a non-empty batch). A {@code SPILLED} batch confirms later, through the
+         * coordinator, rather than never.
+         *
+         * <p>There is exactly one legal exception: a batch {@code ABANDONED} at the forced-shutdown
+         * deadline is never confirmed, so the watermark stops there. That is intentional and cannot
+         * strand a running pipeline — the session is ending, the tracker dies with it, and the cursor
+         * simply stays at the last confirmed sequence, which is what makes the abandoned events
+         * re-readable on restart.
          *
          * @return the assigned dispatch sequence, or {@code -1} if no item was available
          */
@@ -825,10 +1032,8 @@ public class EventLogExporter implements AutoCloseable {
                     }
                 }
             } catch (InterruptedException e) {
-                // Neither written nor spilled (writeBatch accounts those itself), so record it as lost.
-                // finishBatch then advances the watermark over it, taking the null-result LOST path.
-                logger.warn("Interrupted during write, {} items lost for {}", batch.size(), destination);
-                recordLostItems(batch.size());
+                // The write is still in flight — the interrupt aborted our wait, not the write.
+                result = abandonInterrupted(batch.size());
                 throw e;
             } catch (RuntimeException e) {
                 // Account the lost items here; the stack trace is logged once by runConsumerLoop,
@@ -840,10 +1045,32 @@ public class EventLogExporter implements AutoCloseable {
             }
         }
 
+        /**
+         * Best-effort drain of whatever is still queued once the writer loop has stopped.
+         *
+         * <p>In the forced phase the loop is bounded by {@link #remainingDrainBudgetMs()} and each
+         * batch gets a single write attempt ({@link #writeBatchOnce}) instead of the full retry
+         * schedule. The budget is checked <em>before</em> a batch is taken off the queue: items left
+         * in the queue are accounted exactly once by {@link #discardRemainingQueue()}, whereas a batch
+         * claimed and then abandoned would have to be accounted here as well.
+         *
+         * <p>Scope of the deadline: it stops the loop from starting <em>new</em> work. A write already
+         * in flight is bounded by {@code get(budget)} only for genuinely asynchronous writers
+         * (ClickHouse, ES/OS); {@code LogstashStorage} and {@code AbstractHttpStorage} block the
+         * calling thread before returning their future, so there the storage's own socket/HTTP
+         * timeouts are the bound.
+         */
         private void drainRemaining(ArrayList<EventLogItem> batch, int portion) {
             boolean wasInterrupted = Thread.interrupted();
             boolean draining = true;
             while (draining) {
+                long budgetMs = remainingDrainBudgetMs();
+                if (budgetMs <= 0) {
+                    logger.warn("Forced-shutdown drain budget exhausted for {}; "
+                            + "{} item(s) left in the queue", destination, queue.size());
+                    break;
+                }
+
                 long seq;
                 dispatchLock.lock();
                 try {
@@ -860,14 +1087,15 @@ public class EventLogExporter implements AutoCloseable {
                 WriteResult result = null;
                 try {
                     long writeStart = System.currentTimeMillis();
-                    result = observeWrite(batch);
+                    result = budgetMs == Long.MAX_VALUE
+                            ? observeWrite(batch)
+                            : writeBatchOnce(batch, budgetMs);
                     if (result.outcome() == WriteOutcome.WRITTEN) {
                         recordWriteMetric(batch.size(), writeStart);
                     }
                 } catch (InterruptedException _) {
                     Thread.currentThread().interrupt();
-                    logger.warn("Interrupted during drain, {} items lost", batch.size());
-                    recordLostItems(batch.size());
+                    result = abandonInterrupted(batch.size());
                     interruptedNow = true;
                 } catch (RuntimeException e) {
                     // Best-effort drain during shutdown: account the items, let finishBatch
@@ -923,41 +1151,153 @@ public class EventLogExporter implements AutoCloseable {
         }
 
         private WriteResult writeBatch(List<EventLogItem> batch) throws InterruptedException {
+            List<EventLogItem> snapshot = snapshot(batch);
             try {
                 retryStrategy.execute(
-                    () -> writer.writeEventLogDataAsync(batch).get(),
+                    () -> writer.writeEventLogDataAsync(snapshot).get(),
                     () -> Thread.currentThread().isInterrupted()
                 );
                 return new WriteResult(WriteOutcome.WRITTEN, null);
             } catch (RetryExhaustedException e) {
-                Throwable cause = e.getCause();
-                SpilledToBufferException spilled = findSpilled(cause);
-                if (spilled != null) {
-                    logger.debug("Batch of {} items spilled to disk buffer for {}",
-                            batch.size(), destination);
-                    if (metrics != null && exporterName != null) {
-                        metrics.recordSpilledExport(destination, exporterName, batch.size());
-                    }
-                    // SPILLED: hold the watermark — the cursor must not advance past data that is only
-                    // on the local spill disk. The replay (or eviction) of spillFile resolves this seq.
-                    return new WriteResult(WriteOutcome.SPILLED, spilled.getSpillFile());
+                return classifyFailure(e.getCause(), batch.size(), e, maxRetryAttempts);
+            }
+        }
+
+        /**
+         * Single-attempt write for the forced-shutdown drain, bounded by {@code budgetMs}.
+         *
+         * <p>The retry layer is bypassed rather than cancelled: passing a "should cancel" supplier
+         * that is already true makes {@code ExponentialBackoffRetry} skip every attempt and throw a
+         * {@code RetryExhaustedException} with a {@code null} cause, which classifies as a plain
+         * {@code LOST} — silently, because there is nothing to account against.
+         */
+        private WriteResult writeBatchOnce(List<EventLogItem> batch, long budgetMs)
+                throws InterruptedException {
+            CompletableFuture<Void> future;
+            try {
+                future = writer.writeEventLogDataAsync(snapshot(batch));
+            } catch (RuntimeException e) {
+                return classifyFailure(ExceptionUtils.unwrapCompletion(e), batch.size(), e, 1);
+            }
+
+            try {
+                future.get(budgetMs, TimeUnit.MILLISECONDS);
+                return new WriteResult(WriteOutcome.WRITTEN, null);
+            } catch (ExecutionException e) {
+                return classifyFailure(ExceptionUtils.unwrapCompletion(e), batch.size(), e, 1);
+            } catch (TimeoutException _) {
+                return abandonInFlight(batch.size());
+            }
+        }
+
+        /**
+         * Hands over a batch whose write was interrupted mid-wait, on the same rule as
+         * {@link #abandonInFlight}: the interrupt aborted our {@code get()}, not the write, so with a
+         * {@link FallbackEventLogWriter} the decorator still owns the outcome and will spill or
+         * account the batch when the write settles. Counting it here would double-count precisely the
+         * batches the spill buffer exists to save, and confirming the watermark would let the cursor
+         * run past data that ends up only on the spill disk.
+         */
+        private WriteResult abandonInterrupted(int batchSize) {
+            if (writer instanceof FallbackEventLogWriter) {
+                warnIfInterruptedOutsideShutdown(batchSize);
+                logger.warn("Interrupted while waiting for {} items to {}; "
+                        + "the spill decorator owns their outcome", batchSize, destination);
+                return new WriteResult(WriteOutcome.ABANDONED, null);
+            }
+            logger.warn("Interrupted during write, {} items lost for {}", batchSize, destination);
+            recordLostItems(batchSize);
+            return null; // null keeps the existing LOST path in finishBatch: confirm and move on
+        }
+
+        /**
+         * Hands over a batch whose write did not settle within the forced-shutdown budget.
+         *
+         * <p>With a {@link FallbackEventLogWriter} the outcome must NOT be accounted here. Its
+         * {@code exceptionally} stage runs whenever the write finally settles — after we walked away,
+         * possibly after {@code close()} — and accounts the batch itself (spilling it, or counting the
+         * loss when the spill disk is already closed). Counting here too would rebuild, one layer up,
+         * exactly the double-accounting this class now forbids in the storages.
+         *
+         * <p>The watermark is not confirmed either: the batch's fate is unknown, so the cursor must
+         * not move past it. On restart the events are re-read (at-least-once); if the decorator did
+         * manage to spill them, the replay delivers them too and the duplicates are expected.
+         *
+         * <p>Without the decorator nobody else is watching, so the loss is accounted once here. The
+         * future is deliberately not cancelled: {@code CompletableFuture.cancel} ignores
+         * {@code mayInterruptIfRunning}, so a {@code runAsync} write would keep going and could still
+         * succeed — cancelling would only make the metric wrong in the other direction.
+         */
+        private WriteResult abandonInFlight(int batchSize) {
+            if (writer instanceof FallbackEventLogWriter) {
+                logger.warn("Forced-shutdown budget expired with {} items still in flight to {}; "
+                                + "the spill decorator owns their outcome",
+                        batchSize, destination);
+                return new WriteResult(WriteOutcome.ABANDONED, null);
+            }
+            logger.error("Forced-shutdown budget expired, {} items lost to {}", batchSize, destination);
+            recordLostItems(batchSize);
+            return new WriteResult(WriteOutcome.LOST, null);
+        }
+
+        /**
+         * Maps a failed write to its outcome and accounts it. The cause must already be unwrapped:
+         * {@code writeBatch} receives it from the retry layer, {@code writeBatchOnce} from
+         * {@code ExecutionException} → possibly {@code CompletionException} → cause, and the
+         * circuit-breaker branch below only matches on the real cause.
+         *
+         * @param cause    the unwrapped failure cause; may be null
+         * @param size     number of events in the batch
+         * @param thrown   the exception to log with the stack trace
+         * @param attempts how many writes were actually made — the retry budget for
+         *                 {@code writeBatch}, but exactly one for {@code writeBatchOnce}, which
+         *                 bypasses the retry layer entirely
+         */
+        private WriteResult classifyFailure(@Nullable Throwable cause, int size, Exception thrown,
+                                            int attempts) {
+            SpilledToBufferException spilled = findSpilled(cause);
+            if (spilled != null) {
+                logger.debug("Batch of {} items spilled to disk buffer for {}", size, destination);
+                if (metrics != null && exporterName != null) {
+                    metrics.recordSpilledExport(destination, exporterName, size);
                 }
-                if (writer instanceof FallbackEventLogWriter) {
-                    // Terminal handler: it already logged the outcome and recorded the
-                    // lost items. Do not re-count here (avoids double counting).
-                    return new WriteResult(WriteOutcome.LOST, null);
-                }
-                if (cause instanceof CircuitBreakerOpenException) {
-                    logger.warn("Circuit breaker OPEN for {}, {} items lost. "
-                                    + "Consider enabling spill buffer (onec.log.spill.enabled=true)",
-                            destination, batch.size());
-                } else {
-                    logger.error("Failed to write batch after {} attempts, {} items lost to {}",
-                            maxRetryAttempts, batch.size(), destination, e);
-                }
-                recordLostItems(batch.size());
+                // SPILLED: hold the watermark — the cursor must not advance past data that is only
+                // on the local spill disk. The replay (or eviction) of spillFile resolves this seq.
+                return new WriteResult(WriteOutcome.SPILLED, spilled.getSpillFile());
+            }
+            if (writer instanceof FallbackEventLogWriter) {
+                // Terminal handler. This branch relies on an invariant with two halves, and the
+                // decorator's handleWriteFailure is what guarantees both: every failure leaving
+                // writeEventLogDataAsync has already been (a) accounted — re-counting here would
+                // double it — and (b) logged with the batch size. So the silence below is
+                // deliberate, not an omission: the whole diagnostic for this path belongs to the
+                // decorator. An unaccounted escape there therefore surfaces as no metric and no
+                // log line at all, which is precisely how issue #37 stayed invisible.
                 return new WriteResult(WriteOutcome.LOST, null);
             }
+            if (cause instanceof CircuitBreakerOpenException) {
+                logger.warn("Circuit breaker OPEN for {}, {} items lost. "
+                                + "Consider enabling spill buffer (onec.log.spill.enabled=true)",
+                        destination, size);
+            } else {
+                logger.error("Failed to write batch after {} attempt(s), {} items lost to {}",
+                        attempts, size, destination, thrown);
+            }
+            recordLostItems(size);
+            return new WriteResult(WriteOutcome.LOST, null);
+        }
+
+        /**
+         * Immutable view of the batch handed to the writer.
+         *
+         * <p>{@code batch} is a working buffer the writer task refills each iteration, and
+         * {@link #finishBatch} clears it. A storage that keeps the reference past the call — every
+         * asynchronous one does, and {@code FallbackEventLogWriter} keeps it for the whole life of its
+         * {@code exceptionally} stage — would otherwise observe an emptied list whenever the exporter
+         * stops waiting: it would spill zero events and account zero losses for a batch of N.
+         */
+        private static List<EventLogItem> snapshot(List<EventLogItem> batch) {
+            return List.copyOf(batch);
         }
 
         private static SpilledToBufferException findSpilled(Throwable throwable) {
@@ -980,11 +1320,17 @@ public class EventLogExporter implements AutoCloseable {
          *   <li>{@code WRITTEN} or {@code LOST} (incl. exception paths where {@code result == null}) →
          *       confirm so the watermark advances. {@code LOST} must advance — the data is gone and no
          *       replay will ever confirm it; holding it would freeze the cursor forever.</li>
+         *   <li>{@code ABANDONED} → neither. The write is still in flight past the forced-shutdown
+         *       deadline, so its fate is unknown and the cursor must not move past it. This is the one
+         *       sequence that is never confirmed; see {@link #claimBatch}.</li>
          * </ul>
          */
         private void finishBatch(long seq, EventLogPosition position,
                                  ArrayList<EventLogItem> batch, @Nullable WriteResult result) {
             try {
+                if (result != null && result.outcome() == WriteOutcome.ABANDONED) {
+                    return;
+                }
                 SpillWatermarkCoordinator coordinator = spillCoordinator.get();
                 if (result != null && result.outcome() == WriteOutcome.SPILLED
                         && result.spillFile() != null && coordinator != null) {

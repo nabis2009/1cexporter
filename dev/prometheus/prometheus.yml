@@ -9,6 +9,14 @@ rule_files:
 scrape_configs:
   - job_name: "1cexporter"
     metrics_path: "/actuator/prometheus"
+    # Эндпоинт требует роли ADMIN. Пароль читается из файла, а не подставляется переменной:
+    # Prometheus не раскрывает ${VAR} в конфиге, а файл монтируется как есть.
+    basic_auth:
+      username: admin
+      password_file: /etc/prometheus/scrape_password
     scrape_interval: 5s
+    # Адрес задан литералом по той же причине: подстановки переменных здесь нет, и
+    # ${EXPORTER_HOST}/${EXPORTER_PORT} попали бы в таргет как есть (скрейп DOWN).
+    # Приложение на другом хосте/порту — правьте эту строку.
     static_configs:
-      - targets: ["${EXPORTER_HOST:-host.docker.internal}:${EXPORTER_PORT:-8080}"]
+      - targets: ["host.docker.internal:8080"]

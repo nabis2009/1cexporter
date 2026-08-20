@@ -86,6 +86,8 @@ test.txt
 onec-log-server/users.json
 storages.json
 .storages.key
+# Пароль, под которым dev-стек Prometheus скрейпит /actuator/prometheus (см. dev/compose-perf.yaml)
+dev/prometheus/scrape_password
 
 # Playwright MCP
 .playwright-mcp/

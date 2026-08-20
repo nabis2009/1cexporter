@@ -270,6 +270,27 @@ public interface StorageFactory {
 public StorageFactory loadBalancingStorageFactory(...) { ... } // переопределяйте createStorage(...)
 ```
 
+**Важно: `@Primary` не сочетается с включённым ClickHouse.** Стартерная фабрика
+`clickHouseStorageFactory` сама помечена `@Primary`, а два `@Primary`-бина одного типа роняют
+контекст (`NoUniqueBeanDefinitionException: more than one 'primary' bean found`). Это ограничение
+существует с самого начала и не снимается в 2.8.
+
+Начиная с 2.8 у стартерных фабрик есть `@Order` (ClickHouse 0, Elasticsearch 10, OpenSearch 20,
+Logstash 30, Loki 40, Alloy 50, VictoriaLogs 60, File 70), и при нескольких включённых бэкендах
+**без** `@Primary` экспорт детерминированно берёт фабрику с наименьшим порядком, а не падает.
+Порядок при этом слабее `@Primary`, а не сильнее:
+
+| Ваша фабрика | ClickHouse включён | Что выбирается |
+| :--- | :--- | :--- |
+| `@Primary` | да | **отказ старта** — выключите `onec.log.clickhouse.enabled` либо переопределите бин по имени |
+| `@Primary` | нет | ваша фабрика |
+| `@Order(-100)`, без `@Primary` | да | ClickHouse — `@Primary` сильнее `@Order` |
+| `@Order(-100)`, без `@Primary` | нет | ваша фабрика |
+| `@Bean("clickHouseStorageFactory")` | — | ваш бин **заменяет** стартерный (у того стоит `@ConditionalOnMissingBean(name = ...)`); `@Primary` при необходимости ставьте сами |
+
+Если включено больше одного бэкенда, стартер пишет WARN с перечислением кандидатов, именем
+выбранной фабрики и механизмом выбора (`@Primary` или `@Order`).
+
 ---
 
 ## Native Image / GraalVM

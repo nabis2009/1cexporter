@@ -3,3 +3,7 @@ services:
     build: .
     ports:
       - "8080:8080"
+    # Сессионная cookie помечена Secure по умолчанию и по http:// браузером не сохраняется.
+    # Если открываете UI без TLS-прокси, раскомментируйте блок ниже — иначе вход молча не работает.
+    # environment:
+    #   SERVER_SERVLET_SESSION_COOKIE_SECURE: "false"

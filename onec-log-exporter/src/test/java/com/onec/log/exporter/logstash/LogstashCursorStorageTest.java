@@ -1,6 +1,9 @@
 package com.onec.log.exporter.logstash;
 
+import com.onec.log.core.util.ObjectMapperFactory;
 import com.onec.log.model.EventLogPosition;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -22,6 +25,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class LogstashCursorStorageTest {
+
+    /** Same configuration the storage writes with — see {@link #readFromDisk(Path)}. */
+    private static final JsonMapper PROBE_MAPPER = ObjectMapperFactory.createDefault();
 
     @TempDir
     Path tempDir;
@@ -231,6 +237,190 @@ class LogstashCursorStorageTest {
 
         EventLogPosition finalPosition = storage.readPositionSync();
         assertNotNull(finalPosition, "Should have a valid position after concurrent writes");
+    }
+
+    // === monotonicity (#9) ========================================================================
+
+    /**
+     * The durable cursor must never move backwards. Callers do hand over monotonic watermarks, but
+     * the calls race: storages issue {@code savePositionAsync(p).thenRun(flush)} as two independent
+     * async stages, and the watermark persister abandons an attempt on timeout and starts the next
+     * one without waiting. A plain {@code set} let the straggler win.
+     */
+    @Test
+    void savePositionSync_olderPositionDoesNotOverwriteNewer() {
+        storage.savePositionSync(new EventLogPosition("f.lgp", 200L, 20L, 2L));
+        storage.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
+
+        EventLogPosition result = storage.readPositionSync();
+
+        assertNotNull(result);
+        assertEquals(2L, result.getId(), "a stale position must not displace a newer one");
+        assertEquals(200L, result.getEndPosition());
+    }
+
+    /**
+     * Concurrent flushers must not reorder writes. The scheduler and writer threads both used to
+     * claim the pending position outside the lock, so two of them could take P1 and P2, then acquire
+     * the write lock in the opposite order and leave P1 on disk — a rollback with no error anywhere.
+     *
+     * <p>Sampling the file while the writers run is the point: asserting only on the final state
+     * would pass even for an implementation that regresses in the middle and recovers at the end.
+     */
+    @Test
+    void concurrentFlushes_neverRegressPersistedPosition() throws Exception {
+        Path racyCursor = tempDir.resolve("racy-cursor.json");
+        int writers = 6;
+        int positionsPerWriter = 60;
+
+        try (var racy = new LogstashCursorStorage(racyCursor, NOPLogger.NOP_LOGGER, null, 1, 1L, 1)) {
+            var nextId = new java.util.concurrent.atomic.AtomicLong();
+            var regression = new AtomicReference<String>();
+            var sampling = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+            Thread sampler = new Thread(() -> {
+                long highest = Long.MIN_VALUE;
+                while (sampling.get()) {
+                    EventLogPosition onDisk = readFromDisk(racyCursor);
+                    if (onDisk != null) {
+                        if (onDisk.getId() < highest) {
+                            regression.compareAndSet(null,
+                                    "cursor regressed from id " + highest + " to " + onDisk.getId());
+                        }
+                        highest = Math.max(highest, onDisk.getId());
+                    }
+                }
+            });
+            sampler.start();
+
+            ExecutorService pool = Executors.newFixedThreadPool(writers);
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(writers);
+            for (int w = 0; w < writers; w++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < positionsPerWriter; i++) {
+                            long id = nextId.incrementAndGet();
+                            racy.savePositionSync(new EventLogPosition("f.lgp", id * 10, id, id));
+                            racy.flush();
+                        }
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertTrue(done.await(30, TimeUnit.SECONDS), "writers must finish");
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+
+            sampling.set(false);
+            sampler.join(5_000);
+
+            racy.flush();
+            assertNull(regression.get(), regression.get());
+
+            EventLogPosition finalPosition = readFromDisk(racyCursor);
+            assertNotNull(finalPosition);
+            assertEquals((long) writers * positionsPerWriter, finalPosition.getId(),
+                    "the highest position must survive");
+        }
+    }
+
+    /**
+     * A position older than what is already on disk must not be written, even when it legitimately
+     * becomes the pending value.
+     *
+     * <p>This is how a straggler used to roll the cursor back: a failed flush restored its position
+     * with {@code compareAndSet(null, position)}, which answers "is pending empty?" rather than "is
+     * this still newer than the durable cursor?". Once a newer position had already been written and
+     * the pending slot drained, the restore succeeded and the next flush regressed the file.
+     */
+    @Test
+    void staleFlushAfterNewerWriteDoesNotRegressCursor() {
+        storage.savePositionSync(new EventLogPosition("f.lgp", 200L, 20L, 2L));
+        storage.flush();
+        assertEquals(2L, readFromDisk(cursorFile).getId());
+
+        // Reaches the pending slot (it is empty), then must be rejected at write time.
+        storage.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
+        storage.flush();
+
+        assertEquals(2L, readFromDisk(cursorFile).getId(),
+                "a position older than the durable cursor must never be written");
+    }
+
+    /**
+     * A failed write must leave the position pending so a later flush can retry it — otherwise a
+     * transient disk error silently drops the cursor update.
+     *
+     * <p>The failure is injected by pointing the cursor at an existing directory, which makes
+     * {@code RandomAccessFile} throw deterministically: there is no way to hold the write lock from
+     * outside a {@code ReentrantReadWriteLock}.
+     */
+    @Test
+    void failedFlushKeepsPositionPendingForRetry() throws IOException {
+        Path unwritable = tempDir.resolve("cursor-as-directory");
+        Files.createDirectory(unwritable);
+
+        try (var failing = new LogstashCursorStorage(unwritable, NOPLogger.NOP_LOGGER, null, 1, 1L, 3600)) {
+            failing.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
+            failing.flush();
+
+            EventLogPosition pending = failing.readPositionSync();
+            assertNotNull(pending, "a failed write must not discard the position");
+            assertEquals(1L, pending.getId());
+
+            // And a newer position still wins over the restored one.
+            failing.savePositionSync(new EventLogPosition("f.lgp", 200L, 20L, 2L));
+            assertEquals(2L, failing.readPositionSync().getId());
+        }
+    }
+
+    /** Deleting the cursor means "export from scratch"; the monotonic guard must not veto that. */
+    @Test
+    void deleteResetsMonotonicGuard() {
+        storage.savePositionSync(new EventLogPosition("f.lgp", 500L, 50L, 5L));
+        storage.flush();
+        assertEquals(5L, readFromDisk(cursorFile).getId());
+
+        assertTrue(storage.delete());
+
+        storage.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
+        storage.flush();
+
+        EventLogPosition afterReset = readFromDisk(cursorFile);
+        assertNotNull(afterReset, "a fresh run must be able to write the cursor again");
+        assertEquals(1L, afterReset.getId());
+    }
+
+    /**
+     * Reads the cursor straight off disk, bypassing the in-memory pending fast path.
+     *
+     * <p>A plain read-and-parse rather than a throwaway {@link LogstashCursorStorage} on purpose:
+     * the sampler in {@link #concurrentFlushes_neverRegressPersistedPosition()} calls this in a busy
+     * loop, and building a storage per iteration would start and stop a flush-scheduler thread
+     * thousands of times over the run. On a loaded CI that cost dominates the loop and the sampler
+     * barely samples — precisely in the middle of the race the test exists to observe.
+     *
+     * <p>Writes are in-place ({@code setLength(0)} then write), so a sample can land on an empty or
+     * half-written file. That is a torn read, not a regression: return {@code null} so the sampler
+     * skips it. Sequential callers never hit it — they read after a completed {@code flush()}.
+     */
+    private static EventLogPosition readFromDisk(Path path) {
+        try {
+            byte[] content = Files.readAllBytes(path);
+            if (content.length == 0) {
+                return null;
+            }
+            var doc = PROBE_MAPPER.readValue(content, LogstashCursorStorage.CursorDocument.class);
+            return new EventLogPosition(doc.fileName(), doc.endPosition(), doc.lgfEndPosition(), doc.id());
+        } catch (IOException | JacksonException _) {
+            return null;
+        }
     }
 
     @Test

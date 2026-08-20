@@ -18,6 +18,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -239,6 +240,36 @@ class LogstashStorageTest {
         assertTrue(written.endsWith("\n"));
 
         verify(cursorStorage, never()).savePositionAsync(any(EventLogPosition.class)); // cursor is persisted by the exporter watermark, not by write
+    }
+
+    @Test
+    @DisplayName("Retry exhaustion fails the batch without accounting it as lost")
+    void retryExhaustionDoesNotRecordLostItems() {
+        // The storage must never own the outcome: the exception it throws is retriable, so
+        // FallbackEventLogWriter spills the batch and the replay delivers it. Counting here
+        // would produce a false events.lost in exactly the RPO-safe configuration.
+        settings.setMaximumRetries(0); // no reconnect/backoff — fail on the first attempt
+        storage = createTestStorageWithOutputStream(new FailingOutputStream());
+
+        ExecutionException thrown = assertThrows(ExecutionException.class,
+                () -> storage.writeEventLogDataAsync(List.of(createTestEvent(1L))).get());
+
+        assertInstanceOf(LogstashStorageException.class, thrown.getCause());
+        verify(metrics, never()).recordLostItems(anyString(), anyInt());
+        verify(metrics, never()).recordLostItems(anyString(), anyString(), anyInt());
+    }
+
+    /** Fails every write, so the send path exhausts its retries deterministically. */
+    private static final class FailingOutputStream extends OutputStream {
+        @Override
+        public void write(int b) throws IOException {
+            throw new IOException("simulated socket failure");
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            throw new IOException("simulated socket failure");
+        }
     }
 
     @Nested

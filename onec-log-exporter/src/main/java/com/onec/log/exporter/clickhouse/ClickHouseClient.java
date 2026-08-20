@@ -91,7 +91,7 @@ public class ClickHouseClient implements AutoCloseable {
         this.databaseName = extractDatabaseName(trimmedUrl);
         ensureDatabaseExists(trimmedUrl, this.databaseName);
 
-        this.poolKey = buildUrlForDatabase(trimmedUrl, this.databaseName);
+        this.poolKey = buildJdbcUrl(trimmedUrl, this.databaseName);
         this.sharedDataSource = SHARED_POOLS.compute(poolKey, (key, existing) -> {
             if (existing != null && !existing.isClosed()) {
                 existing.incrementRefCount();
@@ -125,7 +125,7 @@ public class ClickHouseClient implements AutoCloseable {
      */
     private void ensureDatabaseExists(String rawConnectionString, String targetDb) {
         validateDatabaseName(targetDb);
-        String bootstrapUrl = buildUrlForDatabase(rawConnectionString, DEFAULT_DATABASE);
+        String bootstrapUrl = buildJdbcUrl(rawConnectionString, DEFAULT_DATABASE);
 
         try (Connection conn = DriverManager.getConnection(bootstrapUrl);
              Statement stmt = conn.createStatement()) {
@@ -247,7 +247,22 @@ public class ClickHouseClient implements AutoCloseable {
      * Пересобирает URL, принудительно устанавливая имя базы в путь
      * и преобразуя все параметры в Query формат (?key=val).
      */
-    private String buildUrlForDatabase(String rawUrl, String targetDb) {
+    /**
+     * Приводит строку подключения к виду, который понимает JDBC-драйвер, и подставляет базу.
+     *
+     * <p>Конфигурация приходит в {@code ;}-форме ({@code <url>;User=…;Password=…;Database=…;}), а
+     * драйверу нужен {@code prefix+host/db?key=val}: разбор {@code ;} против {@code ?},
+     * отбрасывание дублирующего {@code Database=} и нормализация backslash-путей в
+     * {@code trust_store} живут здесь. Метод статический, потому что этой же нормализацией должен
+     * пользоваться health-индикатор, который собственный {@link ClickHouseClient} не создаёт —
+     * иначе он либо ломал бы работающие сегодня конфигурации, отдав сырую строку в
+     * {@code HikariConfig}, либо завёл бы второй пул в общем {@code SHARED_POOLS}.
+     *
+     * @param rawUrl   строка подключения в любой из поддерживаемых форм
+     * @param targetDb имя базы, которое надо подставить в путь
+     * @return JDBC-URL
+     */
+    public static String buildJdbcUrl(String rawUrl, String targetDb) {
         String cleanUrl = normalizeToJdbcFormat(rawUrl.trim());
         // normalizeToJdbcFormat guarantees a known JDBC prefix
         String prefix = Objects.requireNonNull(detectJdbcPrefix(cleanUrl));
@@ -259,7 +274,7 @@ public class ClickHouseClient implements AutoCloseable {
         return parsed.hostPart + "/" + targetDb + queryParams;
     }
 
-    private String normalizeToJdbcFormat(String url) {
+    private static String normalizeToJdbcFormat(String url) {
         if (detectJdbcPrefix(url) != null) {
             return url;
         }
@@ -278,7 +293,7 @@ public class ClickHouseClient implements AutoCloseable {
 
     private record HostAndRemainder(String hostPart, String remainder) {}
 
-    private HostAndRemainder splitHostAndRemainder(String prefix, String withoutPrefix) {
+    private static HostAndRemainder splitHostAndRemainder(String prefix, String withoutPrefix) {
         int firstSlash = withoutPrefix.indexOf('/');
         int paramSepIdx = findParameterSeparatorIndex(withoutPrefix);
 
@@ -301,7 +316,7 @@ public class ClickHouseClient implements AutoCloseable {
         return new HostAndRemainder(prefix + withoutPrefix, "");
     }
 
-    private int findParameterSeparatorIndex(String str) {
+    private static int findParameterSeparatorIndex(String str) {
         int questionIdx = str.indexOf('?');
         int semicolonIdx = str.indexOf(';');
 
@@ -310,7 +325,7 @@ public class ClickHouseClient implements AutoCloseable {
         return Math.min(questionIdx, semicolonIdx);
     }
 
-    private String extractQueryParams(String remainder) {
+    private static String extractQueryParams(String remainder) {
         StringBuilder params = new StringBuilder();
         Matcher matcher = QUERY_PARAM_PATTERN.matcher(remainder);
 
@@ -367,6 +382,23 @@ public class ClickHouseClient implements AutoCloseable {
         return databaseName;
     }
 
+    /**
+     * Effective HikariCP {@code maximumPoolSize} of the pool this client actually got.
+     *
+     * <p>Not the same as the {@code PoolSettings} passed to the constructor: pools are shared per
+     * {@code (url, database)} and the <em>first</em> client to ask creates one — later clients only
+     * bump the ref count, and their settings are ignored. Callers sizing their own concurrency
+     * against the pool must therefore read the real number, not the requested one.
+     */
+    public int getEffectiveMaxPoolSize() {
+        return sharedDataSource.getMaxPoolSize();
+    }
+
+    /** Number of {@link ClickHouseClient} instances currently sharing this pool. */
+    public int getPoolRefCount() {
+        return sharedDataSource.getRefCount();
+    }
+
     public boolean isHealthy() {
         try (Connection conn = getConnection();
              Statement stmt = conn.createStatement()) {
@@ -421,6 +453,10 @@ public class ClickHouseClient implements AutoCloseable {
 
         int getRefCount() {
             return refCount.get();
+        }
+
+        int getMaxPoolSize() {
+            return dataSource.getMaximumPoolSize();
         }
 
         boolean isClosed() {

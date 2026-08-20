@@ -262,6 +262,31 @@ class DynamicStorageFactoryTest {
         }
     }
 
+    /**
+     * {@code onec.log.file.fsync} is global while every other File knob here comes from
+     * {@code storages.json}, so this is the one path where the flag can silently fail to arrive —
+     * and it is the path the server uses for operator-defined storages. Asserting on the constructed
+     * {@code FileStorage} would not see it: the setting is consumed inside its constructor.
+     */
+    @Test
+    void fileStorageSettingsCarryGlobalFsyncFlag() {
+        DynamicStorageConfig config = new DynamicStorageConfig(
+                "file", null, null, null,
+                null, null, null, null, null, null, null, null,
+                null, null, null, System.getProperty("java.io.tmpdir"), "json", 100L, true, null, null);
+        ActiveStorageProvider provider = () -> Optional.of(config);
+        DynamicStorageFactory factory = new DynamicStorageFactory(provider, null, executor, properties);
+
+        assertThat(factory.buildFileSettings(config, "testdb", null).isFsync())
+                .as("durable by default")
+                .isTrue();
+
+        properties.getFile().setFsync(false);
+        assertThat(factory.buildFileSettings(config, "testdb", null).isFsync())
+                .as("onec.log.file.fsync=false must reach storages created from storages.json")
+                .isFalse();
+    }
+
     @Test
     void createStorageWithStorageIdUsesSpecificConfig() throws Exception {
         DynamicStorageConfig lokiConfig = new DynamicStorageConfig(

@@ -202,4 +202,76 @@ class ExporterRegistryServiceTest {
                 .build());
         assertEquals("my-custom-id", saved.getId());
     }
+
+    /**
+     * Каждый поток добавляет свой ключ подавления в одну и ту же регистрацию.
+     *
+     * <p>Дискриминирующий тест для связки {@code findById} → мутация → {@code save}: замок в сервисе
+     * защищает только запись файла, поэтому в окне между чтением и записью второй поток успевает
+     * прочитать тот же список, и его правка затирается — потерянное подавление означает, что
+     * остановленный экспортёр вернётся после рестарта.
+     */
+    @Test
+    void updateAtomically_concurrentUpdates_doNotLoseEachOther() throws Exception {
+        var service = new ExporterRegistryService(properties);
+        ExporterRegistrationDto saved = service.save(ExporterRegistrationDto.builder()
+                .type("folder")
+                .folder("/opt/1cv8/reg_1541")
+                .mask(".*")
+                .template("[IBNAME]")
+                .build());
+
+        int threads = 8;
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(threads);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(threads)) {
+            for (int i = 0; i < threads; i++) {
+                String key = "/opt/1cv8/reg_1541/db-" + i + "|ch-main";
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        service.updateAtomically(saved.getId(), current -> current.toBuilder()
+                                .suppressedKeys(java.util.stream.Stream
+                                        .concat(current.getSuppressedKeys().stream(), java.util.stream.Stream.of(key))
+                                        .toList())
+                                .build());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertTrue(done.await(30, java.util.concurrent.TimeUnit.SECONDS), "потоки не уложились в таймаут");
+        }
+
+        assertEquals(threads, service.findById(saved.getId()).orElseThrow().getSuppressedKeys().size(),
+                "часть подавлений потерялась в памяти");
+        // Диск проверяется отдельно: именно он определяет, вернётся ли экспортёр после рестарта.
+        var reloaded = new ExporterRegistryService(properties);
+        assertEquals(threads, reloaded.findById(saved.getId()).orElseThrow().getSuppressedKeys().size(),
+                "часть подавлений потерялась в exporters.json");
+    }
+
+    @Test
+    void updateAtomically_missingRegistration_returnsEmpty() {
+        var service = new ExporterRegistryService(properties);
+        assertTrue(service.updateAtomically("no-such-id", current -> current).isEmpty());
+    }
+
+    @Test
+    void updateAtomically_keepsIdEvenIfMutatorDropsIt() {
+        var service = new ExporterRegistryService(properties);
+        ExporterRegistrationDto saved = service.save(ExporterRegistrationDto.builder()
+                .type("direct").path("/path").name("DB").build());
+
+        ExporterRegistrationDto updated = service
+                .updateAtomically(saved.getId(), current -> current.toBuilder().id(null).name("Renamed").build())
+                .orElseThrow();
+
+        assertEquals(saved.getId(), updated.getId());
+        assertEquals("Renamed", updated.getName());
+        assertTrue(service.findById(saved.getId()).isPresent());
+    }
 }

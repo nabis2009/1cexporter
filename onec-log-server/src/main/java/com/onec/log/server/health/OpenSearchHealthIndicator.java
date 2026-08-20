@@ -25,8 +25,9 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
     private final OnecLogProperties properties;
 
     public OpenSearchHealthIndicator(OnecLogProperties properties) {
+        super(properties.getServer().getHealthCheckTimeoutSec(),
+                properties.getServer().getHealthRefreshIntervalSec());
         this.properties = properties;
-        initializeClient();
     }
 
     @Override
@@ -42,6 +43,9 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
                 HttpHost httpHost = HttpHost.create(node.getHost());
                 ApacheHttpClient5TransportBuilder builder = ApacheHttpClient5TransportBuilder.builder(httpHost);
                 configureAuthentication(builder, node);
+                // Явные таймауты обязательны: бюджет цикла соблюдается пропуском, а не прерыванием,
+                // поэтому зависший узел иначе заморозил бы обновление health до таймаута сокета ОС.
+                builder.setRequestConfigCallback(this::applyTimeouts);
 
                 OpenSearchTransport transport = builder.build();
                 OpenSearchClient client = new OpenSearchClient(transport);
@@ -76,6 +80,15 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
     @Override
     protected String storageName() {
         return "OpenSearch";
+    }
+
+    private org.apache.hc.client5.http.config.RequestConfig.Builder applyTimeouts(
+            org.apache.hc.client5.http.config.RequestConfig.Builder builder) {
+        long timeoutSec = properties.getServer().getHealthCheckTimeoutSec();
+        return builder
+                .setConnectTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec))
+                .setResponseTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec))
+                .setConnectionRequestTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec));
     }
 
     private List<OpenSearchNode> resolveNodes() {

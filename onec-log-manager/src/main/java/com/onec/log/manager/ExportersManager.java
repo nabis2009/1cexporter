@@ -22,6 +22,8 @@ import com.onec.log.parser.reader.ParserMetrics;
 import java.io.File;
 import java.nio.file.Paths;
 import java.time.ZoneId;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -69,16 +71,21 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     private final AtomicReference<@Nullable ParserMetrics> parserMetrics = new AtomicReference<>();
     private final AtomicReference<@Nullable ConverterMetrics> converterMetrics = new AtomicReference<>();
     private final DynamicSemaphore exporterSemaphore;
-    private final List<ClstWatcher> clstWatchers = new CopyOnWriteArrayList<>();
-    private final Map<String, ClstWatcher> taggedWatchers = new ConcurrentHashMap<>();
+    private final List<WatcherBinding> clstWatchers = new CopyOnWriteArrayList<>();
+    private final Map<String, WatcherBinding> taggedWatchers = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> runExporters = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> sessionTokens = new ConcurrentHashMap<>();
     private final Map<String, String> exporterDatabaseNames = new ConcurrentHashMap<>();
     private final Map<String, String> exporterStorageIds = new ConcurrentHashMap<>();
-    private final Map<String, Set<String>> folderStorageIdSets = new ConcurrentHashMap<>();
     private final Set<String> runningExporterKeys = ConcurrentHashMap.newKeySet();
     private final Set<String> activeStorageBindings = ConcurrentHashMap.newKeySet();
     private final Map<String, Set<String>> compositeKeyToBindings = new ConcurrentHashMap<>();
+    // Ключи, которые оператор остановил явно и которые запрещено поднимать до явного старта.
+    // Проверяются в startSingleExporter — единственной точке, через которую проходят и ревайвал, и
+    // автостарт, и обработчики состава watcher'а, поэтому подавление не нужно дублировать в каждом
+    // из них. Хранятся ровно в той форме, в которой пришли: композитный ключ гасит один экспортёр,
+    // голый путь — все экспортёры пути (см. isSuppressed).
+    private final Set<String> suppressedKeys = ConcurrentHashMap.newKeySet();
     // Per-path admission monitor. max-concurrent-exporters throttles paths that are actively
     // draining backlog, not live sessions: an exporter holds a semaphore slot only while busy and
     // releases it when it catches up to the tail, so all infobases make progress (see W-12).
@@ -206,7 +213,17 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             return;
         }
 
-        checkSettings();
+        // Guard намеренно накрывает ТОЛЬКО валидацию, до создания каких-либо ресурсов.
+        // Раньше исключение отсюда оставляло running=true, и повторный start() (а менеджер —
+        // SmartLifecycle, контейнер зовёт его сам) молча уходил в no-op по CAS. Расширять guard
+        // на всё тело нельзя: сбросив флаг после того, как подняты executor и watcher-потоки,
+        // мы дали бы следующему start() создать их второй комплект.
+        try {
+            checkSettings();
+        } catch (RuntimeException e) {
+            running.set(false);
+            throw e;
+        }
 
         this.executorService.set(Executors.newVirtualThreadPerTaskExecutor());
 
@@ -224,8 +241,9 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
 
             try {
                 ClstWatcher watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
-                wireWatcher(watcher, null);
-                clstWatchers.add(watcher);
+                WatcherBinding binding = new WatcherBinding(watcher, List.of());
+                wireWatcher(binding);
+                clstWatchers.add(binding);
             } catch (Exception e) {
                 logger.error("Failed to start watcher for folder: {}", clstFolder.getFolder(), e);
                 // closeWatcherSafely здесь не нужен: отказ wiring'а закрывает wireWatcher,
@@ -268,8 +286,8 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             Thread.currentThread().interrupt();
         }
 
-        for (ClstWatcher watcher : clstWatchers) {
-            closeWatcherSafely(watcher);
+        for (WatcherBinding binding : clstWatchers) {
+            closeWatcherSafely(binding.watcher());
         }
         clstWatchers.clear();
         taggedWatchers.clear();
@@ -277,7 +295,6 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         sessionTokens.clear();
         exporterDatabaseNames.clear();
         exporterStorageIds.clear();
-        folderStorageIdSets.clear();
         runningExporterKeys.clear();
         activeStorageBindings.clear();
         compositeKeyToBindings.clear();
@@ -291,6 +308,25 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
 
     public int getActiveExportersCount() {
         return runExporters.size();
+    }
+
+    /**
+     * Каталоги кластеров, наблюдение за которыми потеряно окончательно.
+     *
+     * <p>Экспортёры при этом продолжают работать — перестаёт подхватываться только добавление и
+     * удаление информационных баз в {@code 1CV8Clst.lst}. Предназначено для health-детали:
+     * менять статус на DOWN по этому признаку нельзя, {@code /actuator/health} опрашивается
+     * анонимным Docker HEALTHCHECK, и транзиентный сбой WatchService начал бы перезапускать
+     * контейнер.
+     *
+     * @return пути каталогов с мёртвым watcher'ом; пустой список, если всё в порядке
+     */
+    public List<String> getDeadWatcherFolders() {
+        return clstWatchers.stream()
+                .map(WatcherBinding::watcher)
+                .filter(ClstWatcher::isWatcherDead)
+                .map(ClstWatcher::getFolder)
+                .toList();
     }
 
     public int getRunningExportersCount() {
@@ -351,31 +387,22 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
 
         watcherLock.lock();
         try {
-            Set<ClstWatcher> excludedWatchers = excludedTags.stream()
+            Set<WatcherBinding> excludedBindings = excludedTags.stream()
                     .map(taggedWatchers::get)
                     .filter(Objects::nonNull)
                     .collect(Collectors.toSet());
 
             int revived = 0;
-            for (ClstWatcher watcher : clstWatchers) {
-                if (excludedWatchers.contains(watcher)) {
+            for (WatcherBinding binding : clstWatchers) {
+                if (excludedBindings.contains(binding)) {
                     continue;
                 }
 
-                for (var entry : watcher.getInfoBases().entrySet()) {
-                    String path = entry.getKey();
+                List<String> storageIds = binding.storageIdsOrNull();
+                for (var entry : binding.watcher().getInfoBases().entrySet()) {
                     ClstWatcher.InfoBase infoBase = entry.getValue();
-
-                    Set<String> storageIds = folderStorageIdSets.entrySet().stream()
-                            .filter(e -> path.startsWith(e.getKey()))
-                            .map(Map.Entry::getValue)
-                            .findFirst()
-                            .orElse(null);
-
-                    List<String> storageIdList = (storageIds != null && !storageIds.isEmpty())
-                            ? List.copyOf(storageIds) : null;
-
-                    revived += startExporter(path, infoBase.name(), infoBase.dataBaseName(), storageIdList);
+                    revived += startExporter(entry.getKey(), infoBase.name(),
+                            infoBase.dataBaseName(), storageIds);
                 }
             }
             return revived;
@@ -485,20 +512,15 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             throw new ConfigurationException("Cluster folder does not exist: " + clstFolder.getFolder());
         }
 
-        if (storageIds != null && !storageIds.isEmpty()) {
-            folderStorageIdSets
-                    .computeIfAbsent(clstFolder.getFolder(), _ -> ConcurrentHashMap.newKeySet())
-                    .addAll(storageIds);
-        }
-
         int started;
         watcherLock.lock();
         try {
             ClstWatcher watcher = new ClstWatcher(clstFolder.getFolder(), clstFolder.getTemplates());
-            started = wireWatcher(watcher, storageIds);
-            clstWatchers.add(watcher);
+            WatcherBinding binding = new WatcherBinding(watcher, storageIds);
+            started = wireWatcher(binding);
+            clstWatchers.add(binding);
             if (tag != null) {
-                taggedWatchers.put(tag, watcher);
+                taggedWatchers.put(tag, binding);
             }
         } catch (ConfigurationException e) {
             // Остаётся только ради типа: не заворачивать своё исключение в своё.
@@ -528,19 +550,27 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
      * {@code OnecLogException} наследует {@code RuntimeException}. На этом держится
      * вся конструкция — checked-исключений тело метода не бросает.
      *
-     * @param storageIds идентификаторы хранилищ или {@code null} для конфигурации по умолчанию
+     * <p>Обработчики состава подписываются лямбдами, захватывающими {@code binding}, а не
+     * method reference'ами: иначе они теряют идентичность watcher'а и вынуждены угадывать
+     * его storageIds по префиксу пути.
+     *
+     * @param binding watcher вместе с идентификаторами хранилищ его инфобаз
      * @return количество запущенных экспортёров
      */
-    private int wireWatcher(ClstWatcher watcher, @Nullable List<String> storageIds) {
+    private int wireWatcher(WatcherBinding binding) {
+        ClstWatcher watcher = binding.watcher();
         try {
             int started = 0;
+            List<String> storageIds = binding.storageIdsOrNull();
             for (var entry : watcher.getInfoBases().entrySet()) {
                 ClstWatcher.InfoBase infoBase = entry.getValue();
                 started += startExporter(entry.getKey(), infoBase.name(),
                         infoBase.dataBaseName(), storageIds);
             }
-            watcher.addInfoBaseAddedListener(this::onInfoBaseAdded);
-            watcher.addInfoBaseDeletedListener(this::onInfoBaseDeleted);
+            watcher.addInfoBaseAddedListener((path, name, dataBaseName) ->
+                    onInfoBaseAdded(path, name, dataBaseName, binding));
+            watcher.addInfoBaseDeletedListener((path, name, dataBaseName) ->
+                    onInfoBaseDeleted(path, name, binding));
             return started;
         } catch (RuntimeException e) {
             closeWatcherSafely(watcher);
@@ -549,10 +579,92 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     }
 
     /**
+     * Возвращает ключи экспортёров, которые заводит эта привязка: декартово произведение
+     * путей инфобаз watcher'а на его идентификаторы хранилищ.
+     *
+     * @param binding привязка
+     * @return множество композитных ключей
+     */
+    private Set<String> exporterKeysOf(WatcherBinding binding) {
+        return exporterKeysFor(binding.watcher().getInfoBases().keySet(), binding.storageIds());
+    }
+
+    /**
+     * Строит ключи экспортёров для заданных путей и идентификаторов хранилищ.
+     *
+     * <p>Пустой набор нормализуется в один экспортёр с {@code storageId = null} — ровно так же,
+     * как это делает {@link #startExporter(String, String, String, List)}. Без этой нормализации
+     * критерий «покрыто другими» разошёлся бы с реально заведёнными ключами, и два безымянных
+     * watcher'а на одной папке перестали бы видеть экспортёры друг друга.
+     *
+     * @param paths      пути инфобаз
+     * @param storageIds идентификаторы хранилищ; пустой набор — конфигурация по умолчанию
+     * @return множество композитных ключей
+     */
+    private Set<String> exporterKeysFor(Collection<String> paths, List<String> storageIds) {
+        Set<String> keys = new HashSet<>();
+        for (String path : paths) {
+            if (storageIds.isEmpty()) {
+                keys.add(new ExporterKey(path, null).toKey());
+            } else {
+                for (String storageId : storageIds) {
+                    keys.add(new ExporterKey(path, storageId).toKey());
+                }
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * Возвращает ключи экспортёров, которые обслуживают все привязки, кроме указанной.
+     *
+     * <p>Сравнение по паре {@code (path, storageId)}, а не по одному пути: две привязки на одну
+     * папку с разными хранилищами заводят разные экспортёры, и удаление одной не должно гасить
+     * экспортёр другой. Обратное тоже верно — при совпадающих storageId экспортёр физически один
+     * и делится между привязками, поэтому гасить его, пока жива вторая, нельзя.
+     *
+     * @param excluded привязка, которую надо исключить из подсчёта
+     * @return множество композитных ключей, покрытых остальными привязками
+     */
+    private Set<String> keysCoveredByOthers(WatcherBinding excluded) {
+        Set<String> covered = new HashSet<>();
+        for (WatcherBinding other : clstWatchers) {
+            if (other == excluded) {
+                continue;
+            }
+            covered.addAll(exporterKeysOf(other));
+        }
+        return covered;
+    }
+
+    /**
+     * Останавливает экспортёры по ключам, не покрытым остальными привязками.
+     *
+     * @param keys     ключи-кандидаты на остановку
+     * @param excluded привязка, от имени которой идёт остановка
+     * @return количество фактически остановленных экспортёров
+     */
+    private int stopKeysNotCoveredByOthers(Set<String> keys, WatcherBinding excluded) {
+        Set<String> keysToStop = new HashSet<>(keys);
+        keysToStop.removeAll(keysCoveredByOthers(excluded));
+        keysToStop.retainAll(runExporters.keySet());
+
+        int stopped = 0;
+        for (String key : keysToStop) {
+            if (stopSingleExporter(key)) {
+                stopped++;
+            }
+        }
+        return stopped;
+    }
+
+    /**
      * Removes a previously tagged cluster folder watcher and stops its unique exporters.
      *
-     * <p>Only stops exporters for info base paths not covered by any remaining watcher,
-     * so overlapping watchers are handled correctly.
+     * <p>Останавливает только те экспортёры, которые не обслуживаются оставшимися привязками.
+     * Критерий — пара {@code (path, storageId)}, а не один путь: две привязки на одну папку с
+     * разными хранилищами заводят разные экспортёры, и удаление одной не должно гасить экспортёр
+     * другой.
      *
      * @param tag the tag used when the watcher was added
      * @return number of exporters stopped
@@ -560,34 +672,26 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
     public int removeClstFolder(String tag) {
         watcherLock.lock();
         try {
-            ClstWatcher watcher = taggedWatchers.remove(tag);
-            if (watcher == null) {
+            WatcherBinding binding = taggedWatchers.remove(tag);
+            if (binding == null) {
                 return 0;
             }
 
-            clstWatchers.remove(watcher);
+            clstWatchers.remove(binding);
 
-            Set<String> watcherPaths = watcher.getInfoBases().keySet();
+            // Закрываем watcher ДО остановки: close() интерраптит и джойнит его поток, а обработчики
+            // состава синхронны на этом потоке — после успешного join ни один из них не выполняется
+            // и не начнётся, поэтому свип не может разойтись с поздним onInfoBaseAdded. Читать
+            // getInfoBases() после close() безопасно: это снапшот из AtomicReference, и обновляется он
+            // ДО нотификации обработчиков, то есть финальный снапшот — надмножество всего, что мог
+            // поднять поздний обработчик. Прерывание, которое close() может выставить на прерванном
+            // join, свипу не мешает: stopSingleExporter ничего не блокирует.
+            closeWatcherSafely(binding.watcher());
 
-            Set<String> coveredByOthers = clstWatchers.stream()
-                    .flatMap(w -> w.getInfoBases().keySet().stream())
-                    .collect(Collectors.toSet());
+            int stopped = stopKeysNotCoveredByOthers(exporterKeysOf(binding), binding);
 
-            int stopped = 0;
-            for (String path : watcherPaths) {
-                if (coveredByOthers.contains(path)) {
-                    continue;
-                }
-                List<String> keysToStop = runExporters.keySet().stream()
-                        .filter(key -> ExporterKey.path(key).equals(path))
-                        .toList();
-                keysToStop.forEach(this::stopSingleExporter);
-                stopped += keysToStop.size();
-            }
-
-            closeWatcherSafely(watcher);
             logger.info("Removed tagged watcher '{}' for folder {}, stopped {} exporters",
-                    tag, watcher.getFolder(), stopped);
+                    tag, binding.watcher().getFolder(), stopped);
             return stopped;
         } finally {
             watcherLock.unlock();
@@ -642,21 +746,176 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
      * <p>If the key is a composite key (contains separator), stops only that specific exporter.
      * If the key is a plain path (no separator), stops ALL exporters for that path (backward compat).
      *
+     * <p><b>Почему под {@code watcherLock}.</b> Останавливаем мы то, что лежит в
+     * {@code runExporters}, а кладёт туда {@link #startSingleExporter} — уже после того, как прошёл
+     * проверку {@link #isSuppressed(String)}. Без общего замка тик ревайвала успевал бы проскочить
+     * проверку до того, как оператор поставит подавление, и положить ключ в {@code runExporters}
+     * уже после того, как остановка по нему прошлась: экспортёр оставался бы работать при
+     * выставленном подавлении, потому что подавление запрещает старт, а не работу.
+     * {@link #reviveExporters(Set)} держит этот же замок на всём цикле, поэтому теперь два сценария
+     * строго упорядочены — либо остановка видит поднятый ключ, либо старт видит подавление.
+     *
+     * <p>Замок не покрывает {@link #addDirectExporter(String, String, List)}: он поднимает экспортёр
+     * без watcher'а и вне этого замка. Гонка там — это конкурентные {@code /start} и {@code /stop}
+     * по одному ключу от двух операторов, где расходится само намерение, а не состояние; вдобавок
+     * {@code /start} снимает подавление явно, то есть это осознанная отмена остановки, а не потеря.
+     *
      * @param exporterKey the exporter key (composite key or plain path) to stop
      * @return true if at least one exporter was found and stopped
      */
     public boolean stopExporterByKey(String exporterKey) {
-        if (ExporterKey.isComposite(exporterKey)) {
-            return stopSingleExporter(exporterKey);
+        watcherLock.lock();
+        try {
+            if (ExporterKey.isComposite(exporterKey)) {
+                return stopSingleExporter(exporterKey);
+            }
+            List<String> keysToStop = runExporters.keySet().stream()
+                    .filter(key -> ExporterKey.path(key).equals(exporterKey))
+                    .toList();
+            if (keysToStop.isEmpty()) {
+                return false;
+            }
+            keysToStop.forEach(this::stopSingleExporter);
+            return true;
+        } finally {
+            watcherLock.unlock();
         }
-        List<String> keysToStop = runExporters.keySet().stream()
-                .filter(key -> ExporterKey.path(key).equals(exporterKey))
-                .toList();
-        if (keysToStop.isEmpty()) {
+    }
+
+    /**
+     * Запрещает поднимать экспортёр по этому ключу, пока подавление не снято.
+     *
+     * <p>Останавливать сам экспортёр этот метод не обязан — это делает
+     * {@link #stopExporterByKey(String)}. Разделение намеренное: остановка нужна и там, где
+     * подавление вредно (пересоздание экспортёра при обновлении регистрации), поэтому подавляет
+     * только тот, кто действительно хочет, чтобы ключ остался лежать.
+     *
+     * <p>Форма ключа сохраняется как есть и определяет область действия — см.
+     * {@link #stopExporterByKey(String)}: композитный ключ подавляет один экспортёр, голый путь —
+     * все экспортёры этого пути, включая те storageId, которые добавят позже. Разворачивать путь в
+     * набор композитных ключей нельзя: новый storageId оказался бы неподавленным, а оператор,
+     * останавливая путь целиком, хотел ровно обратного.
+     *
+     * <p><b>Порядок вызовов важен.</b> Тот, кто хочет и остановить, и не пустить обратно, обязан
+     * звать {@code suppressExporter} <i>перед</i> {@link #stopExporterByKey(String)}. В обратном
+     * порядке между ними успевает отработать тик ревайвала, и экспортёр поднимется обратно ещё до
+     * того, как подавление будет выставлено. Пара в правильном порядке отрабатывает атомарно
+     * относительно ревайвала — за это отвечает {@code watcherLock} в
+     * {@link #stopExporterByKey(String)}.
+     *
+     * <p>Подавление живёт в памяти. За то, чтобы оно пережило рестарт, отвечает вызывающий
+     * (сервер хранит его в регистрации и применяет при автостарте).
+     *
+     * @param key композитный ключ или путь инфобазы
+     */
+    public void suppressExporter(String key) {
+        Objects.requireNonNull(key, "key must not be null");
+        if (suppressedKeys.add(key)) {
+            logger.info("Exporter start suppressed for key: {}", key);
+        }
+    }
+
+    /**
+     * Снимает подавление, установленное {@link #suppressExporter(String)}.
+     *
+     * <p>Голый путь снимает подавление и с самого пути, и со всех его композитных ключей: оператор,
+     * запускающий путь целиком, не должен разбираться, какие из его экспортёров гасились по
+     * отдельности. Обратная операция несимметрична: композитный ключ снимает только себя и не
+     * распечатывает подавленный путь — частичное снятие никто не запрашивал.
+     *
+     * @param key композитный ключ или путь инфобазы
+     * @return {@code true}, если хотя бы одно подавление было снято
+     */
+    public boolean resumeExporter(String key) {
+        Objects.requireNonNull(key, "key must not be null");
+        boolean removed = ExporterKey.isComposite(key)
+                ? suppressedKeys.remove(key)
+                : suppressedKeys.removeIf(suppressed -> ExporterKey.path(suppressed).equals(key));
+        if (removed) {
+            logger.info("Exporter start suppression lifted for key: {}", key);
+        }
+        return removed;
+    }
+
+    /**
+     * Возвращает снимок подавленных ключей в том виде, в котором они были заданы.
+     *
+     * @return неизменяемое множество ключей
+     */
+    public Set<String> getSuppressedKeys() {
+        return Set.copyOf(suppressedKeys);
+    }
+
+    /**
+     * Проверяет, запрещён ли старт экспортёра с этим композитным ключом.
+     *
+     * <p>Матчинг двухуровневый — по самому ключу и по его пути. Проверять только композитную форму
+     * недостаточно: {@link #stopExporterByKey(String)} принимает и голый путь, и в этом случае
+     * подавление хранится путём, а {@code startSingleExporter} строит ключ всегда композитным.
+     *
+     * @param compositeKey ключ вида {@code path} или {@code path|storageId}
+     * @return {@code true}, если старт подавлен
+     */
+    boolean isSuppressed(String compositeKey) {
+        if (suppressedKeys.isEmpty()) {
             return false;
         }
-        keysToStop.forEach(this::stopSingleExporter);
-        return true;
+        return suppressedKeys.contains(compositeKey)
+                || suppressedKeys.contains(ExporterKey.path(compositeKey));
+    }
+
+    /**
+     * Снимает подавление и поднимает экспортёры ровно по этому ключу, ничего вокруг не трогая.
+     *
+     * <p>Существует потому, что «перезапустить регистрацию» и «запустить один остановленный
+     * экспортёр» — разные операции. Путь через {@link #addClstFolder(ClstFolder, List, String)}
+     * первым делом делает {@link #removeClstFolder(String)}, то есть сносит watcher целиком: все
+     * соседние инфобазы той же папки получили бы остановку экспортёров, закрытие writer'ов и
+     * повторное чтение от курсора. Здесь же поднимается только пара {@code (path, storageId)}.
+     *
+     * <p>Обслуживает только инфобазы, известные существующим watcher'ам. Для прямых экспортёров
+     * watcher'а нет — их поднимает {@link #addDirectExporter(String, String, List)} после
+     * {@link #resumeExporter(String)}; здесь их искать негде и незачем.
+     *
+     * @param key композитный ключ или путь инфобазы
+     * @return количество поднятых экспортёров
+     */
+    public int startExporterByKey(String key) {
+        Objects.requireNonNull(key, "key must not be null");
+        resumeExporter(key);
+        if (!running.get()) {
+            return 0;
+        }
+
+        watcherLock.lock();
+        try {
+            int started = 0;
+            for (WatcherBinding binding : clstWatchers) {
+                started += startKeyFromBinding(key, binding);
+            }
+            return started;
+        } finally {
+            watcherLock.unlock();
+        }
+    }
+
+    /** Поднимает экспортёры этого ключа в рамках одной привязки; 0, если она его не обслуживает. */
+    private int startKeyFromBinding(String key, WatcherBinding binding) {
+        String path = ExporterKey.path(key);
+        ClstWatcher.InfoBase infoBase = binding.watcher().getInfoBases().get(path);
+        if (infoBase == null) {
+            return 0;
+        }
+
+        List<String> storageIds = binding.storageIdsOrNull();
+        if (ExporterKey.isComposite(key)) {
+            String storageId = ExporterKey.storageId(key);
+            if (storageIds == null || !storageIds.contains(storageId)) {
+                return 0;
+            }
+            storageIds = List.of(storageId);
+        }
+        return startExporter(path, infoBase.name(), infoBase.dataBaseName(), storageIds);
     }
 
     private boolean stopSingleExporter(String compositeKey) {
@@ -690,27 +949,77 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         }
     }
 
-    private void onInfoBaseAdded(String path, String name, String dataBaseName) {
-        Set<String> storageIds = folderStorageIdSets.entrySet().stream()
-                .filter(e -> path.startsWith(e.getKey()))
-                .map(Map.Entry::getValue)
-                .findFirst()
-                .orElse(null);
-        if (storageIds != null && !storageIds.isEmpty()) {
-            startExporter(path, name, dataBaseName, List.copyOf(storageIds));
-        } else {
-            startExporter(path, name, dataBaseName);
+    /**
+     * Возвращает привязку по тегу.
+     *
+     * @apiNote Только для тестов: даёт им вызвать обработчики состава напрямую с реальной привязкой.
+     * Срабатывание обработчиков от изменения {@code 1CV8Clst.lst} покрыто в {@code ClstWatcherTest},
+     * поэтому здесь незачем гонять WatchService ради проверки логики остановки.
+     */
+    @Nullable WatcherBinding taggedBindingForTest(String tag) {
+        return taggedWatchers.get(tag);
+    }
+
+    /**
+     * Проверяет, что привязка всё ещё обслуживается менеджером.
+     *
+     * <p>Событие состава может прийти уже после {@link #removeClstFolder(String)}: закрытие watcher'а
+     * джойнит его поток с таймаутом, и если таймаут вышел, поток жив и продолжает нотифицировать.
+     * Такое событие протухшее — привязки в {@link #clstWatchers} больше нет, и поднятый по нему
+     * экспортёр никто не остановит до {@code stop()}.
+     *
+     * <p>Сравнение вырождается в идентичность: {@code equals} записи покомпонентный, а
+     * {@link ClstWatcher} собственного {@code equals} не имеет — на этом же держится
+     * {@code clstWatchers.remove(binding)} в {@link #removeClstFolder(String)}.
+     */
+    private boolean isActive(WatcherBinding binding) {
+        return clstWatchers.contains(binding);
+    }
+
+    void onInfoBaseAdded(String path, String name, String dataBaseName, WatcherBinding binding) {
+        if (!isActive(binding)) {
+            logger.debug("Ignoring info base added event for {}: watcher binding is no longer active", path);
+            return;
+        }
+
+        startExporter(path, name, dataBaseName, binding.storageIdsOrNull());
+
+        // Привязку могли снять, пока мы стартовали: проверка выше и удаление из clstWatchers не
+        // атомарны. Тогда свип в removeClstFolder этот экспортёр уже не увидел — снимаем сами.
+        if (!isActive(binding)) {
+            int stopped = stopKeysNotCoveredByOthers(
+                    exporterKeysFor(List.of(path), binding.storageIds()), binding);
+            if (stopped > 0) {
+                logger.info("Stopped {} exporter(s) for \"{}\": watcher binding was removed during start",
+                        stopped, name);
+            }
         }
     }
 
-    private void onInfoBaseDeleted(String path, String name, String dataBaseName) {
-        List<String> keysToStop = runExporters.keySet().stream()
-                .filter(key -> ExporterKey.path(key).equals(path))
-                .toList();
-        keysToStop.forEach(key -> {
-            stopSingleExporter(key);
+    /**
+     * Останавливает экспортёры исчезнувшей инфобазы — но только те, которые не обслуживаются
+     * другими привязками.
+     *
+     * <p>Критерий тот же, что в {@link #removeClstFolder(String)}: пара {@code (path, storageId)}.
+     * «Останавливать свои ключи» здесь недостаточно — две привязки на одну папку с одинаковым
+     * storageId дают один и тот же ключ, и он «свой» для обеих; погасив его по исчезновению
+     * инфобазы у одной, мы оборвём экспорт, который вторая по-прежнему обслуживает.
+     *
+     * <p>Протухшее событие (см. {@link #isActive}) игнорируем: ключи снятой привязки уже подметены
+     * в {@link #removeClstFolder(String)}, а всё, что осталось работать на этой паре, заведено
+     * кем-то другим — например {@link #addDirectExporter(String, String, String)}.
+     */
+    void onInfoBaseDeleted(String path, String name, WatcherBinding binding) {
+        if (!isActive(binding)) {
+            logger.debug("Ignoring info base deleted event for {}: watcher binding is no longer active", path);
+            return;
+        }
+
+        int stopped = stopKeysNotCoveredByOthers(
+                exporterKeysFor(List.of(path), binding.storageIds()), binding);
+        if (stopped > 0) {
             logger.info("Event log exporter for \"{}\" is stopped", name);
-        });
+        }
     }
 
     int startExporter(String path, String name, String dataBaseName) {
@@ -751,6 +1060,24 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
                                          @Nullable String storageId, File logFolder) {
         String compositeKey = new ExporterKey(path, storageId).toKey();
 
+        // Подавление проверяется здесь, потому что это единственная точка, через которую проходят
+        // все пути подъёма: ревайвал, автостарт, обработчики состава watcher'а и прямое добавление.
+        // Проверка в каждом из них по отдельности разъехалась бы при добавлении следующего.
+        if (isSuppressed(compositeKey)) {
+            logger.debug("Not starting exporter {}: explicitly stopped by an operator", compositeKey);
+            return false;
+        }
+
+        // Идемпотентность проверяем ДО acquireBinding. Иначе ревайв (ExporterRevivalScheduler зовёт
+        // reviveExporters раз в минуту и безусловно прогоняет startExporter по всем инфобазам,
+        // включая уже работающие) упирается в занятый самим же экспортёром ключ storageId:dataBaseName
+        // и пишет WARN о конфликте на каждый живой экспортёр. Результат тот же, что дал бы putIfAbsent
+        // ниже, — false и нетронутое состояние; настоящие конфликты (другой compositeKey на ту же
+        // пару storage+БД) по-прежнему предупреждаются.
+        if (runExporters.containsKey(compositeKey)) {
+            return false;
+        }
+
         String bindingKey = acquireBinding(storageId, dataBaseName);
         if (bindingKey == null) {
             return false;
@@ -778,7 +1105,18 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
             if (!bindingKey.isEmpty()) {
                 compositeKeyToBindings.put(compositeKey, Set.of(bindingKey));
             }
-            es.submit(() -> runExporterLoop(compositeKey, dataBaseName, logFolder, cancellationToken, storageId));
+            // Future намеренно не сохраняется — ждать завершения экспортёра здесь некому, — но и
+            // молча его терять нельзя: без catch любой отказ на бутстрапе (registerPath, MDC,
+            // создание сессии) исчезает внутри Future, и экспортёр просто «не работает» без следа
+            // в логе. Ошибки самой сессии сюда не доходят, их разбирает runSessionWithErrorHandling.
+            es.submit(() -> {
+                try {
+                    runExporterLoop(compositeKey, dataBaseName, logFolder, cancellationToken, storageId);
+                } catch (Exception e) {
+                    logger.error("Exporter task for {} terminated unexpectedly", compositeKey, e);
+                    recordExporterError();
+                }
+            });
             logger.info("Event log exporter for \"{}\" to \"{}\" is started (storageId: {})", name, dataBaseName, storageId);
             recordExporterStarted();
             return true;
@@ -1246,6 +1584,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable {
         settings.setLoadArchive(configuration.isLoadArchive());
         settings.setPortion(configuration.getPortion());
         settings.setReadingTimeout(configuration.getReadingTimeout());
+        settings.setRotationDrainTimeoutMs(configuration.getRotationDrainTimeoutMs());
         settings.setTimeZone(ZoneId.of(configuration.getTimeZone() == null || configuration.getTimeZone().isEmpty()
                 ? ZoneId.systemDefault().getId() : configuration.getTimeZone()));
         settings.setWritingMaxDop(configuration.getWritingMaxDop());

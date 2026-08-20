@@ -37,4 +37,22 @@ public class OnecLogQueryProperties {
 
     @Min(value = 0, message = "maxExportRecords must be non-negative (0 = unlimited)")
     private int maxExportRecords = 1_000_000;
+
+    /**
+     * Максимальное смещение {@code page * size} для {@code GET /api/events}.
+     *
+     * <p>Ограничивает deep pagination: смещение в миллиарды записей превращает один GET в очень
+     * дорогой запрос к хранилищу, повторяемый сколько угодно раз, и доступно любому пользователю с
+     * ролью {@code USER}.
+     *
+     * <p>Значения «0 = без ограничения» здесь намеренно нет, в отличие от {@code maxExportRecords}:
+     * с ним проверка исчезала бы, а сужение {@code long} → {@code int} снова давало бы
+     * отрицательное смещение. Поэтому {@code @Min(1)} — проверка срабатывает всегда и по построению
+     * держит произведение в границах {@code int}.
+     *
+     * <p>Экспорта ({@code GET /api/events/export}) не касается: там смещение растёт шагами и
+     * ограничено {@code maxExportRecords}.
+     */
+    @Min(value = 1, message = "maxSearchOffset must be at least 1")
+    private int maxSearchOffset = 100_000;
 }

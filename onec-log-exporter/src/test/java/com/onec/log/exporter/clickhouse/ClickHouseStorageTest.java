@@ -536,4 +536,84 @@ class ClickHouseStorageTest {
             }
         }
     }
+
+    /**
+     * Write concurrency must never exceed what the pool can serve (#10).
+     *
+     * <p>The semaphore is per storage instance, the HikariCP pool is shared per
+     * {@code (url, database)} and created by whoever connects first. Letting more writers through
+     * than there are connections does not add throughput — it turns the excess into
+     * {@code getConnection()} waits of up to {@code poolConnectionTimeoutMs} (30 s), which arrive as
+     * {@code SQLException} and are counted by the circuit breaker as backend failures. A healthy
+     * ClickHouse can be declared down that way.
+     */
+    @Nested
+    @DisplayName("Write concurrency vs connection pool")
+    @ExtendWith(MockitoExtension.class)
+    class ConcurrencyClamping {
+
+        @Mock
+        private ClickHouseClient client;
+
+        @Mock
+        private Logger logger;
+
+        @Test
+        @DisplayName("clamps to poolMaxSize - 1, keeping one connection for the cursor")
+        void clampsConfiguredConcurrencyToPoolSize() {
+            when(client.getEffectiveMaxPoolSize()).thenReturn(10);
+            when(client.getPoolRefCount()).thenReturn(1);
+
+            // The shipped defaults: maxConcurrentWrites=20 against poolMaxSize=10.
+            assertEquals(9, ClickHouseStorage.clampToPool(20, client, logger));
+            verify(logger).warn(anyString(), eq(20), eq(9), eq(10), eq(1));
+        }
+
+        @Test
+        @DisplayName("leaves a configuration that already fits alone")
+        void doesNotClampWhenWithinPool() {
+            when(client.getEffectiveMaxPoolSize()).thenReturn(10);
+            when(client.getPoolRefCount()).thenReturn(1);
+
+            assertEquals(5, ClickHouseStorage.clampToPool(5, client, logger));
+            verify(logger, never()).warn(anyString(), any(), any(), any(), any());
+        }
+
+        @Test
+        @DisplayName("never drops below one permit even with a single-connection pool")
+        void clampsToAtLeastOne() {
+            when(client.getEffectiveMaxPoolSize()).thenReturn(1);
+            when(client.getPoolRefCount()).thenReturn(1);
+
+            assertEquals(1, ClickHouseStorage.clampToPool(20, client, logger));
+        }
+
+        /**
+         * The per-instance reserve cannot cover several storages sharing one pool — each sees only
+         * its own concurrency. That case is reported rather than capped, and the ref count has to be
+         * in the message: without it the operator has no way to tell why writers queue on a
+         * configuration that looks correct in isolation.
+         */
+        @Test
+        @DisplayName("warns when several storages share the pool, without capping")
+        void warnsWhenPoolIsSharedBySeveralStorages() {
+            when(client.getEffectiveMaxPoolSize()).thenReturn(10);
+            when(client.getPoolRefCount()).thenReturn(3);
+            when(client.getDatabaseName()).thenReturn("infobase");
+
+            assertEquals(5, ClickHouseStorage.clampToPool(5, client, logger),
+                    "a shared pool is a warning, not a cap: this instance's own limit is legitimate");
+            verify(logger).warn(anyString(), eq(3), eq("infobase"), eq(10), eq(5), eq(15));
+        }
+
+        @Test
+        @DisplayName("stays quiet when the shared pool is big enough for everyone")
+        void doesNotWarnWhenSharedPoolFitsAllStorages() {
+            when(client.getEffectiveMaxPoolSize()).thenReturn(20);
+            when(client.getPoolRefCount()).thenReturn(2);
+
+            assertEquals(5, ClickHouseStorage.clampToPool(5, client, logger));
+            verify(logger, never()).warn(anyString(), any(), any(), any(), any(), any());
+        }
+    }
 }

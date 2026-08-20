@@ -276,7 +276,7 @@ class LokiStorageTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void shouldRecordLostItemsAndFailAfterMaxRetries() {
+    void shouldFailAfterMaxRetriesWithoutRecordingLostItems() {
         when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("Connection failed")));
 
@@ -289,7 +289,8 @@ class LokiStorageTest {
         assertInstanceOf(LokiStorageException.class, ex.getCause());
         assertTrue(ex.getCause().getMessage().contains("Failed to send payload"));
 
-        verify(metrics).recordLostItems("loki", 1);
+        verify(metrics, never()).recordLostItems(anyString(), anyInt());
+        verify(metrics, never()).recordLostItems(anyString(), anyString(), anyInt());
         verify(cursorStorage, never()).savePositionAsync(any(EventLogPosition.class));
     }
 
@@ -395,7 +396,8 @@ class LokiStorageTest {
                     () -> storage.writeEventLogDataAsync(items).get());
 
             assertInstanceOf(LokiStorageException.class, ex.getCause());
-            verify(metrics).recordLostItems("loki", 1);
+            verify(metrics, never()).recordLostItems(anyString(), anyInt());
+            verify(metrics, never()).recordLostItems(anyString(), anyString(), anyInt());
         }
 
         @Test

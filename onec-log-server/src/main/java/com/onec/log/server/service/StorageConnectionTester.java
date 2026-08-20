@@ -16,6 +16,7 @@ import com.onec.log.exporter.util.HttpClientFactory;
 import com.onec.log.exporter.victorialogs.VictoriaLogsAuthUtils;
 import com.onec.log.exporter.victorialogs.VictoriaLogsNode;
 import com.onec.log.server.dto.StorageDto;
+import com.onec.log.server.util.LogSanitizer;
 import org.apache.hc.core5.http.HttpHost;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RestClient;
@@ -46,6 +47,15 @@ public class StorageConnectionTester {
 
     private static final Logger log = LoggerFactory.getLogger(StorageConnectionTester.class);
     private static final String HTTPS_INDICATOR = "https://";
+
+    /**
+     * A healthy OTLP receiver answers {@code GET /v1/logs} with Method Not Allowed — it only
+     * accepts POST there. Treating it as a failure would mark every working Alloy as ERROR.
+     */
+    private static final int ALLOY_METHOD_NOT_ALLOWED = 405;
+
+    /** Cap on the error text surfaced through the API; JDK/TLS messages can be long. */
+    private static final int MAX_ERROR_LENGTH = 300;
 
     private final int testConnectionTimeoutSec;
 
@@ -80,12 +90,42 @@ public class StorageConnectionTester {
             log.warn("Connection test interrupted for {} ({})", dto.getName(), dto.getType(), e);
             return new ConnectionResult(ConnectionResult.STATUS_ERROR, "Connection test interrupted");
         } catch (Exception e) {
-            String errorMessage = e.getMessage() != null
-                    ? e.getMessage()
-                    : e.getClass().getSimpleName();
+            // Sanitized before both uses, not just before the DTO: JDK and TLS exception messages
+            // carry text from the remote side, so an unsanitized one reaches the log first.
+            String errorMessage = LogSanitizer.sanitize(
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(),
+                    MAX_ERROR_LENGTH);
             log.warn("Connection test failed for {} ({}): {}", dto.getName(), dto.getType(), errorMessage, e);
             return new ConnectionResult(ConnectionResult.STATUS_ERROR, errorMessage);
         }
+    }
+
+    /**
+     * Describes an HTTP status in a fixed vocabulary, never using remote data.
+     *
+     * <p>The status alone is what the administrator needs to tell "wrong credentials" from "wrong
+     * URL"; the response body is not, and echoing it back turned this endpoint into an
+     * exfiltration channel for any host reachable from the server (issue #23).
+     */
+    private static String httpCategory(int statusCode) {
+        return switch (statusCode) {
+            case 401, 403 -> "authentication/authorization";
+            case 404 -> "not found";
+            case 408, 504 -> "timeout";
+            case 429 -> "rate limited";
+            default -> {
+                if (statusCode >= 500) {
+                    yield "server error";
+                }
+                if (statusCode >= 400) {
+                    yield "client error";
+                }
+                if (statusCode >= 300) {
+                    yield "redirect";
+                }
+                yield "unexpected status";
+            }
+        };
     }
 
     @SuppressWarnings("java:S112")
@@ -125,8 +165,11 @@ public class StorageConnectionTester {
                     requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() != 200) {
-                throw new IOException("ClickHouse returned status " + response.statusCode()
-                        + ": " + response.body().trim());
+                log.debug("ClickHouse connection test for {} failed: status={}, body={}",
+                        dto.getName(), response.statusCode(),
+                        LogSanitizer.sanitize(response.body(), LogSanitizer.URL_MAX_LENGTH));
+                throw new IOException("ClickHouse returned HTTP " + response.statusCode()
+                        + " (" + httpCategory(response.statusCode()) + ")");
             }
         }
     }
@@ -303,11 +346,14 @@ public class StorageConnectionTester {
 
             VictoriaLogsAuthUtils.addAuthentication(requestBuilder, node);
 
-            HttpResponse<String> response = client.send(requestBuilder.build(),
-                    HttpResponse.BodyHandlers.ofString());
+            // Body discarded, not merely unused: the URL is operator-supplied, so a misbehaving
+            // endpoint could otherwise stream an unbounded response into heap on every test call.
+            HttpResponse<Void> response = client.send(requestBuilder.build(),
+                    HttpResponse.BodyHandlers.discarding());
 
             if (response.statusCode() >= 400) {
-                throw new IOException("VictoriaLogs health check returned status: " + response.statusCode());
+                throw new IOException("VictoriaLogs health check returned HTTP " + response.statusCode()
+                        + " (" + httpCategory(response.statusCode()) + ")");
             }
         }
     }
@@ -335,8 +381,11 @@ public class StorageConnectionTester {
                     HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() >= 400) {
-                throw new IOException("Loki readiness check returned status: " + response.statusCode()
-                        + " — " + response.body().trim());
+                log.debug("Loki connection test for {} failed: status={}, body={}",
+                        dto.getName(), response.statusCode(),
+                        LogSanitizer.sanitize(response.body(), LogSanitizer.URL_MAX_LENGTH));
+                throw new IOException("Loki readiness check returned HTTP " + response.statusCode()
+                        + " (" + httpCategory(response.statusCode()) + ")");
             }
         }
     }
@@ -360,11 +409,18 @@ public class StorageConnectionTester {
 
             AlloyAuthUtils.addAuthentication(requestBuilder, node);
 
-            HttpResponse<String> response = client.send(requestBuilder.build(),
-                    HttpResponse.BodyHandlers.ofString());
+            HttpResponse<Void> response = client.send(requestBuilder.build(),
+                    HttpResponse.BodyHandlers.discarding());
 
-            if (response.statusCode() >= 500) {
-                throw new IOException("Alloy returned server error: " + response.statusCode());
+            // 405 is the healthy answer: the OTLP receiver only accepts POST on /v1/logs, so a
+            // Method Not Allowed proves it is listening and speaking HTTP. Same rule as
+            // AlloyStorage.isSuccessfulStatusCode in the exporter module.
+            //
+            // Rider on this fix: the check used to accept anything below 500, so a 401/403 from a
+            // misconfigured token was reported to the administrator as CONNECTED.
+            if (response.statusCode() != ALLOY_METHOD_NOT_ALLOWED && response.statusCode() >= 400) {
+                throw new IOException("Alloy returned HTTP " + response.statusCode()
+                        + " (" + httpCategory(response.statusCode()) + ")");
             }
         }
     }

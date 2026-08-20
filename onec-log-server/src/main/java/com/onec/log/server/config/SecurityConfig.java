@@ -1,13 +1,21 @@
 package com.onec.log.server.config;
 
 import com.onec.log.server.filter.OriginValidationFilter;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import com.onec.log.server.service.StorageConnectionTester;
 import com.onec.log.server.util.ClientIpResolver;
 import com.onec.log.starter.OnecLogProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.annotation.web.configurers.RequestCacheConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -30,12 +38,92 @@ public class SecurityConfig {
 
     @Bean
     ClientIpResolver clientIpResolver(OnecLogProperties properties) {
-        return new ClientIpResolver(properties.getServer().isTrustForwardedHeaders());
+        var server = properties.getServer();
+        return new ClientIpResolver(server.isTrustForwardedHeaders(),
+                server.getTrustedProxies(),
+                server.getMaxForwardedHops());
     }
 
     @Bean
     StorageConnectionTester storageConnectionTester(OnecLogProperties properties) {
         return new StorageConnectionTester(properties.getServer().getTestConnectionTimeoutSec());
+    }
+
+    /**
+     * Authorization for the Actuator endpoints.
+     *
+     * <p>Runs ahead of the application chain and matches through {@link EndpointRequest} rather
+     * than string paths, so the rules follow the endpoints wherever they are served — including
+     * a separate {@code management.server.port}, where the child context reuses this very filter
+     * chain from its parent.
+     *
+     * <p><strong>Session policy is {@code NEVER}, not {@code STATELESS}.</strong> {@code STATELESS}
+     * swaps the {@code SecurityContextRepository} for a request-scoped one, so a browser request
+     * carrying a session cookie arrives anonymous — which would blank out the Health page and the
+     * dashboard version, both of which read {@code /actuator/info} and {@code /actuator/metrics}
+     * with nothing but the session. {@code NEVER} reads an existing session and creates none.
+     *
+     * <p><strong>The request cache is disabled for the same class of reason.</strong>
+     * {@code NEVER} only governs the context repository; {@code ExceptionTranslationFilter} still
+     * calls {@code requestCache.saveRequest(...)} before the entry point, and the default
+     * {@code HttpSessionRequestCache} creates a session to do it. An operator who forgets
+     * {@code basic_auth} in Prometheus would otherwise mint one session per scrape.
+     *
+     * <p><strong>The entry point answers 401 without a challenge.</strong> {@code httpBasic}
+     * would otherwise send {@code WWW-Authenticate: Basic}, and the browser would raise its native
+     * credentials dialog over the UI once a session expires. Machine clients are unaffected:
+     * {@code curl -u} and Prometheus {@code basic_auth} send the header preemptively. Note that
+     * {@code BasicAuthenticationFilter} keeps its own entry point for a <em>wrong</em> password —
+     * the plain 401 applies to anonymous requests, which is the UI case.
+     */
+    @Bean
+    @Order(1)
+    SecurityFilterChain actuatorSecurityFilterChain(HttpSecurity http) {
+        try {
+            http
+                .securityMatcher(EndpointRequest.toAnyEndpoint())
+                .authorizeHttpRequests(requests -> requests
+                    // Probes carry no credentials: Dockerfile HEALTHCHECK, compose and the smoke
+                    // test all poll health anonymously. Details stay gated by show-details.
+                    .requestMatchers(EndpointRequest.to("health")).permitAll()
+                    .requestMatchers(EndpointRequest.to("prometheus")).hasRole(ROLE_ADMIN)
+                    .anyRequest().authenticated()
+                )
+                .csrf(AbstractHttpConfigurer::disable)
+                .sessionManagement(session -> session
+                    .sessionCreationPolicy(SessionCreationPolicy.NEVER))
+                .requestCache(RequestCacheConfigurer::disable)
+                .exceptionHandling(exceptions -> exceptions
+                    .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
+                .httpBasic(Customizer.withDefaults());
+
+            return http.build();
+        } catch (Exception e) {
+            throw new BeanCreationException("Error configuring actuator SecurityFilterChain", e);
+        }
+    }
+
+    /**
+     * Снимает автоматическую регистрацию {@link OriginValidationFilter} в общей сервлет-цепочке.
+     *
+     * <p>Фильтр помечен {@code @Component}, поэтому Boot вешает его на {@code /*} сам, — и
+     * одновременно он добавляется в цепочку Security через {@code addFilterBefore}. Сегодня это не
+     * выстреливает: {@code springSecurityFilterChain} имеет order {@code -100} и отрабатывает
+     * первым, а {@code OncePerRequestFilter} ставит атрибут-флаг, из-за которого второй проход
+     * становится no-op. Но состояние держится на порядке фильтров: смена порядка или
+     * {@code @ConditionalOnProperty} дали бы фильтр, работающий ДО аутентификации на всех URL,
+     * включая статику.
+     *
+     * <p>{@code RateLimitFilter} образцом здесь не является: он не {@code @Component}, а
+     * создаётся через {@code new} внутри своего {@code FilterRegistrationBean}, и двойной
+     * регистрации у него нет по построению.
+     */
+    @Bean
+    FilterRegistrationBean<OriginValidationFilter> originValidationFilterRegistration(
+            OriginValidationFilter filter) {
+        FilterRegistrationBean<OriginValidationFilter> registration = new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
     }
 
     /**
@@ -66,6 +154,7 @@ public class SecurityConfig {
      *     OWASP CSRF Prevention Cheat Sheet</a>
      */
     @Bean
+    @Order(2)
     SecurityFilterChain securityFilterChain(HttpSecurity http,
                                               OriginValidationFilter originValidationFilter) {
         try {
@@ -76,7 +165,10 @@ public class SecurityConfig {
                 )
                 .addFilterBefore(originValidationFilter, UsernamePasswordAuthenticationFilter.class)
                 .authorizeHttpRequests(requests -> requests
-                    .requestMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus").permitAll()
+                    // Everything exposed as an endpoint is already handled by the chain above;
+                    // this keeps any remaining /actuator path shut rather than letting it fall
+                    // through to anyRequest().authenticated().
+                    .requestMatchers("/actuator/**").denyAll()
                     .requestMatchers("/css/**", "/js/**", "/fonts/**", "/images/**").permitAll()
                     .requestMatchers("/api/admin/**").hasRole(ROLE_ADMIN)
                     .requestMatchers("/users").hasRole(ROLE_ADMIN)

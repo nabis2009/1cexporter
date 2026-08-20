@@ -1,6 +1,8 @@
 package com.onec.log.manager.reader;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogExporterSettings;
+import com.onec.log.core.exception.EventLogReaderTimeoutException;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.testkit.MockLogFileGenerator;
 import org.junit.jupiter.api.BeforeEach;
@@ -58,6 +60,36 @@ class EventLogReaderAdapterTest {
 
         try (EventLogReaderAdapter adapter = new EventLogReaderAdapter(settings, null)) {
             assertNotNull(adapter);
+        }
+    }
+
+    /**
+     * Закрепляет конверсию секунд в миллисекунды на границе модуля.
+     *
+     * <p>Снаружи {@code readingTimeout} задаётся в секундах, а {@link EventLogReaderSettings}
+     * работает в миллисекундах. Пока конверсии не было, читатель ждал 1 мс вместо 1 с, и никакой
+     * тест этого не ловил: единственной защитой было имя поля. Проверяется нижняя граница —
+     * таймаут не может сработать заметно раньше заданной секунды.
+     */
+    @Test
+    void liveMode_readingTimeoutIsInterpretedAsSeconds() throws IOException {
+        settings.setLoadArchive(false);
+        settings.setReadingTimeout(1);
+        MockLogFileGenerator.create()
+                .withHeader(true)
+                .generate(tempDir.resolve("empty.lgp"));
+
+        try (EventLogReaderAdapter adapter = new EventLogReaderAdapter(settings, null)) {
+            CancellationToken token = () -> false;
+
+            long startNanos = System.nanoTime();
+            assertThrows(EventLogReaderTimeoutException.class,
+                    () -> adapter.readNextEventLogItem(token));
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+            assertTrue(elapsedMs >= 900,
+                    "readingTimeout=1 должен означать ~1 секунду ожидания, а ждали " + elapsedMs
+                            + " мс — значит секунды снова уехали в поле миллисекунд");
         }
     }
 

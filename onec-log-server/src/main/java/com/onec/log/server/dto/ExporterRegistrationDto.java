@@ -49,6 +49,20 @@ public class ExporterRegistrationDto {
     private Instant createdAt = Instant.now();
 
     /**
+     * Ключи экспортёров этой регистрации, остановленных оператором явно через {@code POST /stop}.
+     *
+     * <p>Хранятся списком ключей, а не отдельным статусом регистрации: {@code /stop} принимает один
+     * ключ, а folder-регистрация покрывает много инфобаз, поэтому статус на регистрацию погасил бы
+     * после рестарта всю папку вместо одной инфобазы. Форма ключа значима — композитный ключ гасит
+     * один экспортёр, голый путь все экспортёры пути.
+     *
+     * <p>Применяется при старте приложения ({@code ExporterAutoStarter}) до подъёма экспортёров и
+     * снимается через {@code POST /start}.
+     */
+    @Builder.Default
+    private List<String> suppressedKeys = List.of();
+
+    /**
      * Backward-compatible setter for legacy JSON with single {@code "storageId"} field.
      */
     @JsonSetter("storageId")

@@ -1,5 +1,6 @@
 package com.onec.log.core.util;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -77,6 +78,33 @@ class FieldEncryptorTest {
     void decryptingPlainTextReturnsItUnchanged() {
         FieldEncryptor enc = newEncryptor();
         assertEquals("not-encrypted", enc.decrypt("not-encrypted"));
+    }
+
+    /**
+     * Права выставлялись только при СОЗДАНИИ ключа, поэтому ключ, оставшийся от ранней версии,
+     * перенесённый с другой машины или распакованный из архива, мог годами лежать читаемым всем.
+     */
+    @Test
+    void forStoragesFileTightensPermissionsOfExistingKey() throws Exception {
+        Path storages = tempDir.resolve("storages.json");
+        Path keyFile = tempDir.resolve(".storages.key");
+
+        FieldEncryptor first = FieldEncryptor.forStoragesFile(storages);
+        String encrypted = first.encrypt("secret");
+
+        PosixFileAttributeView posix = Files.getFileAttributeView(keyFile, PosixFileAttributeView.class);
+        Assumptions.assumeTrue(posix != null, "POSIX-права недоступны на этой файловой системе");
+
+        // Имитируем ключ, созданный до появления ограничения прав
+        Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-r--r--"));
+
+        FieldEncryptor second = FieldEncryptor.forStoragesFile(storages);
+
+        assertEquals(PosixFilePermissions.fromString("rw-------"),
+                Files.getPosixFilePermissions(keyFile),
+                "права существующего ключа должны быть приведены к owner-only");
+        assertEquals("secret", second.decrypt(encrypted),
+                "ужесточение прав не должно ломать чтение ключа");
     }
 
     @Test

@@ -408,4 +408,79 @@ class ExportMetricsTest {
         Assertions.assertEquals(1.0, db1Counter.count());
         Assertions.assertEquals(2.0, db2Counter.count());
     }
+
+    /**
+     * The discard series must separate by destination, exporter <em>and</em> reason.
+     *
+     * <p>Asserted on the tag set rather than on a total, because the older meter families key their
+     * maps on the exporter name alone: one exporter writing to two destinations collapses into the
+     * first destination's series. A test that sums across tags would happily pass on that bug, so it
+     * would not notice the new series inheriting it.
+     */
+    @Test
+    void testDiscardedSeparatesDestinationExporterAndReason() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordDiscarded("clickhouse", "db1", ExportMetrics.DISCARD_REASON_SHUTDOWN, 3);
+        metrics.recordDiscarded("loki", "db1", ExportMetrics.DISCARD_REASON_SHUTDOWN, 5);
+        metrics.recordDiscarded("clickhouse", "db1",
+                ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL, 7);
+        metrics.recordDiscarded("clickhouse", "db2", ExportMetrics.DISCARD_REASON_SHUTDOWN, 11);
+
+        Assertions.assertEquals(3.0, discarded(registry, "clickhouse", "db1", "shutdown"),
+                "same exporter, different destination must not share a counter");
+        Assertions.assertEquals(5.0, discarded(registry, "loki", "db1", "shutdown"));
+        Assertions.assertEquals(7.0, discarded(registry, "clickhouse", "db1", "queue_full_on_cancel"),
+                "the reason must separate series");
+        Assertions.assertEquals(11.0, discarded(registry, "clickhouse", "db2", "shutdown"));
+    }
+
+    /** Both discard reasons must exist from startup, so a dashboard never shows a gap. */
+    @Test
+    void testDiscardedSeriesArePreRegistered() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForExporter("clickhouse", "db1");
+
+        Assertions.assertEquals(0.0, discarded(registry, "clickhouse", "db1", "shutdown"));
+        Assertions.assertEquals(0.0, discarded(registry, "clickhouse", "db1", "queue_full_on_cancel"));
+    }
+
+    /**
+     * Exporter names come from user configuration, so the discard key must not be a string built
+     * from a separator a name could contain: with a concatenated key, {@code unregisterExporter}
+     * matching on {@code "|" + name + "|"} would also strip series belonging to other exporters.
+     */
+    @Test
+    void testDiscardedKeySurvivesSeparatorInExporterName() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordDiscarded("clickhouse", "db|shutdown", ExportMetrics.DISCARD_REASON_SHUTDOWN, 4);
+        metrics.recordDiscarded("clickhouse", "db", ExportMetrics.DISCARD_REASON_SHUTDOWN, 6);
+
+        Assertions.assertEquals(4.0, discarded(registry, "clickhouse", "db|shutdown", "shutdown"));
+        Assertions.assertEquals(6.0, discarded(registry, "clickhouse", "db", "shutdown"),
+                "a separator inside an exporter name must not collide two keys");
+
+        metrics.unregisterExporter("db");
+
+        Assertions.assertEquals(4.0, discarded(registry, "clickhouse", "db|shutdown", "shutdown"),
+                "decommissioning one exporter must not remove another exporter's series");
+    }
+
+    private static double discarded(MeterRegistry registry, String destination,
+                                    String exporter, String reason) {
+        Counter counter = registry.find("onec.log.events.discarded")
+                .tag("destination", destination)
+                .tag("exporter", exporter)
+                .tag("reason", reason)
+                .counter();
+        Assertions.assertNotNull(counter,
+                "missing series destination=" + destination + " exporter=" + exporter
+                        + " reason=" + reason);
+        return counter.count();
+    }
 }

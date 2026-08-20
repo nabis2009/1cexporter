@@ -35,6 +35,9 @@ services:
       # Иначе spill-буфер пишется в системный temp и теряется при рестарте
       # (spill включён по умолчанию).
       ONEC_LOG_SPILL_DIRECTORY: /config/spill
+      # Сессионная cookie помечена Secure по умолчанию и по http:// браузером не сохраняется.
+      # Раскомментируйте, если открываете UI без TLS-прокси, иначе вход молча не работает.
+      # SERVER_SERVLET_SESSION_COOKIE_SECURE: "false"
       # ВНИМАНИЕ: JAVA_OPTS/JAVA_HEAP_OPTS в этом образе НЕ работают — ENTRYPOINT
       # задан в exec-форме, без шелла. JVM настраивается через JAVA_TOOL_OPTIONS:
       # JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m"

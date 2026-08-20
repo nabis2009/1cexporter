@@ -69,6 +69,20 @@ public interface ParserMetrics {
     }
 
     /**
+     * Records an {@code .lgp} rotation forced by the drain deadline: the old file was still being
+     * written when the timeout expired, so events appended to it afterwards are permanently lost.
+     *
+     * <p>This is the only rotation outcome with potential data loss, hence its own counter — the
+     * accompanying WARN alone would require log scraping to alert on. Default no-op for backward
+     * compatibility.
+     *
+     * @param lgpFileName the old LGP file that was abandoned while still growing
+     */
+    default void recordRotationForced(String lgpFileName) {
+        // default no-op for backward compatibility
+    }
+
+    /**
      * No-op implementation that discards all metrics.
      */
     ParserMetrics NOOP = new ParserMetrics() {

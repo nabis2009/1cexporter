@@ -7,6 +7,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -103,6 +105,38 @@ class ClickHouseClientTest {
     void validateDatabaseName_invalidNames(String name) {
         assertThrows(IllegalArgumentException.class,
                 () -> ClickHouseClient.validateDatabaseName(name));
+    }
+
+    @Test
+    @DisplayName("buildJdbcUrl нормализует ;-форму конфигурации в JDBC-URL")
+    void buildJdbcUrl_normalizesSemicolonForm() {
+        // Именно это отделяет строку из конфигурации от того, что понимает драйвер: разбор ';',
+        // отбрасывание дублирующего Database= и подстановка целевой базы в путь.
+        assertEquals("jdbc:clickhouse://host:8123/logs?user=default&password=secret",
+                ClickHouseClient.buildJdbcUrl(
+                        "jdbc:clickhouse://host:8123;User=default;Password=secret;Database=other;", "logs"));
+    }
+
+    @Test
+    @DisplayName("buildJdbcUrl нормализует backslash-пути в trust_store")
+    void buildJdbcUrl_normalizesBackslashesInPathValues() {
+        // Без нормализации драйвер падает на URISyntaxException, поэтому health, собирающий свой
+        // JDBC-URL мимо ClickHouseClient, обязан пользоваться этим же методом.
+        String url = ClickHouseClient.buildJdbcUrl(
+                "jdbc:clickhouse:https://host:8443;trust_store=C:\\certs\\ca.jks;", "logs");
+
+        assertEquals("jdbc:clickhouse:https://host:8443/logs?trust_store=C:/certs/ca.jks", url);
+    }
+
+    @Test
+    @DisplayName("hasDatabaseInUrl отличает явную базу от подставленной по умолчанию")
+    void hasDatabaseInUrl_distinguishesExplicitDatabase() {
+        // extractDatabaseName при отсутствии базы возвращает "default", а не null — сравнение с null
+        // было мёртвой веткой в health-индикаторе.
+        assertTrue(ClickHouseClient.hasDatabaseInUrl("jdbc:clickhouse://host:8123/logs"));
+        assertTrue(ClickHouseClient.hasDatabaseInUrl("jdbc:clickhouse://host:8123;Database=logs;"));
+        assertFalse(ClickHouseClient.hasDatabaseInUrl("jdbc:clickhouse://host:8123"));
+        assertEquals("default", ClickHouseClient.extractDatabaseName("jdbc:clickhouse://host:8123"));
     }
 
     @Test

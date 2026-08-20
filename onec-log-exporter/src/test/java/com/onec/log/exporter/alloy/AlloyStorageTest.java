@@ -230,7 +230,7 @@ class AlloyStorageTest {
     }
 
     @Test
-    void shouldRecordLostItemsAndFailAfterMaxRetries() {
+    void shouldFailAfterMaxRetriesWithoutRecordingLostItems() {
         when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("Connection failed")));
 
@@ -243,7 +243,8 @@ class AlloyStorageTest {
         assertInstanceOf(AlloyStorageException.class, ex.getCause());
         assertTrue(ex.getCause().getMessage().contains("Failed to send payload"));
 
-        verify(metrics).recordLostItems("alloy", 1);
+        verify(metrics, never()).recordLostItems(anyString(), anyInt());
+        verify(metrics, never()).recordLostItems(anyString(), anyString(), anyInt());
         verify(cursorStorage, never()).savePositionAsync(any(EventLogPosition.class));
     }
 
@@ -345,7 +346,8 @@ class AlloyStorageTest {
                     () -> storage.writeEventLogDataAsync(items).get());
 
             assertInstanceOf(AlloyStorageException.class, ex.getCause());
-            verify(metrics).recordLostItems("alloy", 1);
+            verify(metrics, never()).recordLostItems(anyString(), anyInt());
+            verify(metrics, never()).recordLostItems(anyString(), anyString(), anyInt());
         }
 
         @Test

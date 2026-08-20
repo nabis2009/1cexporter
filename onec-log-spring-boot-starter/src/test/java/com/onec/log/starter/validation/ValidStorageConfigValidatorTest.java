@@ -201,6 +201,32 @@ class ValidStorageConfigValidatorTest {
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
+    /**
+     * The documented form (docs/CONFIGURATION.md: "host:port, e.g. localhost:5044"). It failed startup
+     * before 2.8 because the annotation carried the default {http, https} scheme set.
+     */
+    @Test
+    void logstashEnabledWithHostPortUrlPasses() {
+        this.contextRunner
+                .withPropertyValues(
+                        clstFolder(),
+                        "onec.log.logstash.enabled=true",
+                        "onec.log.logstash.url=localhost:5044"
+                )
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void logstashEnabledWithTcpSchemeUrlPasses() {
+        this.contextRunner
+                .withPropertyValues(
+                        clstFolder(),
+                        "onec.log.logstash.enabled=true",
+                        "onec.log.logstash.url=tcp://localhost:5044"
+                )
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
     @Test
     void logstashEnabledWithoutUrlAndNodesFails() {
         this.contextRunner

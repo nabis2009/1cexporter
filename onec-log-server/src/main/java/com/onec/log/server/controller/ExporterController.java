@@ -32,13 +32,20 @@ import com.onec.log.manager.ExporterKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.jetbrains.annotations.Nullable;
+
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 @RestController
 @RequestMapping("/api/exporters")
@@ -56,6 +63,8 @@ public class ExporterController {
     private static final String AUDIT_ADD_CLST_FOLDER = "ADD_CLST_FOLDER";
     private static final String AUDIT_ADD_DIRECT_EXPORTER = "ADD_DIRECT_EXPORTER";
     private static final String AUDIT_STOP_EXPORTER = "STOP_EXPORTER";
+    private static final String AUDIT_START_EXPORTER = "START_EXPORTER";
+    private static final String RESPONSE_PERSISTED = "persisted";
 
     private final Optional<ExportersManager> exportersManager;
     private final ExporterRegistryService registryService;
@@ -112,11 +121,24 @@ public class ExporterController {
         try {
             stopExporterForRegistration(existing.get());
 
-            ExporterRegistrationDto updated = dto.toBuilder()
-                    .id(id)
-                    .createdAt(existing.get().getCreatedAt())
-                    .build();
-            ExporterRegistrationDto saved = registryService.save(updated);
+            // Слияние с текущим состоянием идёт под замком реестра — иначе параллельный /stop,
+            // успевший записать подавление после нашего findById, был бы затёрт этим сохранением.
+            // Снимок «до» берётся там же, чтобы снятие подавлений считалось по фактической разнице,
+            // а не по устаревшему списку.
+            AtomicReference<ExporterRegistrationDto> before = new AtomicReference<>();
+            ExporterRegistrationDto saved = registryService.updateAtomically(id, current -> {
+                before.set(current);
+                return dto.toBuilder()
+                        .id(id)
+                        .createdAt(current.getCreatedAt())
+                        .suppressedKeys(retainSuppressedKeys(current.getSuppressedKeys(), dto.getStorageIds()))
+                        .build();
+            }).orElse(null);
+
+            if (saved == null) {
+                return ResponseEntity.notFound().build();
+            }
+            liftDroppedSuppressions(before.get(), saved);
 
             startExporterForRegistration(saved);
 
@@ -143,6 +165,7 @@ public class ExporterController {
 
         try {
             stopExporterForRegistration(existing.get());
+            liftSuppressions(existing.get());
             registryService.delete(id);
             auditLogger.logSuccess(principal, httpRequest, AUDIT_DELETE_EXPORTER, id);
             return ResponseEntity.noContent().build();
@@ -280,18 +303,193 @@ public class ExporterController {
         ExportersManager manager = requireManager();
 
         try {
+            // Подавление ставится ДО остановки: между stopExporterByKey и suppressExporter успевает
+            // отработать тик ревайвала, и экспортёр поднялся бы обратно ещё в этом запросе.
+            manager.suppressExporter(request.key());
             boolean stopped = manager.stopExporterByKey(request.key());
+            boolean persisted = persistSuppression(request.key(), true);
+            if (!persisted) {
+                log.warn("Exporter {} stopped, but no registration owns this key "
+                        + "(started from config.json?): the suppression will not survive a restart",
+                        request.key());
+            }
+
             if (stopped) {
                 auditLogger.logSuccess(principal, httpRequest, AUDIT_STOP_EXPORTER, request.key());
-                return ResponseEntity.ok(Map.of(RESPONSE_MESSAGE, "Exporter stopped", "stopped", true));
+                return ResponseEntity.ok(Map.of(RESPONSE_MESSAGE, "Exporter stopped",
+                        "stopped", true, RESPONSE_PERSISTED, persisted));
             } else {
                 auditLogger.logFailure(principal, httpRequest, AUDIT_STOP_EXPORTER,
                         request.key(), "Exporter not found");
-                return ResponseEntity.ok(Map.of(RESPONSE_MESSAGE, "Exporter not found", "stopped", false));
+                return ResponseEntity.ok(Map.of(RESPONSE_MESSAGE, "Exporter not found",
+                        "stopped", false, RESPONSE_PERSISTED, persisted));
             }
         } catch (Exception e) {
             logFailureSafely(principal, httpRequest, AUDIT_STOP_EXPORTER, request.key(), e.getMessage());
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to stop exporter");
+        }
+    }
+
+    @Operation(summary = "Start a previously stopped exporter by key")
+    @PostMapping("/start")
+    public ResponseEntity<Map<String, Object>> startExporter(@Valid @RequestBody ExporterActionRequest request,
+                                                              Principal principal,
+                                                              HttpServletRequest httpRequest) {
+        ExportersManager manager = requireManager();
+        String key = request.key();
+
+        // Композитный ключ при подавленном пути не поднимаем: оператор остановил путь целиком, и
+        // частичное снятие он не запрашивал — домысливать его молча нельзя.
+        String path = ExporterKey.path(key);
+        if (ExporterKey.isComposite(key) && manager.getSuppressedKeys().contains(path)) {
+            String reason = "Exporters for path '" + path + "' are stopped as a whole; "
+                    + "start '" + path + "' to resume all of them";
+            auditLogger.logFailure(principal, httpRequest, AUDIT_START_EXPORTER, key, reason);
+            throw new ResponseStatusException(HttpStatus.CONFLICT, reason);
+        }
+
+        ExporterRegistrationDto registration = findRegistrationForKey(key).orElse(null);
+
+        // Выключенную регистрацию не поднимаем. Иначе экспортёр работал бы сейчас и не поднялся
+        // после рестарта: автостарт выключенные регистрации пропускает. Это то же расхождение
+        // «работает сейчас / не переживёт рестарт», ради которого в ответе есть persisted, только
+        // здесь оно исправимо одним PUT — поэтому честнее отказать, чем заводить второй полускрытый
+        // режим. Ключ без регистрации сюда не попадает: у него состояния enabled просто нет.
+        if (registration != null && Boolean.FALSE.equals(registration.getEnabled())) {
+            String reason = "Registration '" + registration.getId() + "' is disabled; "
+                    + "enable it first, otherwise the exporter will not come back after a restart";
+            auditLogger.logFailure(principal, httpRequest, AUDIT_START_EXPORTER, key, reason);
+            throw new ResponseStatusException(HttpStatus.CONFLICT, reason);
+        }
+
+        try {
+            boolean persisted = persistSuppression(key, false);
+            int started = startByKey(manager, key, registration);
+            if (!persisted) {
+                log.warn("Exporter {} started, but no registration owns this key: "
+                        + "the key stays suppressed nowhere and will follow the registry on restart", key);
+            }
+
+            auditLogger.logSuccess(principal, httpRequest, AUDIT_START_EXPORTER, key);
+            return ResponseEntity.ok(Map.of(
+                    RESPONSE_MESSAGE, started > 0 ? "Exporter started" : "No exporter started for this key",
+                    "started", started > 0,
+                    "exportersStarted", started,
+                    RESPONSE_PERSISTED, persisted));
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (Exception e) {
+            logFailureSafely(principal, httpRequest, AUDIT_START_EXPORTER, key, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to start exporter");
+        }
+    }
+
+    /**
+     * Поднимает экспортёры ровно по ключу.
+     *
+     * <p>Прямая регистрация идёт через {@code addDirectExporter}: watcher'а у неё нет, поэтому
+     * искать инфобазу в привязках бессмысленно. Всё остальное — через {@code startExporterByKey},
+     * который поднимает одну пару {@code (path, storageId)} и не пересоздаёт watcher.
+     */
+    private int startByKey(ExportersManager manager, String key, @Nullable ExporterRegistrationDto reg) {
+        if (reg != null && TYPE_DIRECT.equals(reg.getType()) && reg.getPath() != null) {
+            manager.resumeExporter(key);
+            String storageId = ExporterKey.storageId(key);
+            List<String> storageIds = storageId != null ? List.of(storageId) : reg.getStorageIds();
+            return manager.addDirectExporter(reg.getPath(), reg.getName(), storageIds) ? 1 : 0;
+        }
+        return manager.startExporterByKey(key);
+    }
+
+    /**
+     * Записывает или снимает подавление в регистрации, которой принадлежит ключ.
+     *
+     * @return {@code false}, если регистрации нет — тогда подавление живёт только в памяти
+     *         (так бывает у экспортёров, поднятых из {@code config.json})
+     */
+    private boolean persistSuppression(String key, boolean suppress) {
+        Optional<ExporterRegistrationDto> owner = findRegistrationForKey(key);
+        if (owner.isEmpty()) {
+            return false;
+        }
+
+        // Список пересчитывается из состояния, прочитанного под замком, а не из снимка, который
+        // вернул findRegistrationForKey. Иначе два параллельных /stop по разным ключам одной
+        // регистрации записали бы каждый свой список поверх чужого, и одно подавление потерялось бы
+        // на диске — то есть экспортёр вернулся бы после рестарта, ровно тот дефект, который тут и
+        // чинится. Снимок нужен только чтобы узнать, какой регистрации принадлежит ключ.
+        return registryService.updateAtomically(owner.get().getId(),
+                        current -> current.toBuilder()
+                                .suppressedKeys(applySuppression(current.getSuppressedKeys(), key, suppress))
+                                .build())
+                .isPresent();
+    }
+
+    /** Чистый пересчёт списка подавленных ключей; выполняется под замком реестра. */
+    private static List<String> applySuppression(@Nullable List<String> stored, String key, boolean suppress) {
+        List<String> current = stored != null ? stored : List.of();
+        if (suppress) {
+            return current.contains(key)
+                    ? List.copyOf(current)
+                    : Stream.concat(current.stream(), Stream.of(key)).toList();
+        }
+        return current.stream().filter(entry -> !liftsSuppression(entry, key)).toList();
+    }
+
+    /**
+     * Снимает ли запуск по ключу {@code requested} подавление, записанное как {@code stored}.
+     *
+     * <p>Зеркалит {@code ExportersManager.resumeExporter}: голый путь снимает и сам путь, и все его
+     * композитные ключи; композитный ключ — только себя. Расхождение этих двух правил оставило бы
+     * ключ подавленным на диске при снятом подавлении в памяти, и он вернулся бы после рестарта.
+     */
+    private static boolean liftsSuppression(String stored, String requested) {
+        return ExporterKey.isComposite(requested)
+                ? stored.equals(requested)
+                : ExporterKey.path(stored).equals(requested);
+    }
+
+    /**
+     * Находит регистрацию, которой принадлежит ключ экспортёра.
+     *
+     * <p>Для folder-регистраций сопоставление идёт по границе каталога и по <b>самой длинной</b>
+     * совпавшей папке. Строковый {@code startsWith} сюда не годится: ключ из {@code /opt/cluster-bak}
+     * попал бы в регистрацию {@code /opt/cluster}, и подавление уехало бы не туда — после рестарта
+     * не поднялась бы невиновная инфобаза, а остановленная поднялась. Выбор самой длинной папки
+     * нужен для вложенных регистраций ({@code /opt/cluster} и {@code /opt/cluster/prod} обе
+     * корректно матчатся), иначе результат зависел бы от порядка записей в {@code exporters.json}.
+     */
+    private Optional<ExporterRegistrationDto> findRegistrationForKey(String key) {
+        String path = ExporterKey.path(key);
+        List<ExporterRegistrationDto> all = registryService.findAll();
+
+        Optional<ExporterRegistrationDto> direct = all.stream()
+                .filter(reg -> TYPE_DIRECT.equals(reg.getType()) && path.equals(reg.getPath()))
+                .findFirst();
+        if (direct.isPresent()) {
+            return direct;
+        }
+
+        return all.stream()
+                .filter(reg -> TYPE_FOLDER.equals(reg.getType()) && isUnderFolder(path, reg.getFolder()))
+                .max(Comparator.comparingInt(reg -> reg.getFolder().length()));
+    }
+
+    /**
+     * Лежит ли путь внутри папки с учётом границы каталога.
+     *
+     * <p>{@code Path.startsWith} сравнивает поэлементно, поэтому {@code /opt/cluster-bak} не
+     * считается лежащим в {@code /opt/cluster} — в отличие от {@code String.startsWith}.
+     */
+    private static boolean isUnderFolder(@Nullable String path, @Nullable String folder) {
+        if (path == null || folder == null) {
+            return false;
+        }
+        try {
+            return Path.of(path).normalize().startsWith(Path.of(folder).normalize());
+        } catch (InvalidPathException e) {
+            log.debug("Cannot compare path '{}' with folder '{}': {}", path, folder, e.getMessage());
+            return false;
         }
     }
 
@@ -332,10 +530,69 @@ public class ExporterController {
                 manager.removeClstFolder(reg.getId());
             } else if (reg.getFolder() != null) {
                 manager.getActiveExporters().stream()
-                        .filter(key -> ExporterKey.path(key).startsWith(reg.getFolder()))
+                        .filter(key -> isUnderFolder(ExporterKey.path(key), reg.getFolder()))
                         .forEach(manager::stopExporterByKey);
             }
         }
+    }
+
+    /**
+     * Оставляет из подавленных ключей только те, чей storageId всё ещё привязан к регистрации.
+     *
+     * <p>Ключ содержит storageId; если обновление убрало storage из регистрации, ключ остался бы в
+     * {@code exporters.json} навсегда — мёртвая запись, которая молча выстрелит, когда storage
+     * вернут с тем же id.
+     *
+     * <p>Подавление берётся из сохранённой регистрации, а не из тела запроса: им управляют
+     * {@code /stop} и {@code /start}, и PUT не должен быть третьим способом его поставить.
+     *
+     * <p>Метод чистый: он выполняется под замком реестра, поэтому снятие подавления в менеджере
+     * отсюда убрано — этим занимается {@link #liftDroppedSuppressions} уже после записи.
+     */
+    private static List<String> retainSuppressedKeys(@Nullable List<String> current,
+                                                     @Nullable List<String> storageIds) {
+        if (current == null || current.isEmpty()) {
+            return List.of();
+        }
+        if (storageIds == null) {
+            return List.copyOf(current);
+        }
+
+        return current.stream()
+                .filter(key -> !ExporterKey.isComposite(key) || storageIds.contains(ExporterKey.storageId(key)))
+                .toList();
+    }
+
+    /**
+     * Снимает в менеджере подавление ключей, которые обновление выбросило из регистрации.
+     *
+     * <p>Иначе подавление пережило бы файл только в памяти: на диске ключа уже нет, а старт он всё
+     * ещё запрещает — до ближайшего рестарта, после которого запрет пропал бы сам. Разница считается
+     * по состоянию «до», прочитанному под тем же замком, что и запись.
+     */
+    private void liftDroppedSuppressions(ExporterRegistrationDto before, ExporterRegistrationDto saved) {
+        List<String> previous = before.getSuppressedKeys();
+        if (previous == null || previous.isEmpty()) {
+            return;
+        }
+        List<String> retained = saved.getSuppressedKeys() != null ? saved.getSuppressedKeys() : List.of();
+
+        previous.stream()
+                .filter(key -> !retained.contains(key))
+                .forEach(key -> {
+                    exportersManager.ifPresent(manager -> manager.resumeExporter(key));
+                    log.info("Dropped suppressed key {} from registration {}: its storage is no longer bound",
+                            key, saved.getId());
+                });
+    }
+
+    /** Снимает подавление ключей удаляемой регистрации: хранить их больше негде и незачем. */
+    private void liftSuppressions(ExporterRegistrationDto reg) {
+        List<String> keys = reg.getSuppressedKeys();
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        exportersManager.ifPresent(manager -> keys.forEach(manager::resumeExporter));
     }
 
     private void validatePaths(ExporterRegistrationDto dto) {
@@ -362,7 +619,7 @@ public class ExporterController {
         }
         if (TYPE_FOLDER.equals(reg.getType()) && reg.getFolder() != null) {
             return activeKeys.stream()
-                    .anyMatch(key -> ExporterKey.path(key).startsWith(reg.getFolder()));
+                    .anyMatch(key -> isUnderFolder(ExporterKey.path(key), reg.getFolder()));
         }
         return false;
     }

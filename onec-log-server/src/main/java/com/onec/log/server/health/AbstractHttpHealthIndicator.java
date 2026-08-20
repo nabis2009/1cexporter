@@ -171,7 +171,8 @@ abstract class AbstractHttpHealthIndicator<TNode extends AbstractStorageNode> im
             return false;
         } catch (Exception e) {
             if (log.isWarnEnabled()) {
-                log.warn("Failed to connect to {} node {}: {}", storageName(), node.getHost(), e.getMessage());
+                log.warn("Failed to connect to {} node {}: {}", storageName(), node.getHost(),
+                        sanitizeMessage(e.getMessage()));
             }
         }
         return false;
@@ -237,20 +238,31 @@ abstract class AbstractHttpHealthIndicator<TNode extends AbstractStorageNode> im
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("{} health check interrupted: {}", storageName(), e.getMessage());
+            log.warn("{} health check interrupted: {}", storageName(), sanitizeMessage(e.getMessage()));
             closeClient();
             return Health.down()
                     .withDetail(DETAIL_ERROR, e.getClass().getSimpleName())
-                    .withDetail(DETAIL_MESSAGE, e.getMessage())
+                    .withDetail(DETAIL_MESSAGE, sanitizeMessage(e.getMessage()))
                     .build();
         } catch (Exception e) {
-            log.warn("{} health check failed: {}", storageName(), e.getMessage());
+            log.warn("{} health check failed: {}", storageName(), sanitizeMessage(e.getMessage()));
             closeClient();
             return Health.down()
                     .withDetail(DETAIL_ERROR, e.getClass().getSimpleName())
-                    .withDetail(DETAIL_MESSAGE, e.getMessage())
+                    .withDetail(DETAIL_MESSAGE, sanitizeMessage(e.getMessage()))
                     .build();
         }
+    }
+
+    /**
+     * Готовит текст ошибки к публикации и к записи в лог.
+     *
+     * <p>HTTP-бэкенды (Loki, Alloy, VictoriaLogs) отдавали {@code e.getMessage()} и в
+     * health-детали, и в WARN без всякой обработки, хотя сообщение клиента может содержать URL с
+     * userinfo. Точек утечки было две — деталь и лог, — поэтому маскирование применяется в обеих.
+     */
+    private String sanitizeMessage(String message) {
+        return HealthMessages.sanitize(message);
     }
 
     @PreDestroy

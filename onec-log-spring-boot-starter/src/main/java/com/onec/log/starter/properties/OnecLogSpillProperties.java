@@ -67,6 +67,22 @@ public class OnecLogSpillProperties {
     private boolean evictionEnabled = true;
 
     /**
+     * How long {@code close()} may keep the spill buffer open for writes already handed to the primary
+     * storage. Milliseconds; {@code 0} disables the wait.
+     *
+     * <p>A write abandoned at the forced-shutdown deadline settles whenever the backend finally answers,
+     * which may be after the exporter has closed. Until the buffer is armed, such a batch can still be
+     * spilled and replayed on the next start; afterwards it is counted in {@code onec.log.events.lost}.
+     *
+     * <p>This value is an upper bound, not an allowance. The actual ceiling is whatever is left of
+     * {@code onec.log.shutdown.graceful-timeout-sec + force-timeout-sec} when the drain begins, because
+     * the drain spends the exporter's close budget rather than adding to it. When a slow
+     * {@code SpillReplayService.close()} has already spent that budget, the drain is skipped entirely.
+     */
+    @Min(value = 0, message = "closeDrainTimeoutMs must be non-negative (0 = disabled)")
+    private long closeDrainTimeoutMs = 2000;
+
+    /**
      * Resolves the effective base directory for spill files.
      *
      * @param configuredDir the user-supplied value (may be blank/null)

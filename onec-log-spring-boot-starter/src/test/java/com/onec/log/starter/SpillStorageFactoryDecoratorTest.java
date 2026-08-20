@@ -87,6 +87,47 @@ class SpillStorageFactoryDecoratorTest {
         }
     }
 
+    /**
+     * The property must reach the writer, not just validate. A test that builds a writer from ready
+     * settings would not see a broken "property → constructor" hand-off.
+     */
+    @Test
+    void passesCloseDrainTimeoutToTheFallbackWriter() throws Exception {
+        OnecLogSpillProperties spillConfig = createSpillConfig(tempDir.toString());
+        spillConfig.setCloseDrainTimeoutMs(7500);
+        when(delegate.createStorage("testdb")).thenReturn(new SimpleWriter());
+
+        SpillStorageFactoryDecorator decorator = new SpillStorageFactoryDecorator(delegate, spillConfig, null);
+
+        try (EventLogWriter result = decorator.createStorage("testdb")) {
+            assertThat(((FallbackEventLogWriter) result).getCloseBudget().drainTimeoutMs()).isEqualTo(7500L);
+        }
+    }
+
+    /**
+     * The drain spends the exporter's close budget rather than adding to it, so the writer needs to know
+     * how large that budget is. {@code max(1, graceful + force)} mirrors
+     * {@code EventLogExporter.closeResourcesInParallel} — with both timeouts at zero the budget floors at
+     * one second instead of collapsing to nothing.
+     */
+    @Test
+    void passesCloseBudgetFromShutdownSettings() throws Exception {
+        OnecLogSpillProperties spillConfig = createSpillConfig(tempDir.toString());
+        when(delegate.createStorage("testdb")).thenReturn(new SimpleWriter());
+
+        SpillStorageFactoryDecorator decorator =
+                new SpillStorageFactoryDecorator(delegate, spillConfig, null, 10, 1);
+        try (EventLogWriter result = decorator.createStorage("testdb")) {
+            assertThat(((FallbackEventLogWriter) result).getCloseBudget().budgetMs()).isEqualTo(11_000L);
+        }
+
+        SpillStorageFactoryDecorator zeroed =
+                new SpillStorageFactoryDecorator(delegate, spillConfig, null, 0, 0);
+        try (EventLogWriter result = zeroed.createStorage("testdb")) {
+            assertThat(((FallbackEventLogWriter) result).getCloseBudget().budgetMs()).isEqualTo(1_000L);
+        }
+    }
+
     @Test
     void createStorageWithNonCircuitBreakerAwareWriterStillWorks() throws Exception {
         OnecLogSpillProperties spillConfig = createSpillConfig(tempDir.toString());

@@ -30,6 +30,15 @@ public class ExportMetrics {
     private static final String TAG_DESTINATION = "destination";
     private static final String TAG_EXPORTER = "exporter";
     private static final String TAG_SOURCE = "source";
+    private static final String TAG_REASON = "reason";
+
+    /** {@code reason} for events dropped from the queue while the pipeline was shutting down. */
+    public static final String DISCARD_REASON_SHUTDOWN = "shutdown";
+    /** {@code reason} for events the producer could not enqueue because the queue was full on cancel. */
+    public static final String DISCARD_REASON_QUEUE_FULL_ON_CANCEL = "queue_full_on_cancel";
+
+    private static final Set<String> DISCARD_REASONS =
+            Set.of(DISCARD_REASON_SHUTDOWN, DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
 
     private final AtomicBoolean cardinalityWarned = new AtomicBoolean(false);
     private final Set<String> trackedExporters = ConcurrentHashMap.newKeySet();
@@ -39,6 +48,10 @@ public class ExportMetrics {
     private final ConcurrentMap<String, Counter> counters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Timer> timers = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> lostCounters = new ConcurrentHashMap<>();
+    // Keyed by destination + exporter + reason — unlike the older maps above, which key on the
+    // exporter name alone and therefore collapse one exporter writing to two destinations into a
+    // single series. A new meter family has no backwards-compatibility excuse for that.
+    private final ConcurrentMap<DiscardKey, Counter> discardedCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> readCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Timer> readTimers = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> queryCounters = new ConcurrentHashMap<>();
@@ -53,6 +66,7 @@ public class ExportMetrics {
     private final ConcurrentMap<String, Counter> spillReplayedCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> spillDroppedCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> spillBufferFullCounters = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Counter> spillDrainTimeoutCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> spillEvictedTtlCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Counter> spillEvictedSizeCounters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Timer> spillReplayTimers = new ConcurrentHashMap<>();
@@ -82,6 +96,7 @@ public class ExportMetrics {
         counters.computeIfAbsent(destination, this::createCounter);
         timers.computeIfAbsent(destination, this::createTimer);
         lostCounters.computeIfAbsent(destination, this::createLostCounter);
+        DISCARD_REASONS.forEach(reason -> discardedCounter(destination, null, reason));
     }
 
     public void initializeForExporter(String destination, String exporterName) {
@@ -91,6 +106,7 @@ public class ExportMetrics {
         counters.computeIfAbsent(effectiveName, _ -> createCounterWithExporter(destination, effectiveName));
         timers.computeIfAbsent(effectiveName, _ -> createTimerWithExporter(destination, effectiveName));
         lostCounters.computeIfAbsent(effectiveName, _ -> createLostCounterWithExporter(destination, effectiveName));
+        DISCARD_REASONS.forEach(reason -> discardedCounter(destination, effectiveName, reason));
     }
 
     public MeterRegistry getRegistry() {
@@ -190,6 +206,19 @@ public class ExportMetrics {
         timer.record(lag);
     }
 
+    /**
+     * Records events that will never reach the destination.
+     *
+     * <p><strong>Restricted:</strong> only {@code EventLogExporter} and
+     * {@code FallbackEventLogWriter} may call this (or the tagged overload below). A storage that
+     * accounts its own failure double-counts — the exception it raises is normally retriable, so the
+     * batch is spilled and replayed rather than lost, and the exporter accounts the outcome anyway.
+     * See the ownership contract on {@code EventLogExporter.WriteOutcome}; it is enforced by
+     * {@code LostAccountingOwnershipTest}.
+     *
+     * @param destination storage backend name (low-cardinality)
+     * @param count       number of lost events; non-positive values are ignored
+     */
     public void recordLostItems(String destination, int count) {
         if (count <= 0) {
             return;
@@ -199,6 +228,14 @@ public class ExportMetrics {
         counter.increment(count);
     }
 
+    /**
+     * Per-exporter variant of {@link #recordLostItems(String, int)}; the same ownership restriction
+     * applies.
+     *
+     * @param destination  storage backend name (low-cardinality)
+     * @param exporterName exporter name, guarded against cardinality explosion
+     * @param count        number of lost events; non-positive values are ignored
+     */
     public void recordLostItems(String destination, String exporterName, int count) {
         if (count <= 0) {
             return;
@@ -207,6 +244,56 @@ public class ExportMetrics {
         Counter counter = lostCounters.computeIfAbsent(effectiveName,
                 _ -> createLostCounterWithExporter(destination, effectiveName));
         counter.increment(count);
+    }
+
+    /**
+     * Records events dropped before they were ever dispatched to a writer — so the cursor watermark
+     * never moved past them and, with a persisted cursor, they are re-read after a restart.
+     *
+     * <p>Deliberately <em>not</em> {@code events.lost}: counting a restart's queue remainder as loss
+     * inflates the very SLO metric this pipeline is judged on, in its most common situation. The
+     * caller decides which it is — the exporter accounts a discard only when it can persist its
+     * cursor, and a real loss otherwise.
+     *
+     * <p>Caveat for dashboards: a discard is not a delivery guarantee. If the {@code .lgp} file is
+     * rotated away by 1C before the restart, the reader falls back to a fresh position and those
+     * events are gone after all.
+     *
+     * @param destination  storage backend name (low-cardinality)
+     * @param exporterName exporter name, or null when the exporter is not named
+     * @param reason       one of {@link #DISCARD_REASON_SHUTDOWN},
+     *                     {@link #DISCARD_REASON_QUEUE_FULL_ON_CANCEL}
+     * @param count        number of discarded events; non-positive values are ignored
+     */
+    public void recordDiscarded(String destination, @Nullable String exporterName,
+                                String reason, int count) {
+        if (count <= 0) {
+            return;
+        }
+        String effectiveName = exporterName != null ? guardCardinality(exporterName) : null;
+        discardedCounter(destination, effectiveName, reason).increment(count);
+    }
+
+    /**
+     * Key of {@link #discardedCounters}. A record rather than a concatenated string because exporter
+     * names come from user configuration: whichever separator we picked could appear inside a name,
+     * collide two keys and make {@link #unregisterExporter(String)} remove a series that belongs to a
+     * different exporter.
+     */
+    private record DiscardKey(String destination, @Nullable String exporter, String reason) {}
+
+    private Counter discardedCounter(String destination, @Nullable String exporterName, String reason) {
+        DiscardKey key = new DiscardKey(destination, exporterName, reason);
+        return discardedCounters.computeIfAbsent(key, _ -> {
+            Counter.Builder builder = Counter.builder("onec.log.events.discarded")
+                    .description("Events dropped before dispatch; re-read on restart when the cursor persists")
+                    .tag(TAG_DESTINATION, destination)
+                    .tag(TAG_REASON, reason);
+            if (exporterName != null) {
+                builder.tag(TAG_EXPORTER, exporterName);
+            }
+            return builder.register(registry);
+        });
     }
 
     private Counter createLostCounter(String destination) {
@@ -407,6 +494,27 @@ public class ExportMetrics {
     }
 
     /**
+     * Records that {@code FallbackEventLogWriter.close()} armed the spill buffer while writes were
+     * still in flight, i.e. the drain ran out of budget.
+     *
+     * <p><strong>Counts occurrences, not events.</strong> One increment per close that gave up, no
+     * matter how many writes were outstanding: the decorator tracks a count of batches, and how many
+     * events each holds is not known there. A counter scaled by batches would invite comparison with
+     * {@code onec.log.events.lost}, which counts events. The number of outstanding writes goes to the
+     * WARN line instead; the resulting loss, if any, shows up in {@code onec.log.events.lost}.
+     *
+     * @param destination storage backend name
+     */
+    public void recordSpillDrainTimeout(String destination) {
+        Counter counter = spillDrainTimeoutCounters.computeIfAbsent(destination, d ->
+                Counter.builder("onec.log.spill.drain.timeout")
+                    .description("Number of times the close-time spill drain expired with writes in flight")
+                    .tag(TAG_DESTINATION, d)
+                    .register(registry));
+        counter.increment();
+    }
+
+    /**
      * Records spill files evicted during cleanup.
      *
      * @param destination        storage backend name
@@ -572,6 +680,15 @@ public class ExportMetrics {
         String suffix = ":" + exporterName;
         spilledExportCounters.entrySet().removeIf(entry -> {
             if (entry.getKey().endsWith(suffix)) {
+                removeMeter(entry.getValue());
+                return true;
+            }
+            return false;
+        });
+        // discardedCounters are keyed by a record, so the exporter is matched exactly — no
+        // separator to be confused by a name that happens to contain one.
+        discardedCounters.entrySet().removeIf(entry -> {
+            if (exporterName.equals(entry.getKey().exporter())) {
                 removeMeter(entry.getValue());
                 return true;
             }

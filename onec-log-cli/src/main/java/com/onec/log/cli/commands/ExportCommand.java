@@ -97,7 +97,10 @@ public class ExportCommand implements Callable<Integer> {
 
     @Option(names = {"--es-deterministic-ids"},
             description = "Use deterministic document _id derived from (fileName, endPosition) for exactly-once dedup on retry. "
-                    + "Default: false (auto-generated _id, ~10-20% higher throughput, may produce duplicates only on the in-flight retried batch).")
+                    // "%%" — picocli runs descriptions through String.format, so a literal percent
+                    // must be escaped; otherwise "% h" is parsed as a format specifier, formatting
+                    // fails and the whole description is printed raw, with "%n" left unresolved.
+                    + "Default: false (auto-generated _id, ~10-20%% higher throughput, may produce duplicates only on the in-flight retried batch).")
     private boolean elasticSearchDeterministicIds;
 
     @Option(names = {"--es-refresh-interval"},
@@ -126,7 +129,10 @@ public class ExportCommand implements Callable<Integer> {
 
     @Option(names = {"--os-deterministic-ids"},
             description = "Use deterministic document _id derived from (fileName, endPosition) for exactly-once dedup on retry. "
-                    + "Default: false (auto-generated _id, ~10-20% higher throughput, may produce duplicates only on the in-flight retried batch).")
+                    // "%%" — picocli runs descriptions through String.format, so a literal percent
+                    // must be escaped; otherwise "% h" is parsed as a format specifier, formatting
+                    // fails and the whole description is printed raw, with "%n" left unresolved.
+                    + "Default: false (auto-generated _id, ~10-20%% higher throughput, may produce duplicates only on the in-flight retried batch).")
     private boolean openSearchDeterministicIds;
 
     @Option(names = {"--os-refresh-interval"},

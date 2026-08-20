@@ -5,10 +5,10 @@ import org.slf4j.LoggerFactory;
 
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.spill.SpilledToBufferException;
+import com.onec.log.exporter.util.ExceptionUtils;
 
 import java.util.Objects;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 
@@ -114,11 +114,7 @@ public final class ExponentialBackoffRetry implements RetryStrategy {
     }
 
     private static boolean isNonRetryable(Exception e) {
-        Throwable cause = (e instanceof ExecutionException && e.getCause() != null)
-                ? e.getCause() : e;
-        if (cause instanceof CompletionException && cause.getCause() != null) {
-            cause = cause.getCause();
-        }
+        Throwable cause = ExceptionUtils.unwrapCompletion(e);
         return cause instanceof CircuitBreakerOpenException
                 || cause instanceof RetryExhaustedException
                 || cause instanceof SpilledToBufferException;

@@ -1,6 +1,7 @@
 package com.onec.log.server.health;
 
 import com.onec.log.starter.OnecLogProperties;
+import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -35,7 +36,7 @@ class ClickHouseHealthIndicatorTest {
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         }
@@ -49,9 +50,65 @@ class ClickHouseHealthIndicatorTest {
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
+        }
+    }
+
+    @Nested
+    @DisplayName("Pool isolation")
+    class PoolIsolation {
+
+        @Test
+        @DisplayName("health uses its own small pool and never touches ClickHouseClient's shared pools")
+        void healthUsesItsOwnPool() {
+            OnecLogClickHouseProperties clickHouse = new OnecLogClickHouseProperties();
+            clickHouse.setEnabled(true);
+            clickHouse.setUrl("jdbc:clickhouse://host:8123/logs");
+            properties.setClickhouse(clickHouse);
+
+            HikariDataSource dataSource = new ClickHouseHealthIndicator(properties).createClient();
+
+            // Пулы ClickHouseClient общие на пару (URL, база), и создаёт пул первый пришедший.
+            // Индикатор поднимается вместе с контекстом и вполне может опередить экспортёры, оставив
+            // им свои настройки — ровно тот класс дефектов, который чинили в #10.
+            assertThat(dataSource.getPoolName()).isEqualTo("ClickHouseHealthPool");
+            assertThat(dataSource.getMaximumPoolSize()).isEqualTo(2);
+            assertThat(dataSource.getMinimumIdle()).isZero();
+            assertThat(dataSource.getInitializationFailTimeout()).isEqualTo(-1);
+            assertThat(dataSource.getJdbcUrl()).isEqualTo("jdbc:clickhouse://host:8123/logs");
+            dataSource.close();
+        }
+
+        @Test
+        @DisplayName("falls back to the system database when the URL has none")
+        void fallsBackToSystemDatabase() {
+            OnecLogClickHouseProperties clickHouse = new OnecLogClickHouseProperties();
+            clickHouse.setEnabled(true);
+            clickHouse.setUrl("jdbc:clickhouse://host:8123");
+            properties.setClickhouse(clickHouse);
+
+            HikariDataSource dataSource = new ClickHouseHealthIndicator(properties).createClient();
+
+            // Раньше ветка сравнивала extractDatabaseName(...) с null и потому не срабатывала
+            // никогда: проверка живости ходила в рабочую базу вместо системной.
+            assertThat(dataSource.getJdbcUrl()).isEqualTo("jdbc:clickhouse://host:8123/system");
+            dataSource.close();
+        }
+
+        @Test
+        @DisplayName("keeps the database from the URL, so the reported detail does not change")
+        void keepsDatabaseFromUrl() {
+            OnecLogClickHouseProperties clickHouse = new OnecLogClickHouseProperties();
+            clickHouse.setEnabled(true);
+            clickHouse.setUrl("jdbc:clickhouse://host:8123/default");
+            properties.setClickhouse(clickHouse);
+
+            HikariDataSource dataSource = new ClickHouseHealthIndicator(properties).createClient();
+
+            assertThat(dataSource.getJdbcUrl()).isEqualTo("jdbc:clickhouse://host:8123/default");
+            dataSource.close();
         }
     }
 
@@ -70,7 +127,7 @@ class ClickHouseHealthIndicatorTest {
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             if (health.getDetails().containsKey("message")) {
@@ -93,7 +150,7 @@ class ClickHouseHealthIndicatorTest {
             properties.setClickhouse(clickHouse);
 
             ClickHouseHealthIndicator indicator = new ClickHouseHealthIndicator(properties);
-            Health health = indicator.health();
+            Health health = HealthIndicatorTestSupport.refreshedHealth(indicator);
 
             assertThat(health.getStatus()).isEqualTo(Status.DOWN);
             if (health.getDetails().containsKey("message")) {

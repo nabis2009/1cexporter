@@ -25,6 +25,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,6 +56,30 @@ public class EventLogFileReader implements Closeable {
     private final AtomicReference<Thread> watcherThread = new AtomicReference<>();
     private final AtomicBoolean watcherRunning = new AtomicBoolean(false);
     private final AtomicReference<LgpReader> lgpReader = new AtomicReference<>();
+
+    /** How long to wait between drain rounds; short enough to be invisible, long enough not to spin. */
+    private static final long DRAIN_POLL_SLICE_MS = 50L;
+
+    /**
+     * Rotation state. Confined to the reading thread: {@link #readNextEventLogItem} is the only
+     * entry point that touches it, and it is single-threaded per exporter by construction.
+     */
+    private @Nullable File pendingRotationTarget;
+    private long drainDeadlineNanos;
+    private int drainedEvents;
+
+    /**
+     * Paths of {@code .lgp} files that legitimately sit behind the current one: everything present
+     * in the folder when the selector first scanned it (history kept by retention, files already
+     * read before a resume) plus every file this reader has finished with. A file with a smaller
+     * name that is <em>not</em> in this set appeared after the export started — that is the anomaly
+     * (an archive restored into a live folder) worth a WARN; warning about the normal history would
+     * bury the signal in noise. Also dedups the WARN: a path is logged at most once.
+     */
+    private final Set<String> knownOlderFiles = ConcurrentHashMap.newKeySet();
+
+    /** Set after the first folder scan with an open reader has grandfathered the existing history. */
+    private boolean olderFilesBaselined;
 
     /** @apiNote Exposed for tests only; production always supplies converter/metrics via the full constructor. */
     public EventLogFileReader(EventLogReaderSettings settings) {
@@ -93,6 +119,14 @@ public class EventLogFileReader implements Closeable {
         }
     }
 
+    /**
+     * Имя текущего читаемого {@code .lgp}.
+     *
+     * @return {@code null}, пока файл не выбран — до первого чтения и после того, как читатель
+     *         отпустил закрытый файл. Единственный вызывающий,
+     *         {@code EventLogExporter.checkFileChange}, эту ветку уже обрабатывает.
+     */
+    @Nullable
     public String getLgpFileName() {
         LgpReader currentReader = lgpReader.get();
         return currentReader != null ? currentReader.getLgpFileName() : null;
@@ -136,7 +170,10 @@ public class EventLogFileReader implements Closeable {
 
     private void initializeReaderAndWatcher() {
         if (lgpReader.get() == null) {
-            setNextLgpReader();
+            File first = findNextLgpFile();
+            if (first != null) {
+                switchTo(first);
+            }
         }
 
         if (settings.isLiveMode() && watcherThread.get() == null) {
@@ -145,26 +182,118 @@ public class EventLogFileReader implements Closeable {
     }
 
     private EventLogItem processItem(EventLogItem item) {
+        if (pendingRotationTarget != null) {
+            drainedEvents++;
+        }
         long newItemId = settings.getItemId().incrementAndGet();
         return item.withId(newItemId);
     }
 
+    /**
+     * Decides what to do after the current reader returned {@code null}.
+     *
+     * <p>The rotation drain lives here. When a newer {@code .lgp} shows up, the old one is not
+     * abandoned on the spot: 1C keeps appending to it for a while after creating the successor, and
+     * a {@code null} only means "nothing readable right now". Switching immediately drops whatever
+     * lands in that window, and the reader never comes back — the tail is gone for good.
+     *
+     * <p>The candidate is captured once, at the start of the drain, and the switch goes to that file
+     * even if the deadline expires. This is about determinism and cost rather than correctness: it
+     * pins the target against retention removing it or a newer file appearing mid-drain, keeps the
+     * WARN naming the file that was actually found, and avoids re-listing the directory on every
+     * round — at a 50 ms slice and a 2 s deadline that is up to forty listings per rotation.
+     *
+     * @return {@code true} to keep reading, {@code false} to end the session
+     */
     private boolean tryAdvanceReaderOrWait(com.onec.log.core.CancellationToken cancellationToken) {
-        if (setNextLgpReader()) {
+        LgpReader currentReader = lgpReader.get();
+        if (currentReader == null) {
+            File next = findNextLgpFile();
+            if (next != null) {
+                switchTo(next);
+                return true;
+            }
+            return settings.isLiveMode() && waitForLiveUpdates(cancellationToken);
+        }
+
+        if (pendingRotationTarget == null) {
+            File next = findNextLgpFile();
+            if (next == null) {
+                return settings.isLiveMode() ? waitForLiveUpdates(cancellationToken) : false;
+            }
+            pendingRotationTarget = next;
+            drainDeadlineNanos = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(settings.getRotationDrainTimeoutMs());
+            drainedEvents = 0;
+        }
+
+        if (currentReader.isAtCleanEndOfStream()) {
+            completeRotation(currentReader, false);
+            return true;
+        }
+        if (System.nanoTime() - drainDeadlineNanos >= 0) {
+            completeRotation(currentReader, true);
             return true;
         }
 
-        if (!settings.isLiveMode()) {
-            return false;
-        }
+        // Give the old file a moment to receive its tail. Without this the caller's loop spins
+        // read -> null -> here -> read for the whole drain window, on every rotation of every info
+        // base. The signal machinery already exists; only its timeout contract differs — see below.
+        return awaitDrainSlice(cancellationToken);
+    }
 
-        return waitForLiveUpdates(cancellationToken);
+    private void completeRotation(LgpReader currentReader, boolean deadlineExpired) {
+        File target = pendingRotationTarget;
+        if (deadlineExpired) {
+            logger.warn("Old .lgp '{}' is still being written {}ms after '{}' appeared; switching anyway "
+                            + "({} event(s) drained). Events appended to the old file from now on are lost.",
+                    currentReader.getLgpFileName(),
+                    settings.getRotationDrainTimeoutMs(), target.getName(), drainedEvents);
+            parserMetrics.recordRotationForced(currentReader.getLgpFileName());
+        } else if (drainedEvents > 0) {
+            logger.debug("Drained {} trailing event(s) from '{}' before switching to '{}'",
+                    drainedEvents, currentReader.getLgpFileName(), target.getName());
+        }
+        pendingRotationTarget = null;
+        drainedEvents = 0;
+        switchTo(target);
+    }
+
+    /**
+     * Waits a short slice for the watcher signal, treating a timeout as "nothing arrived, carry on".
+     *
+     * <p>{@link #waitForSignal} throws {@link TimeoutException} when the slice elapses, and its only
+     * other caller ({@link #waitForLiveUpdates}) turns that into an
+     * {@code EventLogReaderTimeoutException} — an aborted read session. That contract is right there
+     * and wrong here: a quiet 50 ms during a drain is the normal case, and letting it propagate would
+     * kill the exporter on every rotation.
+     *
+     * <p>The pending signal is consumed first. At rotation time it is almost always raised — the
+     * watcher sets it for the new file's creation and for every append to the old one — and
+     * {@link #waitForSignal} returns immediately while it stays set, which would turn this slice
+     * into a no-op and the drain into a busy-spin. Consuming it is safe: every drain round re-reads
+     * the old file anyway, and the rotation target is already captured, so no wake-up is lost.
+     *
+     * @return {@code false} when the thread was interrupted — the session is ending, so stop the
+     *         drain instead of spinning until the deadline and force-switching on the way out
+     */
+    private boolean awaitDrainSlice(com.onec.log.core.CancellationToken cancellationToken) {
+        resetSignal();
+        try {
+            waitForSignal(cancellationToken, DRAIN_POLL_SLICE_MS);
+        } catch (InterruptedException _) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (TimeoutException _) {
+            // Expected: no new data within the slice. Keep draining until EOF or the deadline.
+        }
+        return true;
     }
 
     private boolean waitForLiveUpdates(com.onec.log.core.CancellationToken cancellationToken) {
         resetSignal();
         try {
-            waitForSignal(cancellationToken, settings.getReadingTimeout());
+            waitForSignal(cancellationToken, settings.getReadingTimeoutMs());
             resetSignal();
             return true;
         } catch (InterruptedException _) {
@@ -196,48 +325,102 @@ public class EventLogFileReader implements Closeable {
         }
     }
 
-    private boolean setNextLgpReader() {
+    /**
+     * Finds the next {@code .lgp} to read, without touching the current reader.
+     *
+     * <p><strong>Forward-only once a file is open.</strong> With a live reader the candidate is the
+     * smallest file name strictly greater than the current one; {@code lastModified} takes part only
+     * in the very first selection, where there is nothing to compare against. 1C names {@code .lgp}
+     * files after the period they cover with a fixed width, so lexicographic order is chronological
+     * order.
+     *
+     * <p>Selecting by {@code lastModified} with a live reader produced a ping-pong: once 1C appended
+     * to C1 after the switch to C2, {@code C1.lastModified > C2.lastModified} again, C1 sorts first
+     * by name, and {@link #switchTo} reopens it with {@code startOffset = 0} — the whole file is
+     * re-read, then C2, then C1 again for as long as both keep growing. No data is lost
+     * (at-least-once), but the duplicate stream gets fresh increasing ids, so the cursor's
+     * monotonicity guard cannot filter it and the persisted position keeps jumping back by
+     * {@code (fileName, endPosition)}.
+     *
+     * <p>The cost is that a file appearing later with a smaller name is skipped — an operator
+     * restoring an archived {@code .lgp} into a live folder, essentially. Skipping is the better
+     * trade against re-reading from zero, but it is not silent: it is logged once per file, because
+     * dropping an entire journal file quietly is exactly the class of defect this change fixes.
+     * Only genuinely new arrivals are logged — the history already in the folder (retention,
+     * files read before a resume, files this reader finished with) is tracked in
+     * {@link #knownOlderFiles} and skipped quietly, since skipping it is the correct steady state.
+     */
+    private @Nullable File findNextLgpFile() {
         readerLock.lock();
         try {
-            long currentReaderLastWriteDateTime = Long.MIN_VALUE;
             LgpReader currentReader = lgpReader.get();
-
-            if (currentReader != null) {
-                currentReaderLastWriteDateTime = new File(currentReader.getLgpPath()).lastModified();
-            } else if (settings.getSkipEventsBeforeDate() != null) {
-                currentReaderLastWriteDateTime = settings.getSkipEventsBeforeDate()
-                        .atZone(settings.getTimeZone()).toInstant().toEpochMilli() - 1000;
-            }
 
             File folder = new File(settings.getLogFolder());
             File[] filesArr = folder.listFiles((d, name) -> name.toLowerCase(Locale.ROOT).endsWith(".lgp"));
-
-            if (filesArr == null) return false;
+            if (filesArr == null) {
+                return null;
+            }
 
             List<File> files = Arrays.asList(filesArr);
             files.sort(Comparator.comparing(File::getName).thenComparingLong(File::lastModified));
 
-            File nextFile = null;
-            for (File f : files) {
-                if (f.lastModified() > currentReaderLastWriteDateTime &&
-                        (currentReader == null || !f.getPath().equals(currentReader.getLgpPath()))) {
-                    nextFile = f;
-                    break;
-                }
-            }
+            return currentReader == null
+                    ? findFirstByModificationTime(files)
+                    : findFirstAfter(files, currentReader);
+        } finally {
+            readerLock.unlock();
+        }
+    }
 
-            if (nextFile == null) {
-                return false;
+    /** Initial selection: nothing is open yet, so {@code skipEventsBeforeDate} is the only bound. */
+    private @Nullable File findFirstByModificationTime(List<File> files) {
+        long threshold = Long.MIN_VALUE;
+        if (settings.getSkipEventsBeforeDate() != null) {
+            threshold = settings.getSkipEventsBeforeDate()
+                    .atZone(settings.getTimeZone()).toInstant().toEpochMilli() - 1000;
+        }
+        for (File f : files) {
+            if (f.lastModified() > threshold) {
+                return f;
             }
+        }
+        return null;
+    }
 
+    /** Forward-only selection by name; see {@link #findNextLgpFile()}. */
+    private @Nullable File findFirstAfter(List<File> files, LgpReader currentReader) {
+        String currentName = currentReader.getLgpFileName();
+        File next = null;
+        for (File f : files) {
+            int order = f.getName().compareTo(currentName);
+            if (order > 0) {
+                next = f;
+                break;
+            }
+            // The list is sorted by name, so every older file precedes the break above and this
+            // classification is complete even when a successor is found mid-list.
+            if (order < 0 && knownOlderFiles.add(f.getPath()) && olderFilesBaselined) {
+                logger.warn("Skipping .lgp file '{}': it appeared after the export started, but its name "
+                                + "sorts before the file being read ('{}'). Reading it would mean going "
+                                + "backwards and re-exporting from offset 0. If this file was restored "
+                                + "from an archive, export it separately.",
+                        f.getName(), currentName);
+            }
+        }
+        olderFilesBaselined = true;
+        return next;
+    }
+
+    private void switchTo(File nextFile) {
+        readerLock.lock();
+        try {
             LgpReader newReader = createLgpReader(nextFile.getPath());
-
             LgpReader oldReader = lgpReader.getAndSet(newReader);
             if (oldReader != null) {
+                // The file this reader just finished with is now legitimate history, not an anomaly.
+                knownOlderFiles.add(oldReader.getLgpPath());
                 oldReader.close();
             }
-
-            return true;
         } finally {
             readerLock.unlock();
         }

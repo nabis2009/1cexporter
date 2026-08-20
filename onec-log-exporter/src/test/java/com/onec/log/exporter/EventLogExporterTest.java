@@ -6,11 +6,13 @@ import com.onec.log.core.EventLogPositionWriter;
 import com.onec.log.core.EventLogReader;
 import com.onec.log.core.EventLogReaderFactory;
 import com.onec.log.core.EventLogWriter;
+import com.onec.log.core.exception.EventLogReaderTimeoutException;
 import com.onec.log.core.exception.LogFileNotFoundException;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.spill.SpilledToBufferException;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.testkit.TestDataGenerator;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -235,12 +237,8 @@ class EventLogExporterTest {
         when(writer.writeEventLogDataAsync(any()))
             .thenReturn(CompletableFuture.failedFuture(new RuntimeException("Permanent failure")));
 
-        CountDownLatch lostItemsLatch = new CountDownLatch(1);
-        ExportMetrics metrics = mock(ExportMetrics.class);
-        doAnswer(_ -> {
-            lostItemsLatch.countDown();
-            return null;
-        }).when(metrics).recordLostItems(anyString(), anyInt());
+        var registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
 
         EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics);
         AtomicBoolean token = new AtomicBoolean(false);
@@ -254,12 +252,14 @@ class EventLogExporterTest {
         });
         thread.start();
 
-        lostItemsLatch.await(5, TimeUnit.SECONDS);
+        await().atMost(5, SECONDS).until(() -> counterTotal(registry, "onec.log.events.lost") > 0);
         token.set(true);
         thread.join(2000);
-
-        verify(metrics, atLeastOnce()).recordLostItems(anyString(), anyInt());
         exporter.close();
+
+        // The single item is accounted once, by the exporter — the writer is not a spill decorator,
+        // so nobody else owns the outcome.
+        Assertions.assertEquals(1L, counterTotal(registry, "onec.log.events.lost"));
     }
 
     @Test
@@ -484,18 +484,34 @@ class EventLogExporterTest {
             return new CompletableFuture<>();
         });
 
-        ExportMetrics metrics = mock(ExportMetrics.class);
+        var registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
         try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics)) {
             AtomicBoolean token = new AtomicBoolean(false);
             Thread thread = startExporterInBackground(exporter, token);
 
             Assertions.assertTrue(allItemsRead.await(5, TimeUnit.SECONDS), "All items should be read within timeout");
             Assertions.assertTrue(writerBlocked.await(5, TimeUnit.SECONDS), "Writer should be blocked within timeout");
+
+            long startNanos = System.nanoTime();
             token.set(true);
             thread.join(5000);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
-            verify(metrics, atLeastOnce()).recordLostItems(anyString(), intThat(n -> n > 0));
+            // The hung writer never returns, so every read event is lost — counted once each, not
+            // once per drain thread plus once by the shutdown sweep.
+            Assertions.assertEquals((long) totalItems, counterTotal(registry, "onec.log.events.lost"),
+                    "every read event must be counted lost exactly once");
+            Assertions.assertTrue(elapsedMs < 6_000,
+                    "shutdown must fit graceful(1s) + force(1s) + margin, took " + elapsedMs + "ms");
         }
+    }
+
+    /** Sums all counters registered under {@code name}, regardless of tags. */
+    private static long counterTotal(SimpleMeterRegistry registry, String name) {
+        return (long) registry.find(name).counters().stream()
+                .mapToDouble(io.micrometer.core.instrument.Counter::count)
+                .sum();
     }
 
     @Test
@@ -736,18 +752,37 @@ class EventLogExporterTest {
         return thread;
     }
 
+    /**
+     * Стабит читателя на {@code totalItems} элементов и возвращает защёлку, которая опускается,
+     * когда последний из них <em>уже поставлен в очередь</em> экспортёра.
+     *
+     * <p>Момент важен для тестов, которые сразу после защёлки просят отмену. Считать выдачу
+     * последнего элемента нельзя: между «читатель вернул элемент» и «элемент в очереди» лежит
+     * {@code dispatchReadItem}, и отмена, пришедшая в это окно, отправляет элемент в
+     * {@code queue.offer} по cancel-ветке — а при полной очереди (здесь ёмкость
+     * {@code portion × collectedFactor} меньше числа элементов) он отбрасывается как
+     * {@code DISCARD_REASON_QUEUE_FULL_ON_CANCEL}. Отсюда классический «минус ровно один».
+     * Защёлка опускается на <em>запросе следующего</em> элемента: продюсер обращается к читателю
+     * снова только после {@code dispatchReadItem}, а {@code enqueueBlocking} держит его до
+     * успешного {@code offer}, поэтому N+1-й вызов — доказательство того, что N-й элемент в очереди.
+     *
+     * <p>По исчерпании элементов бросается {@link EventLogReaderTimeoutException}, а не
+     * возвращается {@code null}: именно так ведёт себя продовый читатель в live-режиме
+     * ({@code EventLogFileReader.waitForLiveUpdates}). С {@code null} экспортёр не считает себя
+     * догнавшим хвост (мок-настройки дают {@code isLoadArchive() == false}), не делает
+     * {@code pauseIfIdle} и до конца теста крутит горячий цикл на моке, копя вызовы в
+     * invocation container Mockito — что само по себе дестабилизирует тайминги.
+     */
     private CountDownLatch setupReaderWithNItems(int totalItems) {
         AtomicInteger readCount = new AtomicInteger(0);
         CountDownLatch allItemsRead = new CountDownLatch(1);
         when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
             int count = readCount.incrementAndGet();
-            if (count <= totalItems) {
-                if (count == totalItems) {
-                    allItemsRead.countDown();
-                }
-                return TestDataGenerator.createMinimal();
+            if (count > totalItems) {
+                allItemsRead.countDown();
+                throw new EventLogReaderTimeoutException("no more events");
             }
-            return null;
+            return TestDataGenerator.createMinimal();
         });
         return allItemsRead;
     }

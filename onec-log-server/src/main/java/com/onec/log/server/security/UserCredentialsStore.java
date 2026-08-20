@@ -10,9 +10,12 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -46,13 +49,23 @@ public class UserCredentialsStore {
     @SuppressWarnings("java:S6437") // Default password is intentional for first-time setup
     private static final String DEFAULT_ADMIN_PASSWORD = "admin";
 
+    private static final String TEMP_FILE_PREFIX = "users";
+    private static final String TEMP_FILE_SUFFIX = ".tmp";
+
+    /** Younger temporary files may belong to another instance sharing the directory. */
+    private static final Duration STALE_TEMP_FILE_AGE = Duration.ofMinutes(10);
+
     private void initializeIfNeeded() {
+        deleteStaleTempFiles(parentDirectory());
         if (!Files.exists(usersFile)) {
             log.warn("Users file not found at {}, creating with default credentials (admin/admin). "
                     + "Please change the default password after first login!", usersFile.toAbsolutePath());
             var defaultAdmin = UserCredentials.defaultAdmin(passwordEncoder.encode(DEFAULT_ADMIN_PASSWORD));
             saveAll(List.of(defaultAdmin));
         } else {
+            // Upgrade path: a file written by an earlier version carries the umask permissions and
+            // is never re-created on its own, so nothing else would ever narrow it.
+            RestrictedFiles.restrictExisting(usersFile);
             migrateIfNeeded();
         }
     }
@@ -225,9 +238,19 @@ public class UserCredentialsStore {
         return objectMapper.readValue(usersFile.toFile(), listType);
     }
 
+    /**
+     * Writes through a temporary file whose permissions are set at creation time.
+     *
+     * <p>Both details matter. {@code Files.write} on a fresh path creates it under the umask —
+     * typically {@code 0644}, i.e. world-readable BCrypt hashes — and {@code ATOMIC_MOVE} then
+     * carries that mode onto the target, so tightening the target afterwards would leave a window.
+     * The temporary name is unique rather than a fixed {@code users.json.tmp} sibling: a leftover
+     * from a killed process would otherwise donate its own permissions to the new file.
+     */
     private void writeUsersToFile(List<UserCredentials> users) throws IOException {
-        ensureParentDirectoryExists();
-        Path tempFile = usersFile.resolveSibling(usersFile.getFileName() + ".tmp");
+        Path directory = parentDirectory();
+        ensureParentDirectoryExists(directory);
+        Path tempFile = RestrictedFiles.createTempFile(directory, TEMP_FILE_PREFIX, TEMP_FILE_SUFFIX);
         try {
             byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(users);
             Files.write(tempFile, content);
@@ -235,6 +258,17 @@ public class UserCredentialsStore {
         } finally {
             deleteTempFileSilently(tempFile);
         }
+    }
+
+    /**
+     * The users file may be configured as a bare name ({@code users.json}) — the defaults of the
+     * neighbouring {@code onec.log.server.*-file} properties are exactly that — in which case
+     * {@code getParent()} is {@code null} and {@code Files.createTempFile} would throw. Resolving
+     * against the working directory first keeps that configuration working.
+     */
+    private Path parentDirectory() {
+        Path parent = usersFile.toAbsolutePath().getParent();
+        return parent != null ? parent : Path.of(".");
     }
 
     private void atomicMove(Path tempFile) throws IOException {
@@ -254,10 +288,28 @@ public class UserCredentialsStore {
         }
     }
 
-    private void ensureParentDirectoryExists() throws IOException {
-        Path parent = usersFile.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+    private void ensureParentDirectoryExists(Path directory) throws IOException {
+        RestrictedFiles.createDirectories(directory);
+    }
+
+    /**
+     * Removes temporary files abandoned by a killed process. Only files older than
+     * {@link #STALE_TEMP_FILE_AGE} are touched: the directory can be shared with another instance
+     * (a {@code /config} volume mounted into two containers), and deleting a sibling's temporary
+     * file mid-write would break its {@code move}.
+     */
+    private void deleteStaleTempFiles(Path directory) {
+        Instant threshold = Instant.now().minus(STALE_TEMP_FILE_AGE);
+        try (DirectoryStream<Path> stale =
+                     Files.newDirectoryStream(directory, TEMP_FILE_PREFIX + "*" + TEMP_FILE_SUFFIX)) {
+            for (Path candidate : stale) {
+                if (Files.getLastModifiedTime(candidate).toInstant().isBefore(threshold)) {
+                    Files.deleteIfExists(candidate);
+                    log.info("Removed stale users file temporary: {}", candidate.toAbsolutePath());
+                }
+            }
+        } catch (IOException e) {
+            log.debug("Could not scan {} for stale temporary files: {}", directory, e.toString());
         }
     }
 }

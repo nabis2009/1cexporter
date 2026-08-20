@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
@@ -180,6 +181,34 @@ class EventLogControllerMockMvcTest {
                 .andExpect(status().isBadRequest());
 
         verifyNoInteractions(searchService);
+    }
+
+    @Test
+    @WithMockUser
+    void search_withPageAboveMax_shouldRejectAndNotCallService() throws Exception {
+        // Статический потолок страницы: до сервиса такой запрос не доходит вовсе.
+        mockMvc.perform(get("/api/events")
+                        .param("page", "1000001"))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(searchService);
+    }
+
+    @Test
+    @WithMockUser
+    void search_withOffsetOverflowingInt_shouldReturnBadRequestWithLimitInBody() throws Exception {
+        // Значения проходят @Min/@Max поштучно, а их произведение — нет: это ровно тот вход,
+        // который раньше переполнял int и давал отрицательный offset.
+        when(searchService.search(anyInt(), anyInt(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalArgumentException(
+                        "Requested offset 1000000000 (page=1000000, size=1000) exceeds the maximum "
+                                + "allowed search offset 100000; narrow the filters or use the export endpoint"));
+
+        mockMvc.perform(get("/api/events")
+                        .param("page", "1000000")
+                        .param("size", "1000"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("search offset")));
     }
 
     @Test

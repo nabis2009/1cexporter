@@ -35,11 +35,13 @@ public class EventLogSearchService {
 
     private final Optional<EventLogQueryService> queryService;
     private final int maxExportRecords;
+    private final int maxSearchOffset;
 
     public EventLogSearchService(Optional<EventLogQueryService> queryService,
                                  OnecLogProperties properties) {
         this.queryService = Objects.requireNonNull(queryService);
         this.maxExportRecords = Objects.requireNonNull(properties).getQuery().getMaxExportRecords();
+        this.maxSearchOffset = properties.getQuery().getMaxSearchOffset();
         if (queryService.isEmpty()) {
             log.warn("No EventLogQueryService configured: search and export will return empty results");
         }
@@ -52,8 +54,9 @@ public class EventLogSearchService {
             return emptyPage(page, size);
         }
 
+        int offset = resolveSearchOffset(page, size);
         EventLogSearchCriteria criteria = buildCriteria(level, module, event, from, to,
-                page * size, size);
+                offset, size);
 
         try {
             EventLogSearchResult result = queryService.get().searchEvents(criteria).join();
@@ -61,6 +64,39 @@ public class EventLogSearchService {
         } catch (CompletionException e) {
             throw unwrapCompletionException(e);
         }
+    }
+
+    /**
+     * Вычисляет смещение постранички и отбивает значения, которые нельзя отдавать в хранилище.
+     *
+     * <p>Произведение считается в {@code long}: в {@code int}-арифметике {@code page=2147484,
+     * size=1000} переполнялось и давало отрицательное смещение — то есть 400, но случайно, а не по
+     * замыслу. Тип {@code offset} в {@link EventLogSearchCriteria} при этом остаётся {@code int}:
+     * это публичный {@code record} в {@code onec-log-core}, смена компонента ломает сигнатуру
+     * аксессора и по правилам релиза означала бы MAJOR.
+     *
+     * <p>Второй лимит — {@code maxSearchOffset} — про стоимость, а не про переполнение: смещение в
+     * миллиарды записей превращает один GET в очень дорогой запрос, повторяемый сколько угодно раз.
+     * Верхнюю границу нельзя положить в сам {@code EventLogSearchCriteria}: {@code exportBatched}
+     * легитимно доходит до {@code maxExportRecords} (по умолчанию миллион), и любой потолок в core
+     * либо сломал бы экспорт, либо был бы бесполезно велик. Защита ставится там, где входит
+     * недоверенный ввод.
+     */
+    private int resolveSearchOffset(int page, int size) {
+        long computed = (long) page * size;
+        if (computed > maxSearchOffset) {
+            throw new IllegalArgumentException(
+                    "Requested offset " + computed + " (page=" + page + ", size=" + size
+                            + ") exceeds the maximum allowed search offset " + maxSearchOffset
+                            + "; narrow the filters or use the export endpoint");
+        }
+        // Сужение безопасно по построению: maxSearchOffset имеет тип int и @Min(1), поэтому
+        // проверка выше уже удержала computed в границах int. Отдельной ветки «> Integer.MAX_VALUE»
+        // здесь нет намеренно — при таком типе свойства она недостижима, а недостижимую ветку
+        // нельзя ни проверить тестом, ни поддерживать честно. Если свойство когда-нибудь станет
+        // long или снова получит семантику «0 = без ограничения», сужение надо пересмотреть вместе
+        // с ним: именно оно и давало исходный отрицательный offset.
+        return (int) computed;
     }
 
     /**

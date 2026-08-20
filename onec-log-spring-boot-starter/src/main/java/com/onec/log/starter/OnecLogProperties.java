@@ -94,6 +94,17 @@ public class OnecLogProperties {
     private int readingTimeout = 5;
 
     /**
+     * How long (in milliseconds) to keep draining the old {@code .lgp} after a newer one appears.
+     *
+     * <p>1C keeps appending to a file for a short while after creating its successor; switching on
+     * the first quiet moment would lose that tail permanently. The drain waits for a clean end of
+     * stream, bounded by this timeout so a file that never stops growing cannot stall the rotation.
+     * Expiry is reported with a WARN and the {@code onec.log.reader.rotation.forced} counter.
+     */
+    @Min(value = 1, message = "rotationDrainTimeoutMs must be at least 1")
+    private long rotationDrainTimeoutMs = 2000;
+
+    /**
      * Time zone for event timestamp conversion.
      * When empty or null, the system default time zone is used.
      */

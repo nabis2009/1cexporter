@@ -70,6 +70,21 @@ public class LogstashCursorStorage implements AutoCloseable {
     private final ScheduledExecutorService flushScheduler;
 
     /**
+     * Highest id already written to disk; guarded by {@link #lock}'s write lock.
+     *
+     * <p>Deliberately starts at {@link Long#MIN_VALUE} instead of being seeded from the cursor file:
+     * the guarantee this provides is monotonicity <em>within the lifetime of this instance</em>,
+     * which is exactly what was violated. Seeding from disk would add a failure mode far worse than
+     * the one being fixed — if the reader's id counter ever restarted below the persisted value, the
+     * new run could not write the cursor at all.
+     */
+    private long lastPersistedId = Long.MIN_VALUE;
+
+    /** Keeps the newer of two positions, ordered by id. Must stay side-effect free — see below. */
+    private static final java.util.function.BinaryOperator<EventLogPosition> KEEP_NEWER =
+            (current, next) -> current == null || next.getId() > current.getId() ? next : current;
+
+    /**
      * Creates a new cursor storage with the specified file path.
      *
      * @param cursorFilePath the path to the cursor file; must not be null
@@ -134,6 +149,20 @@ public class LogstashCursorStorage implements AutoCloseable {
     /**
      * Reads the cursor position from the file synchronously.
      *
+     * <p>Returns the pending (not yet flushed) position when there is one, and falls back to the
+     * durable file otherwise.
+     *
+     * <p><strong>The read path is not monotonic.</strong> {@link #flushClaimed()} keeps the
+     * <em>file</em> from going backwards; it does not extend that guarantee to this method. A
+     * straggling {@link #savePositionSync(EventLogPosition)} carrying {@code P_old} that lands after
+     * {@code P_new} has been flushed and the pending slot drained parks {@code P_old} in the pending
+     * slot, and every read until the next flush discards it will see {@code P_old} rather than the
+     * durable {@code P_new}.
+     *
+     * <p>The window is bounded by the flush interval, and the consequence stays inside at-least-once
+     * semantics: resuming from {@code P_old} replays already-exported events (duplicates), it never
+     * skips any (no gap). Callers that need the durable value must {@link #flush()} first.
+     *
      * @return the cursor position, or null if the file does not exist or cannot be read
      */
     public EventLogPosition readPositionSync() {
@@ -187,12 +216,31 @@ public class LogstashCursorStorage implements AutoCloseable {
      * <p>Call {@link #flush()} to force an immediate write when durability is required
      * (e.g., after a successful batch send).
      *
+     * <p>An older position never displaces a newer one. Callers do serialize their watermarks
+     * ({@code EventLogPositionWriter} requires it), but the calls still race here: storages issue
+     * {@code savePositionAsync(p).thenRun(this::flush)} as two independent async stages, and
+     * {@code CursorWatermarkPersister} abandons an attempt once {@code saveTimeout} elapses and
+     * issues the next one without waiting for the abandoned task to finish. A plain {@code set}
+     * would then let the straggler overwrite the newer position and roll the durable cursor back.
+     *
      * @param position the position to save; must not be null
      * @throws NullPointerException if position is null
      */
     public void savePositionSync(EventLogPosition position) {
         Objects.requireNonNull(position, "position must not be null");
-        pendingPosition.set(position);
+        EventLogPosition merged = pendingPosition.accumulateAndGet(position, KEEP_NEWER);
+
+        // Checked out here, not inside KEEP_NEWER: an accumulator function may be re-applied on CAS
+        // retry, so a log call there would duplicate. Ids are unique by construction (the reader
+        // increments a counter per event), so equal ids carrying different positions mean the
+        // invariant this ordering relies on is broken — worth saying so rather than silently
+        // picking a winner.
+        if (merged != position
+                && merged.getId() == position.getId()
+                && merged.getEndPosition() != position.getEndPosition()) {
+            logger.debug("Cursor positions share id {} but differ in endPosition: kept {}, dropped {}",
+                    position.getId(), merged.getEndPosition(), position.getEndPosition());
+        }
     }
 
     private void doSavePosition(EventLogPosition position) {
@@ -226,6 +274,10 @@ public class LogstashCursorStorage implements AutoCloseable {
     /**
      * Deletes the cursor file if it exists.
      *
+     * <p>Also resets the monotonic guard: deleting the cursor means "export from scratch", and a
+     * guard still holding the deleted file's highest id would silently reject every position of the
+     * fresh run — turning {@code delete()} into a no-op that leaves no trace.
+     *
      * @return true if the file was deleted, false if it did not exist
      */
     public boolean delete() {
@@ -235,6 +287,8 @@ public class LogstashCursorStorage implements AutoCloseable {
             if (deleted) {
                 logger.debug("Deleted cursor file: {}", cursorFilePath);
             }
+            lastPersistedId = Long.MIN_VALUE;
+            pendingPosition.set(null);
             return deleted;
         } catch (IOException e) {
             logger.warn("Failed to delete cursor file {}: {}", cursorFilePath, e.getMessage());
@@ -287,37 +341,65 @@ public class LogstashCursorStorage implements AutoCloseable {
     }
 
     private void flushPending() {
-        EventLogPosition position = pendingPosition.getAndSet(null);
-        if (position == null) {
-            return;
-        }
         try {
+            // The retry wrapper stays OUTSIDE the lock on purpose: its backoff sleeps between
+            // attempts, and holding the write lock across them would block every writer thread for
+            // the duration.
             retryStrategy.execute(() -> {
-                doSavePosition(position);
+                flushClaimed();
                 return null;
             }, closed::get);
         } catch (InterruptedException _) {
             Thread.currentThread().interrupt();
-            // Restore only if no newer position was set; a newer position takes priority
-            pendingPosition.compareAndSet(null, position);
         } catch (Exception e) {
-            // Restore only if no newer position was set; a newer position takes priority
-            pendingPosition.compareAndSet(null, position);
             logger.warn("Failed to flush cursor position to disk: {}", e.getMessage());
         }
     }
 
     private void flushToDisk() {
-        EventLogPosition position = pendingPosition.getAndSet(null);
-        if (position == null) {
-            return;
-        }
         try {
-            doSavePosition(position);
+            flushClaimed();
         } catch (Exception e) {
-            // Restore only if no newer position was set; a newer position takes priority
-            pendingPosition.compareAndSet(null, position);
             logger.warn("Failed to flush cursor position: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Claims the pending position and writes it, all under one write-lock acquisition.
+     *
+     * <p>The single critical section is the point of this method. Claiming outside the lock — as
+     * both callers used to — lets two threads take {@code P1} and {@code P2}, then acquire the lock
+     * in the opposite order and leave {@code P1} on disk: a rollback with no error anywhere. It also
+     * opens a window where {@code pendingPosition} is already {@code null} while the file still
+     * holds the older value, and {@link #readPositionSync()}'s fast path reads {@code
+     * pendingPosition} without the lock — it would hand out a stale position.
+     *
+     * <p>Restoring a failed write goes through the same keep-newer merge rather than
+     * {@code compareAndSet(null, position)}: "pending is empty" is not the same question as "is this
+     * still the newest position", and answering the first one resurrects superseded positions.
+     *
+     * @throws LogstashStorageException if the write fails (after the position has been restored)
+     */
+    private void flushClaimed() {
+        lock.writeLock().lock();
+        try {
+            EventLogPosition position = pendingPosition.getAndSet(null);
+            if (position == null) {
+                return;
+            }
+            if (position.getId() <= lastPersistedId) {
+                // A straggler that lost the race; the durable cursor is already at or past it.
+                return;
+            }
+            try {
+                doSavePosition(position);
+                lastPersistedId = position.getId();
+            } catch (RuntimeException e) {
+                pendingPosition.accumulateAndGet(position, KEEP_NEWER);
+                throw e;
+            }
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 

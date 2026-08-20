@@ -85,6 +85,18 @@ class MicrometerParserMetricsTest {
     }
 
     @Test
+    void recordRotationForcedShouldIncrementCounterTaggedByFile() {
+        metrics.recordRotationForced("20250101120000.lgp");
+        metrics.recordRotationForced("20250101120000.lgp");
+
+        Counter counter = registry.find("onec.log.reader.rotation.forced")
+                .tag("file", "20250101120000.lgp")
+                .counter();
+        assertThat(counter).isNotNull();
+        assertThat(counter.count()).isEqualTo(2.0);
+    }
+
+    @Test
     void differentFilesShouldHaveSeparateCounters() {
         metrics.recordEventParsed("file1.lgp", 10);
         metrics.recordEventParsed("file2.lgp", 20);

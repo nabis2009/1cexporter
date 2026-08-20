@@ -193,7 +193,7 @@ onec.log.clickhouse.password=
 
 Приложение экспортирует метрики в формате Prometheus через Spring Boot Actuator.
 
-*   **Endpoint:** `/actuator/prometheus`
+*   **Endpoint:** `/actuator/prometheus` (требует аутентификации, роль ADMIN)
 *   **Ключевые метрики:**
     *   `onec.log.events.exported` (Counter): Количество экспортированных событий.
     *   `onec.log.export.duration` (Timer): Время, затраченное на экспорт пакета.

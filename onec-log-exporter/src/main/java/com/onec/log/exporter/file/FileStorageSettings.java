@@ -27,4 +27,16 @@ public class FileStorageSettings {
      * their events in one directory. {@code null} keeps the legacy {@code <db>-events-<ts>} naming.
      */
     private @Nullable String storageQualifier;
+
+    /**
+     * Whether each batch is forced to the device before the write completes.
+     *
+     * <p>Defaults to {@code true} because the cursor is not optional about it: it is written through
+     * {@code RandomAccessFile("rwd")}, synchronously. Without a matching fsync on the data the cursor
+     * can outrun events that never left the page cache, and a power loss leaves a gap nothing reports —
+     * File storage has no spill buffer to fall back on (it would share the failing disk).
+     *
+     * <p>{@code false} trades that guarantee for throughput; the loss is announced once at startup.
+     */
+    private boolean fsync = true;
 }

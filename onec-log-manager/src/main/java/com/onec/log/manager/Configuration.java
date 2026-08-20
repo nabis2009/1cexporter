@@ -21,6 +21,7 @@ public class Configuration {
     private int collectedFactor = 2;
     private boolean loadArchive = false;
     private int readingTimeout = 5;
+    private long rotationDrainTimeoutMs = 2000;
     private Instant skipEventsBeforeDate = Instant.EPOCH;
     private String timeZone = "";
     private String clickHouseConnectionString = "";
@@ -57,6 +58,7 @@ public class Configuration {
                 ", collectedFactor=" + collectedFactor +
                 ", loadArchive=" + loadArchive +
                 ", readingTimeout=" + readingTimeout +
+                ", rotationDrainTimeoutMs=" + rotationDrainTimeoutMs +
                 ", skipEventsBeforeDate=" + skipEventsBeforeDate +
                 ", timeZone='" + timeZone + '\'' +
                 ", clickHouseConnectionString=" + maskSensitive(clickHouseConnectionString) +

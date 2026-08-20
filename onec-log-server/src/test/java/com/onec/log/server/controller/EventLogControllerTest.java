@@ -19,6 +19,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.io.Writer;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.function.Consumer;
@@ -116,6 +117,68 @@ class EventLogControllerTest {
 
         assertEquals(504, exception.getStatusCode().value());
         assertTrue(exception.getReason().contains("timed out"));
+    }
+
+    /**
+     * Отказ ДО первого байта — статус ещё можно выставить, поведение прежнее.
+     * Дополняет {@code export_shouldReturn504_onStorageTimeoutException}: там isCommitted()
+     * не задан явно и совпадает с дефолтом мока, здесь условие проговорено.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void export_shouldMapToStatus_whenResponseNotYetCommitted() throws IOException {
+        when(response.getOutputStream()).thenReturn(outputStream);
+        when(response.isCommitted()).thenReturn(false);
+        doThrow(new StorageException("backend exploded"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+                () -> controller.export("json", null, null, null, null, null, response));
+
+        assertEquals(500, exception.getStatusCode().value());
+    }
+
+    /**
+     * Отказ ПОСЛЕ коммита заголовков. ResponseStatusException здесь уже ничего не меняет —
+     * статус и заголовки ушли клиенту, — и выгрузка приезжала усечённой с кодом 200, то есть
+     * выглядела полной.
+     *
+     * <p>Вместо этого пробрасывается IOException: обработка прекращается, отказ попадает в лог, а
+     * тело остаётся незавершённым — именно оно и служит клиенту сигналом. Оборвать соединение из
+     * контроллера нельзя: контейнер обработает исключение штатно и ответ всё равно завершит
+     * корректно (проверено на реальном порту в {@code EventLogExportAbortIntegrationTest}).
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void export_shouldLeaveBodyIncomplete_whenResponseAlreadyCommitted() throws IOException {
+        when(response.getOutputStream()).thenReturn(outputStream);
+        when(response.isCommitted()).thenReturn(true);
+        doThrow(new StorageException("backend exploded mid-stream"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+
+        IOException thrown = assertThrows(IOException.class,
+                () -> controller.export("json", null, null, null, null, null, response));
+
+        assertTrue(thrown.getMessage().contains("aborted"),
+                "отказ должен быть явным, а не замаскированным под успешный ответ");
+        assertInstanceOf(StorageException.class, thrown.getCause(),
+                "исходная причина обязана сохраниться для диагностики");
+    }
+
+    /** Тот же путь для CSV — проверка стоит в общей точке и формат не различает. */
+    @SuppressWarnings("unchecked")
+    @Test
+    void exportCsv_shouldLeaveBodyIncomplete_whenResponseAlreadyCommitted() throws IOException {
+        when(response.getWriter()).thenReturn(new PrintWriter(Writer.nullWriter()));
+        when(response.isCommitted()).thenReturn(true);
+        doThrow(new StorageException("backend exploded mid-stream"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+
+        assertThrows(IOException.class,
+                () -> controller.export("csv", null, null, null, null, null, response));
     }
 
     @SuppressWarnings("unchecked")

@@ -202,20 +202,22 @@ graph LR
 #### FallbackEventLogWriter (Disk Spill Buffer)
 
 * Decorator над `EventLogWriter`, обеспечивающий graceful degradation.
-* При `RetryExhaustedException`, `CircuitBreakerOpenException` или `StorageException` перенаправляет батч в `DiskSpillWriter`.
+* При `RetryExhaustedException`, `CircuitBreakerOpenException`, `StorageException` или `RejectedExecutionException` перенаправляет батч в `DiskSpillWriter`.
 * `DiskSpillWriter`: WAL-like буфер, один JSON Lines файл на батч, атомарная запись (temp file + `fsync` + rename).
 * `SpillReplayService`: фоновый сервис, переотправляющий сохранённые данные при восстановлении storage.
 * Настраиваемый максимальный размер буфера и интервал replay.
+* `close()` закрывает `replayService` → `primaryWriter` → **дренаж записей в полёте** → `spillWriter`: буфер взводится последним, чтобы брошенный на дедлайне батч успел лечь на диск. Дренаж ограничен `close-drain-timeout-ms` и остатком общего бюджета остановки (`docs/design/spill-rpo.md`).
 
 #### RPO-safe spill и gap-free курсор (с 2.5)
 
 Курсор продвигается через **gap-free watermark** (`CursorWatermarkTracker`): батчам при извлечении из очереди присваивается монотонный `dispatchSeq`, и durable-курсор движется только по непрерывному подтверждённому префиксу — даже когда writer-потоки завершаются вне порядка. Это исключает откат (дубли) и опережение (тихая потеря) при конкурентной записи.
 
-Исход каждого батча различается как `WriteOutcome { WRITTEN, SPILLED, LOST }`:
+Исход каждого батча различается как `WriteOutcome { WRITTEN, SPILLED, LOST, ABANDONED }`:
 
 * **`WRITTEN`** — подтверждён хранилищем → watermark продвигается.
 * **`SPILLED`** — батч на нереплицированном spill-диске, ещё не в хранилище → seq **не подтверждается**; `SpillWatermarkCoordinator` держит курсор, пока `SpillReplayService` не проиграет файл (тогда `onReplayed` → подтверждение → продвижение). Это даёт **RPO=0**: durable-курсор никогда не опережает данные, подтверждённые хранилищем.
 * **`LOST`** — терминальная потеря (spill упал/переполнен либо CB OPEN без spill) → seq **подтверждается** (данных нет, иначе курсор замёрз бы навсегда; потеря видна в метрике `lost`). Eviction непроигранного spill-файла обрабатывается так же (`reconcileEvicted`).
+* **`ABANDONED`** — запись не уложилась в бюджет forced-shutdown, а writer обёрнут в spill-декоратор → экспортёр исход **не учитывает** и seq **не подтверждает**: судьба батча решится в `exceptionally`-стадии декоратора, которую тот дожидается в своём `close()` (дренаж, см. выше). Курсор останавливается перед батчем, события перечитываются на рестарте.
 
 Следствие (blast radius): один spilled-батч замораживает курсор для всех последующих до replay — корректно для RPO=0, но при рестарте до replay перечитываются и успешные «хвостовые» батчи (дубли гасятся `deterministicIds`/qualifier-`_id` для OS/ES, at-least-once для CH/HTTP). Для `File` spill отключён (общий диск — единая точка отказа). Подробности — `docs/design/spill-rpo.md`.
 
@@ -231,7 +233,8 @@ graph LR
 * `onec.log.export.duration` — таймер длительности экспорта пакета.
 * `onec.log.events.read` — счётчик прочитанных и конвертированных событий с тегом `source`.
 * `onec.log.read.duration` — таймер длительности чтения.
-* `onec.log.events.lost` — счётчик потерянных событий после исчерпания retry.
+* `onec.log.events.lost` — счётчик безвозвратно потерянных событий. Инкрементируют только `EventLogExporter` и `FallbackEventLogWriter`: хранилища исход не учитывают (их исключение обычно retriable → батч уходит в spill). Инвариант закреплён тестом `LostAccountingOwnershipTest`.
+* `onec.log.events.discarded` — счётчик событий, отброшенных до назначения dispatch-номера, теги `destination`/`exporter`/`reason` (`shutdown`, `queue_full_on_cancel`). При живом курсоре они перечитываются после рестарта, поэтому отделены от `lost`.
 * `onec.log.delivery.lag` / `onec.log.ingest.lag` — таймеры лага доставки (событие→запись) и чтения (событие→чтение), тег `destination`.
 * `onec.log.parser.errors` — счётчик ошибок парсинга `.lgp`/`.lgf`, теги `file`/`reason`.
 * `onec.log.queue.size` / `onec.log.queue.capacity` / `onec.log.queue.blocked` — наполнение и backpressure внутренней очереди, тег `exporter`.
@@ -254,9 +257,11 @@ graph LR
 * **Парсер** (`MicrometerParserMetrics` в starter, SPI `ParserMetrics`): `onec.log.parser.events.parsed` / `.skipped`, `onec.log.parser.parse.duration`, `onec.log.parser.errors`, `onec.log.parser.cache.*` (hit rate / size / evictions кэша `.lgf`), `onec.log.reader.lock.wait`.
 * **Конвертер** (`MicrometerConverterMetrics`, SPI `ConverterMetrics`): `onec.log.converter.duration`, `onec.log.converter.reference.timeout`, `onec.log.converter.failures`.
 * **Менеджер** (`ManagerMetrics`): `onec.log.manager.exporters.started` / `.stopped` / `.errors` / `.active`, `onec.log.manager.config.reloads`.
-* **Сервер** (`RateLimitFilter`): `onec.log.ratelimit.rejected`, `onec.log.ratelimit.cache.size`.
+* **Сервер** (`RateLimitFilter`): `onec.log.ratelimit.rejected`, `onec.log.ratelimit.cache.size`;
+  (`LoginAttemptService`): `onec.log.auth.failures`, `onec.log.auth.lockouts`.
 
-Метрики доступны через Spring Boot Actuator endpoint `/actuator/prometheus`.
+Метрики доступны через Spring Boot Actuator endpoint `/actuator/prometheus` — он требует
+аутентификации с ролью ADMIN, см. [SECURITY.md](SECURITY.md#эндпоинты-actuator).
 Полный справочник с Prometheus-именами и тегами — в [CONFIGURATION.md](CONFIGURATION.md#доступные-метрики).
 
 ### 5. Tracing (Трассировка)

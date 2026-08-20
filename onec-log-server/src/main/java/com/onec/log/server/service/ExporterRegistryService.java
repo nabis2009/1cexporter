@@ -111,6 +111,51 @@ public class ExporterRegistryService {
         }
     }
 
+    /**
+     * Атомарно применяет мутатор к регистрации: чтение, мутация и запись идут под одним замком.
+     *
+     * <p>Существует потому, что связка {@code findById} → мутация → {@link #save} снаружи атомарной
+     * не является. Замок здесь защищает только файловый ввод-вывод, поэтому в окне между чтением и
+     * записью успевает пройти второй такой же вызов, и его правка молча теряется — последний
+     * записавший затирает список целиком. Для полей вроде {@code suppressedKeys} это означает
+     * потерянную остановку: в {@code exporters.json} ключа нет, и после рестарта экспортёр
+     * поднимается как ни в чём не бывало.
+     *
+     * <p>Мутатор выполняется под write-замком, поэтому обязан быть быстрым и чистым: никакого
+     * ввода-вывода и никаких вызовов наружу (в частности, в {@code ExportersManager}) — иначе
+     * появится порядок захвата замков, которого больше нигде нет. Побочные эффекты вызывающий
+     * делает уже после возврата, по разнице между прежним и новым значением.
+     *
+     * @param id      идентификатор регистрации
+     * @param mutator превращает текущее состояние в новое; {@code id} менять не должен
+     * @return обновлённая регистрация или {@link Optional#empty()}, если её уже нет
+     */
+    public Optional<ExporterRegistrationDto> updateAtomically(
+            String id, java.util.function.UnaryOperator<ExporterRegistrationDto> mutator) {
+        Objects.requireNonNull(id, "id must not be null");
+        Objects.requireNonNull(mutator, "mutator must not be null");
+
+        fileLock.writeLock().lock();
+        try {
+            ExporterRegistrationDto current = exporters.get(id);
+            if (current == null) {
+                return Optional.empty();
+            }
+
+            ExporterRegistrationDto updated = mutator.apply(current).toBuilder().id(id).build();
+            exporters.put(id, updated);
+            try {
+                persistToFile();
+            } catch (RuntimeException e) {
+                exporters.put(id, current);
+                throw e;
+            }
+            return Optional.of(updated);
+        } finally {
+            fileLock.writeLock().unlock();
+        }
+    }
+
     public ExporterRegistrationDto updateStatus(String id, String status) {
         fileLock.writeLock().lock();
         try {

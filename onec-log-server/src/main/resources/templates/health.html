@@ -83,7 +83,9 @@
         <div class="card">
             <div class="card-header">
                 <span class="card-header__title font-mono">Prometheus Metrics</span>
-                <a href="/actuator/prometheus" target="_blank" class="btn btn-outline btn-sm font-mono">/actuator/prometheus</a>
+                <!-- Эндпоинт требует роли ADMIN: для остальных ссылка вела бы в 403. -->
+                <a th:if="${isAdmin}" href="/actuator/prometheus" target="_blank"
+                   class="btn btn-outline btn-sm font-mono">/actuator/prometheus</a>
             </div>
             <div class="card-body">
                 <div class="prom-metrics-grid">

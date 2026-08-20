@@ -189,6 +189,66 @@ public class MockLogFileGenerator {
         generateLgpFile(path, count, TestDataGenerator.DEFAULT_DATE_TIME);
     }
 
+    /**
+     * Appends complete events to an existing {@code .lgp}, the way 1C keeps writing into a file it
+     * has already rotated away from.
+     *
+     * <p>{@link #generate(Path)} truncates, so it cannot express "the tail arrived later" — the
+     * scenario the rotation drain exists for. Events are separated by a comma that belongs to the
+     * <em>preceding</em> one, so the separator is written before the new node.
+     *
+     * @param path         existing .lgp file
+     * @param count        number of events to append
+     * @param baseDateTime timestamp of the first appended event; subsequent ones are one second apart
+     * @throws IOException if the file cannot be written
+     */
+    public static void appendLgpEvents(Path path, int count, LocalDateTime baseDateTime) throws IOException {
+        if (count <= 0) {
+            return;
+        }
+        MockLogFileGenerator generator = create().withHeader(false).withGuidBlock(null);
+        for (int i = 0; i < count; i++) {
+            generator.addStandardEvent(new StandardEvent(
+                    baseDateTime.plusSeconds(i), "N", 1, 1, 1, 1, "I", "Appended " + i
+            ));
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < generator.rawEvents.size(); i++) {
+            sb.append(",\n").append(generator.rawEvents.get(i));
+        }
+        Files.writeString(path, sb.toString(), StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    /**
+     * Appends the opening half of an event and stops mid-node.
+     *
+     * <p>Reproduces what a reader sees while 1C is in the middle of writing a record: the parser
+     * consumes the bytes into its incomplete-node buffer and reports "nothing readable", while the
+     * byte position has already advanced to the end of the file. Any "is the file finished?" check
+     * based on position versus size answers yes here — wrongly.
+     *
+     * @param path existing .lgp file
+     * @throws IOException if the file cannot be written
+     */
+    public static void appendPartialLgpEvent(Path path) throws IOException {
+        Files.writeString(path,
+                ",\n{\"20240115104500\",\"N\",{\"244A134761A80\",\"0\"},1,1,1,0,1,\"I\",\"partial",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    /**
+     * Writes the remaining half of the event started by {@link #appendPartialLgpEvent(Path)},
+     * turning it into a single valid record with the comment {@code "partial tail"}.
+     *
+     * @param path the same file the partial event was appended to
+     * @throws IOException if the file cannot be written
+     */
+    public static void completePartialLgpEvent(Path path) throws IOException {
+        Files.writeString(path, " tail\",0,{},\"\",0,0,0,0}",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+    }
+
     public static void generateLgpFile(Path path, int count, LocalDateTime baseDateTime) throws IOException {
         if (count < 0) {
             throw new IllegalArgumentException("count must not be negative: " + count);

@@ -147,10 +147,17 @@ public final class DiskSpillWriter implements AutoCloseable {
      * would exceed the configured limit. The caller must treat this as a hard drop —
      * neither primary storage nor disk persisted the data.
      *
+     * <p>A write after {@link #close()} is rejected rather than accepted-and-ignored, and the same
+     * rule applies: the batch reached neither storage nor disk, so the caller owns it as a terminal
+     * drop and must account it. This matters because the rejection is unchecked — a caller that
+     * only handles the two documented checked exceptions lets it escape, and the batch then goes
+     * unaccounted (issue #37).
+     *
      * @param items the batch of events to spill; must not be null or empty
      * @return the path of the spill file written, or {@code null} if {@code items} was empty
      * @throws IOException                 if an I/O error occurs during writing
      * @throws SpillBufferFullException    if the buffer is full and items were dropped
+     * @throws SpillClosedException        if this writer is already closed
      */
     public Path write(List<EventLogItem> items) throws IOException {
         Objects.requireNonNull(items, "items must not be null");
@@ -158,7 +165,7 @@ public final class DiskSpillWriter implements AutoCloseable {
             return null;
         }
         if (closed.get()) {
-            throw new IllegalStateException("DiskSpillWriter is already closed");
+            throw new SpillClosedException(destination);
         }
 
         lock.writeLock().lock();

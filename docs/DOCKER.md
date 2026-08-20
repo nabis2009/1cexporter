@@ -91,9 +91,10 @@ docker run -d --name 1cexporter \
 > принадлежит `root`, а процесс работает под `uid 1001`, поэтому попытка создать
 > `/app/users.json` падает:
 > ```
-> java.nio.file.AccessDeniedException: /app/users.json.tmp
+> java.nio.file.AccessDeniedException: /app/users123456789.tmp
 >   → IllegalStateException: Failed to write users file: /app/users.json
 > ```
+> (имя временного файла случайное — ищите по маске `users*.tmp`)
 > Обход — ровно тот, что показан выше: том на `/config` плюс переопределение `ONEC_LOG_*_FILE`.
 > Начиная с **2.6.0** (и в `latest`) это исправлено: `/app` и `/config` принадлежат
 > пользователю `app`, контейнер стартует и без тома. Монтировать том всё равно нужно —

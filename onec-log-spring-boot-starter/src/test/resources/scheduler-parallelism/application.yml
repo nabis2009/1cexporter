@@ -1,0 +1,6 @@
+# Config-data source for readsValueFromApplicationYaml: before 2.8 the post-processor ran ahead of
+# ConfigDataEnvironmentPostProcessor and never saw this value. 64 rather than a small number so the
+# system property cannot throttle the surefire fork if the scheduler happens to initialize afterwards.
+onec:
+  log:
+    scheduler-parallelism: 64

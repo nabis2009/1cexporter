@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
@@ -41,6 +42,15 @@ public class ClstWatcher implements AutoCloseable {
     private static final String CLUSTER_FILE_NAME = "1CV8Clst.lst";
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration DEBOUNCE_DELAY = Duration.ofMillis(100);
+
+    /** Сколько раз пытаться перерегистрировать каталог, прежде чем признать наблюдение мёртвым. */
+    private static final int MAX_REREGISTER_ATTEMPTS = 5;
+    private static final Duration REREGISTER_INITIAL_BACKOFF = Duration.ofSeconds(1);
+    private static final Duration REREGISTER_MAX_BACKOFF = Duration.ofSeconds(30);
+
+    /** Сколько раз перечитать файл, прежде чем поверить, что он действительно пуст. */
+    private static final int EMPTY_READ_CONFIRMATIONS = 3;
+    private static final Duration EMPTY_READ_RECHECK_DELAY = Duration.ofMillis(200);
 
     // Indices in the parsed 1CV8Clst.lst file structure
     private static final int INFO_BASES_NODE_INDEX = 2;
@@ -70,6 +80,13 @@ public class ClstWatcher implements AutoCloseable {
     private final List<Pattern> compiledPatterns;
     private final WatchService watchService;
     private final AtomicReference<Map<String, InfoBase>> infoBases = new AtomicReference<>(Map.of());
+
+    /**
+     * Наблюдение окончательно потеряно: ключ перестал быть валидным и перерегистрация не удалась
+     * за {@value #MAX_REREGISTER_ATTEMPTS} попыток. Читается снаружи через {@link #isWatcherDead()},
+     * чтобы отказ был виден в health, а не только в логе.
+     */
+    private final AtomicBoolean watcherDead = new AtomicBoolean(false);
 
     private final List<InfoBaseAddedHandler> addedHandlers = new CopyOnWriteArrayList<>();
     private final List<InfoBaseDeletedHandler> deletedHandlers = new CopyOnWriteArrayList<>();
@@ -112,7 +129,7 @@ public class ClstWatcher implements AutoCloseable {
         Thread wt = null;
         try {
             ws = FileSystems.getDefault().newWatchService();
-            clusterFolder.register(ws, StandardWatchEventKinds.ENTRY_MODIFY);
+            registerWatchKey(ws);
             wt = createWatcherThread(ws);
             wt.start();
             log.info("Started watching cluster folder: {}", clusterFolder);
@@ -216,6 +233,23 @@ public class ClstWatcher implements AutoCloseable {
     private void readInfoBasesAndRaiseEvents() {
         try {
             Map<String, InfoBase> newInfoBases = readInfoBases();
+
+            // Пустой результат поверх непустого почти всегда означает, что файл прочитан в момент
+            // атомарной замены (write-temp + rename) и разобран частично, а не что все
+            // информационные базы удалили. Применить его сразу — значит разослать «удалены все ИБ»,
+            // остановить каждый экспортёр и через долю секунды поднять их заново.
+            // Отсутствие файла таким путём не проходит: readInfoBases бросает IOException и
+            // снапшот не трогается вовсе; опасен именно УСПЕШНЫЙ разбор пустого содержимого.
+            //
+            // Но «почти всегда» — не всегда: последнюю ИБ из кластера могли удалить по-настоящему.
+            // Поэтому пустое чтение не отбрасывается, а перепроверяется.
+            if (newInfoBases.isEmpty() && !infoBases.get().isEmpty() && !isEmptyReadConfirmed()) {
+                log.warn("Cluster file {} parsed as empty while {} info base(s) are known, and "
+                                + "re-reads disagreed — treating as a partial read and keeping "
+                                + "the previous snapshot", clusterFilePath, infoBases.get().size());
+                return;
+            }
+
             Map<String, InfoBase> oldInfoBases = infoBases.getAndSet(newInfoBases);
 
             notifyAddedInfoBases(newInfoBases, oldInfoBases);
@@ -223,6 +257,41 @@ public class ClstWatcher implements AutoCloseable {
         } catch (IOException | LogParseException e) {
             log.error("Failed to read info bases from {}", clusterFilePath, e);
         }
+    }
+
+    /**
+     * Подтверждает, что файл действительно пуст, а не прочитан в момент замены.
+     *
+     * <p>Ждать следующего события watcher'а для перепроверки нельзя: если последнюю информационную
+     * базу удалили и больше файл никто не трогает, события не будет никогда — пустой снапшот не
+     * применился бы, экспортёр жил бы до перезапуска менеджера, а в лог бесконечно капало бы одно
+     * и то же предупреждение. Поэтому перечитывание делается здесь же, в пределах обработки
+     * текущего события, и вопрос закрывается за
+     * {@value #EMPTY_READ_CONFIRMATIONS}&times;{@code 200} мс.
+     *
+     * <p>Окно частичного чтения — это время между созданием временного файла и rename, то есть
+     * миллисекунды: к первому же перечитыванию замена завершается и файл читается целиком.
+     * По-настоящему пустой файл остаётся пустым во всех попытках.
+     *
+     * @return {@code true}, если файл пуст во всех перечитываниях и снапшот следует применить
+     */
+    private boolean isEmptyReadConfirmed() throws IOException {
+        for (int attempt = 1; attempt <= EMPTY_READ_CONFIRMATIONS; attempt++) {
+            try {
+                Thread.sleep(EMPTY_READ_RECHECK_DELAY.toMillis());
+            } catch (InterruptedException _) {
+                Thread.currentThread().interrupt();
+                // Сессия заканчивается — не применять «удалены все ИБ» на выходе.
+                return false;
+            }
+            if (!readInfoBases().isEmpty()) {
+                return false;
+            }
+        }
+        log.warn("Cluster file {} is confirmed empty after {} re-reads — applying the empty "
+                        + "snapshot: all {} known info base(s) will be reported as deleted",
+                clusterFilePath, EMPTY_READ_CONFIRMATIONS, infoBases.get().size());
+        return true;
     }
 
     private void notifyAddedInfoBases(Map<String, InfoBase> newInfoBases, Map<String, InfoBase> oldInfoBases) {
@@ -284,6 +353,76 @@ public class ClstWatcher implements AutoCloseable {
         return clusterFileChanged;
     }
 
+    /**
+     * Регистрирует каталог кластера в {@code WatchService}.
+     *
+     * <p>Помимо {@code ENTRY_MODIFY} отслеживаются {@code ENTRY_CREATE} и {@code ENTRY_DELETE}:
+     * 1С и внешние инструменты обновляют {@code 1CV8Clst.lst} атомарной заменой
+     * (запись во временный файл плюс rename), а такая замена не порождает {@code ENTRY_MODIFY}
+     * вовсе — только create и delete. Раньше эти обновления просто не отслеживались.
+     */
+    private void registerWatchKey(WatchService ws) throws IOException {
+        clusterFolder.register(ws,
+                StandardWatchEventKinds.ENTRY_CREATE,
+                StandardWatchEventKinds.ENTRY_MODIFY,
+                StandardWatchEventKinds.ENTRY_DELETE);
+    }
+
+    /**
+     * Пытается восстановить наблюдение после того, как {@code key.reset()} вернул {@code false}.
+     *
+     * <p>Раньше на этом месте писался WARN и поток молча заканчивался: наблюдение за кластером
+     * умирало навсегда, а снаружи это никак не проявлялось. Ключ инвалидируется не только при
+     * окончательном исчезновении каталога — пересоздание каталога или моргнувшая сетевая шара
+     * дают тот же признак и восстановимы.
+     *
+     * <p>Попытки ограничены числом и растущей паузой: без потолка на удалённом навсегда каталоге
+     * получился бы бесконечный цикл. Исчерпав их, метод поднимает {@link #watcherDead} — отказ
+     * становится видимым через {@link #isWatcherDead()} — и возвращает {@code false}.
+     *
+     * @return {@code true}, если наблюдение восстановлено и цикл можно продолжать
+     */
+    private boolean tryReregister(WatchService ws) throws InterruptedException {
+        log.error("Watch key is no longer valid for {} — attempting to re-register", clusterFolder);
+
+        Duration backoff = REREGISTER_INITIAL_BACKOFF;
+        for (int attempt = 1; attempt <= MAX_REREGISTER_ATTEMPTS; attempt++) {
+            Thread.sleep(backoff.toMillis());
+            try {
+                registerWatchKey(ws);
+                log.info("Re-registered watch for {} on attempt {}", clusterFolder, attempt);
+                // Каталог мог смениться целиком, пока наблюдения не было: перечитываем состояние,
+                // иначе разошедшийся снапшот останется незамеченным до следующей записи в файл.
+                readInfoBasesAndRaiseEvents();
+                return true;
+            } catch (IOException e) {
+                log.warn("Re-registration attempt {}/{} for {} failed: {}",
+                        attempt, MAX_REREGISTER_ATTEMPTS, clusterFolder, e.toString());
+                backoff = min(backoff.multipliedBy(2), REREGISTER_MAX_BACKOFF);
+            }
+        }
+
+        watcherDead.set(true);
+        log.error("Giving up watching {} after {} failed re-registration attempts. "
+                        + "Changes to {} will no longer be picked up until the manager is restarted.",
+                clusterFolder, MAX_REREGISTER_ATTEMPTS, CLUSTER_FILE_NAME);
+        return false;
+    }
+
+    private static Duration min(Duration a, Duration b) {
+        return a.compareTo(b) <= 0 ? a : b;
+    }
+
+    /**
+     * Потеряно ли наблюдение за каталогом окончательно.
+     *
+     * <p>Предназначено для диагностики (health-детали): экспортёры продолжают работать, но
+     * добавление и удаление информационных баз перестаёт подхватываться.
+     */
+    public boolean isWatcherDead() {
+        return watcherDead.get();
+    }
+
     private void runWatchLoop(WatchService ws) {
         log.debug("Watcher thread started for {}", clusterFolder);
         try {
@@ -300,8 +439,7 @@ public class ClstWatcher implements AutoCloseable {
                     readInfoBasesAndRaiseEvents();
                 }
 
-                if (!key.reset()) {
-                    log.warn("Watch key is no longer valid for {}", clusterFolder);
+                if (!key.reset() && !tryReregister(ws)) {
                     break;
                 }
             }

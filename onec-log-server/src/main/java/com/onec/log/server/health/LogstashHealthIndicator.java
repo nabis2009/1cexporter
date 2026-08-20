@@ -41,7 +41,9 @@ public class LogstashHealthIndicator implements HealthIndicator {
 
     public LogstashHealthIndicator(OnecLogProperties properties) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
-        this.healthCheckTimeoutMs = properties.getServer().getHealthCheckTimeoutSec() * 1000;
+        // Умножение в long, сужение — через toIntExact: см. тот же расчёт в
+        // ElasticSearchHealthIndicator. Диапазон гарантирует @Max на healthCheckTimeoutSec.
+        this.healthCheckTimeoutMs = Math.toIntExact(properties.getServer().getHealthCheckTimeoutSec() * 1000L);
     }
 
     @Override

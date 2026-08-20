@@ -9,6 +9,7 @@ import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.connection.ConnectionManager;
 import com.onec.log.exporter.logstash.LogstashCursorStorage;
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.util.ExceptionUtils;
 import com.onec.log.exporter.util.StorageUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
@@ -323,11 +324,7 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
      * CompletionException/ExecutionException that {@code .join()} adds.
      */
     private static boolean countsAsBackendFailure(Throwable thrown) {
-        Throwable cause = thrown;
-        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
-                && cause.getCause() != null && cause.getCause() != cause) {
-            cause = cause.getCause();
-        }
+        Throwable cause = ExceptionUtils.unwrapCompletion(thrown);
         return !(cause instanceof StorageException storage && !storage.isRetryable());
     }
 
@@ -386,8 +383,10 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
      * Optional retry helper for subclasses that delegate retry to the superclass.
      *
      * <p>Retries the send operation with exponential backoff, optionally triggering
-     * reconnection before the next attempt. Records lost items when max retries
-     * are exhausted.
+     * reconnection before the next attempt. When the retries are exhausted the returned future
+     * fails and the caller decides the outcome — this class never accounts the batch itself
+     * (see the ownership contract on {@code EventLogExporter.WriteOutcome}): the exception is
+     * retriable, so {@code FallbackEventLogWriter} spills the batch and the replay delivers it.
      *
      * <p>Subclasses that implement per-batch retry logic (e.g., {@code LogstashStorage}
      * which splits entities into index batches and retries each batch independently)
@@ -417,11 +416,10 @@ public abstract class AbstractHttpStorage<N extends AbstractStorageNode, C>
                                                         Throwable ex, boolean reconnect,
                                                         @Nullable Duration retryAfter) {
         if (attempt >= maximumRetries) {
-            logger.error("{} items lost after {} retry attempts to {}",
+            // Not accounted here on purpose: the failure is retriable, so the batch may still be
+            // spilled and replayed. Only the exporter knows the final outcome.
+            logger.error("{} items undelivered after {} retry attempts to {}",
                     entities.size(), maximumRetries, getStorageType());
-            if (metrics != null) {
-                metrics.recordLostItems(getStorageType(), entities.size());
-            }
             return CompletableFuture.failedFuture(
                     createStorageException("Failed to send payload after " + maximumRetries + " retries", ex));
         }

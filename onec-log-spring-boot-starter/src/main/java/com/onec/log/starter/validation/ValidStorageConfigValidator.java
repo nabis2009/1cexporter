@@ -3,6 +3,8 @@ package com.onec.log.starter.validation;
 import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -19,11 +21,15 @@ public class ValidStorageConfigValidator implements ConstraintValidator<ValidSto
 
     private boolean supportsNodes;
     private Set<String> allowedSchemes;
+    private boolean optionalPort;
 
     @Override
     public void initialize(ValidStorageConfig annotation) {
         this.supportsNodes = annotation.supportsNodes();
-        this.allowedSchemes = Set.of(annotation.schemes());
+        // LinkedHashSet, not Set.of: allowedSchemes is joined into the violation message below, and
+        // the iteration order of an immutable set is randomised per JVM run (SALT).
+        this.allowedSchemes = new LinkedHashSet<>(List.of(annotation.schemes()));
+        this.optionalPort = annotation.optionalPort();
     }
 
     @Override
@@ -46,7 +52,7 @@ public class ValidStorageConfigValidator implements ConstraintValidator<ValidSto
             return false;
         }
 
-        if (!ValidUrlValidator.isValidUrl(url, allowedSchemes)) {
+        if (!ValidUrlValidator.isValidUrl(url, allowedSchemes, optionalPort)) {
             addViolation(context, "url",
                     "url must be a valid URL with scheme: " + String.join(", ", allowedSchemes));
             return false;

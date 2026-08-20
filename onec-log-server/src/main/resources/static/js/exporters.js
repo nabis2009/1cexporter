@@ -74,6 +74,24 @@
       '  <span class="exp-card-field__value">' + escapeHtml(storageName) + '</span>' +
       '</div>';
 
+    // Остановленные ключи рисуются на уровне ключа, а не регистрации: /stop гасит одну инфобазу,
+    // а folder-регистрация покрывает много, и статус регистрации такую разницу не выражает.
+    var suppressed = exp.suppressedKeys || [];
+    if (suppressed.length > 0) {
+      detailField +=
+        '<div class="exp-card-field exp-card-field--wide">' +
+        '  <span class="exp-card-field__label">Остановлены вручную</span>' +
+        '  <span class="exp-card-field__value">' +
+        suppressed.map(function (key) {
+          return '<span class="badge badge-warning font-mono" style="margin-right:6px">' + escapeHtml(key) + '</span>' +
+            '<button class="btn btn-outline btn-sm btn-start" data-key="' + escapeAttr(key) + '" title="Запустить">' +
+            '  <span class="material-symbols-sharp" style="font-size:16px">play_arrow</span>' +
+            '</button>';
+        }).join(' ') +
+        '  </span>' +
+        '</div>';
+    }
+
     return '<div class="card">' +
       '  <div class="exp-card-header">' +
       '    <div class="exp-card-header__left">' +
@@ -117,6 +135,11 @@
     var deleteBtn = e.target.closest('.btn-delete');
     if (deleteBtn) {
       Exporters.confirmDelete(deleteBtn.dataset.id, deleteBtn.dataset.name);
+      return;
+    }
+    var startBtn = e.target.closest('.btn-start');
+    if (startBtn) {
+      Exporters.start(startBtn.dataset.key);
     }
   });
 
@@ -435,6 +458,26 @@
   window.Exporters = {
     edit: function (id) {
       openEditDialog(id);
+    },
+    start: function (key) {
+      alertPlaceholder.innerHTML = '';
+      fetch('/api/exporters/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: key })
+      })
+      .then(handleResponse)
+      .then(function (data) {
+        if (data.started) {
+          showAlert('success', 'Экспортер запущен');
+        } else {
+          showAlert('error', data.message || 'Экспортер не запущен');
+        }
+        load();
+      })
+      .catch(function (error) {
+        showAlert('error', 'Ошибка запуска: ' + error.message);
+      });
     },
     confirmStop: function (key, name) {
       stopTargetKey = key;

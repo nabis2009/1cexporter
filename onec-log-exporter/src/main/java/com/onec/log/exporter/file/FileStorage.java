@@ -13,6 +13,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -43,6 +46,7 @@ public class FileStorage implements EventLogWriter, EventLogPositionReader, Even
     private final LogstashCursorStorage cursorStorage;
     private final Logger logger;
     private final ExecutorService executorService;
+    private final FileSyncer syncer;
     private final ReentrantLock fileLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean csvHeaderWritten = new AtomicBoolean(false);
@@ -50,8 +54,17 @@ public class FileStorage implements EventLogWriter, EventLogPositionReader, Even
 
     public FileStorage(FileStorageSettings settings, Path cursorFilePath,
                        @Nullable Logger logger) {
+        this(settings, cursorFilePath, logger,
+                Objects.requireNonNull(settings, "settings must not be null").isFsync()
+                        ? FileSyncer.DEFAULT : FileSyncer.NOOP);
+    }
+
+    /** @apiNote Exposed for tests, which need to observe fsync calls — they are invisible otherwise. */
+    FileStorage(FileStorageSettings settings, Path cursorFilePath,
+                @Nullable Logger logger, FileSyncer syncer) {
         this.settings = Objects.requireNonNull(settings, "settings must not be null");
         this.logger = logger != null ? logger : defaultLogger;
+        this.syncer = Objects.requireNonNull(syncer, "syncer must not be null");
         this.executorService = Executors.newVirtualThreadPerTaskExecutor();
         this.cursorStorage = new LogstashCursorStorage(
                 Objects.requireNonNull(cursorFilePath, "cursorFilePath must not be null"),
@@ -62,6 +75,17 @@ public class FileStorage implements EventLogWriter, EventLogPositionReader, Even
         this.logger.info("FileStorage initialized: directory={}, format={}, maxSize={}MB, rotation={}",
                 settings.getOutputDirectory(), settings.getFormat(),
                 settings.getMaxFileSizeMb(), settings.isRotationEnabled());
+        if (!settings.isFsync()) {
+            this.logger.info("FileStorage durability is DISABLED (onec.log.file.fsync=false) for {}: "
+                    + "events stay in the OS page cache while the cursor is written synchronously, "
+                    + "so a power loss can leave a gap the cursor has already passed",
+                    settings.getOutputDirectory());
+        }
+    }
+
+    /** @apiNote Exposed for tests: the syncer is derived from settings and otherwise unobservable. */
+    FileSyncer syncerForTest() {
+        return syncer;
     }
 
     @Override
@@ -114,8 +138,15 @@ public class FileStorage implements EventLogWriter, EventLogPositionReader, Even
             Path filePath = currentFilePath.get();
             ensureOutputDirectory();
 
-            try (BufferedWriter writer = Files.newBufferedWriter(filePath,
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+            // Sampled before the channel is opened, which is what creates the file. checkRotation
+            // only swaps currentFilePath; the entry appears here, so asking afterwards would always
+            // say "existed" and the directory would never be synced.
+            boolean isNewFile = Files.notExists(filePath);
+
+            try (FileChannel channel = FileChannel.open(filePath,
+                         StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                 BufferedWriter writer = new BufferedWriter(
+                         Channels.newWriter(channel, StandardCharsets.UTF_8))) {
 
                 if (settings.getFormat() == FileExportFormat.CSV
                         && csvHeaderWritten.compareAndSet(false, true)
@@ -129,15 +160,46 @@ public class FileStorage implements EventLogWriter, EventLogPositionReader, Even
                     writer.write(line);
                     writer.newLine();
                 }
+
+                // Push the writer's buffer into the channel first: forcing before this would sync
+                // an empty channel and leave the batch sitting in the buffer until close().
+                writer.flush();
+                syncer.force(channel);
+            }
+
+            if (isNewFile) {
+                forceDirectoryQuietly(filePath.getParent());
             }
 
             // Cursor persistence is driven by the exporter's gap-free watermark via
-            // saveEventLogPositionAsync, decoupled from the data write.
+            // saveEventLogPositionAsync, decoupled from the data write. The ordering that matters —
+            // data durable before the cursor moves — holds because the watermark is only confirmed
+            // after this future completes.
             logger.debug("Wrote {} events to {}", entities.size(), filePath.getFileName());
         } catch (IOException e) {
             throw new FileStorageException("Failed to write events to file: " + currentFilePath.get(), e);
         } finally {
             fileLock.unlock();
+        }
+    }
+
+    /**
+     * Fsyncs the directory entry of a freshly created file, tolerating platforms that refuse.
+     *
+     * <p>Opening a directory as a channel is not portable: Windows throws. There is nothing to
+     * report there — NTFS journals directory entries regardless — so the failure is logged at DEBUG
+     * and the write still counts as successful. Data durability is unaffected either way: it was
+     * already forced above.
+     */
+    private void forceDirectoryQuietly(@Nullable Path directory) {
+        if (directory == null) {
+            return;
+        }
+        try {
+            syncer.forceDirectory(directory);
+        } catch (IOException e) {
+            logger.debug("Could not fsync directory {} (not supported on this platform?): {}",
+                    directory, e.getMessage());
         }
     }
 

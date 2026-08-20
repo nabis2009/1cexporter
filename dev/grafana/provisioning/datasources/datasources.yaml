@@ -42,7 +42,9 @@ datasources:
     uid: ds-prometheus
     type: prometheus
     access: proxy
-    url: ${PROMETHEUS_URL:-http://prometheus:9090}
+    # Grafana раскрывает только $VAR / ${VAR} — shell-синтаксис ${VAR:-default} даёт пустой URL.
+    # Дефолт задаётся в compose-perf.yaml, где подстановку делает docker compose.
+    url: ${PROMETHEUS_URL}
 
   - name: OpenSearch
     uid: ds-opensearch

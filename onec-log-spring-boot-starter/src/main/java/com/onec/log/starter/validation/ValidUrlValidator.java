@@ -5,6 +5,8 @@ import jakarta.validation.ConstraintValidatorContext;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -20,10 +22,15 @@ import java.util.stream.Collectors;
 public class ValidUrlValidator implements ConstraintValidator<ValidUrl, String> {
 
     private Set<String> allowedSchemes;
+    private boolean optionalPort;
 
     @Override
     public void initialize(ValidUrl annotation) {
-        this.allowedSchemes = Set.of(annotation.schemes());
+        // LinkedHashSet, not Set.of: the scheme list is joined into the violation message, and the
+        // iteration order of an immutable set is randomised per JVM run (SALT). Declaration order
+        // keeps that message stable between restarts.
+        this.allowedSchemes = new LinkedHashSet<>(List.of(annotation.schemes()));
+        this.optionalPort = annotation.optionalPort();
     }
 
     @Override
@@ -32,7 +39,7 @@ public class ValidUrlValidator implements ConstraintValidator<ValidUrl, String> 
             return true;
         }
 
-        return isValidUrl(value, allowedSchemes);
+        return isValidUrl(value, allowedSchemes, optionalPort);
     }
 
     /**
@@ -40,16 +47,21 @@ public class ValidUrlValidator implements ConstraintValidator<ValidUrl, String> 
      * Can be called directly without a Bean Validation context.
      *
      * @param url            the URL string to validate
-     * @param allowedSchemes the set of allowed schemes (e.g., "http", "https", "jdbc")
+     * @param allowedSchemes the set of allowed schemes (e.g., "http", "https", "jdbc", "tcp")
+     * @param optionalPort   whether a scheme-less {@code host:port} value may omit the port
      * @return true if the URL is valid
      */
-    static boolean isValidUrl(String url, Set<String> allowedSchemes) {
+    static boolean isValidUrl(String url, Set<String> allowedSchemes, boolean optionalPort) {
         if (allowedSchemes.contains("jdbc") && url.toLowerCase(Locale.ROOT).startsWith("jdbc:")) {
             return isValidJdbcUrl(url);
         }
-        // TCP-style host:port without scheme (e.g. "localhost:5044")
-        if (allowedSchemes.contains("tcp") && !url.contains("://")) {
-            return isValidHostPort(url);
+        if (allowedSchemes.contains("tcp")) {
+            // tcp://host:port is accepted as well: LogstashNode.stripScheme drops any scheme before
+            // connecting, so rejecting the explicit form would be stricter than the runtime.
+            String hostPort = stripTcpScheme(url);
+            if (!hostPort.contains("://")) {
+                return isValidHostPort(hostPort, optionalPort);
+            }
         }
         var standardSchemes = allowedSchemes.stream()
                 .filter(s -> !"jdbc".equals(s) && !"tcp".equals(s))
@@ -61,8 +73,12 @@ public class ValidUrlValidator implements ConstraintValidator<ValidUrl, String> 
         return false;
     }
 
-    private static boolean isValidHostPort(String value) {
-        if (value.isBlank()) {
+    private static String stripTcpScheme(String value) {
+        return value.toLowerCase(Locale.ROOT).startsWith("tcp://") ? value.substring(6) : value;
+    }
+
+    private static boolean isValidHostPort(String value, boolean optionalPort) {
+        if (value.isBlank() || containsWhitespace(value) || value.indexOf('/') >= 0) {
             return false;
         }
         // IPv6 bracket notation: [::1]:5044
@@ -72,22 +88,48 @@ public class ValidUrlValidator implements ConstraintValidator<ValidUrl, String> 
                 return false;
             }
             if (closeBracket == value.length() - 1) {
-                return false; // [::1] without port — port is required
+                return optionalPort; // [::1] — port omitted, LogstashNode falls back to DEFAULT_PORT
             }
-            return closeBracket + 1 < value.length() && value.charAt(closeBracket + 1) == ':';
+            if (value.charAt(closeBracket + 1) != ':') {
+                return false;
+            }
+            return isValidPort(value.substring(closeBracket + 2));
         }
-        // Standard: hostname:port (port is required for TCP-style URLs)
+        // Standard: hostname[:port]
         int colonIndex = value.lastIndexOf(':');
-        if (colonIndex <= 0) {
+        if (colonIndex < 0) {
+            return optionalPort;
+        }
+        if (colonIndex == 0) {
             return false;
         }
-        String portStr = value.substring(colonIndex + 1);
+        // A colon left in the host part means an unbracketed IPv6 literal such as "::1", which would
+        // otherwise parse as host ":" plus port "1". docs require brackets for IPv6.
+        if (value.lastIndexOf(':', colonIndex - 1) >= 0) {
+            return false;
+        }
+        return isValidPort(value.substring(colonIndex + 1));
+    }
+
+    private static boolean isValidPort(String portStr) {
+        if (portStr.isEmpty()) {
+            return false; // trailing colon without a port, e.g. "localhost:"
+        }
         try {
             int port = Integer.parseInt(portStr);
             return port > 0 && port <= 65535;
         } catch (NumberFormatException _) {
             return false;
         }
+    }
+
+    private static boolean containsWhitespace(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isWhitespace(value.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isValidStandardUrl(String value, Set<String> allowedSchemes) {

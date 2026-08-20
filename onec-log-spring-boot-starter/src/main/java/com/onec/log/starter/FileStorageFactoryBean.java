@@ -46,6 +46,7 @@ public final class FileStorageFactoryBean implements StorageFactory {
         settings.setFormat(FileExportFormat.fromString(config.getFormat()));
         settings.setMaxFileSizeMb(config.getMaxFileSizeMb());
         settings.setRotationEnabled(config.isRotationEnabled());
+        settings.setFsync(config.isFsync());
         settings.setOutputDirectory(resolveOutputDirectory());
         return settings;
     }
