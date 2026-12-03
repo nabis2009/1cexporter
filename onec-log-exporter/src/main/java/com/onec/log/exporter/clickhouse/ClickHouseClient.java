@@ -1,13 +1,16 @@
 package com.onec.log.exporter.clickhouse;
 
+import com.onec.log.core.util.CredentialMasker;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.metrics.micrometer.MicrometerMetricsTrackerFactory;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.util.Locale;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -33,12 +36,10 @@ public class ClickHouseClient implements AutoCloseable {
             "jdbc:ch://"
     );
     private static final String DEFAULT_DATABASE = "default";
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
     private static final Pattern DB_PARAM_EXTRACT_PATTERN = Pattern.compile("(?i)(?:^|[;?&])Database=([^;?&]+)");
     private static final Pattern QUERY_PARAM_PATTERN = Pattern.compile("(?i)[;?&]([^=;?&]+)=([^;?&]*)");
-    private static final Pattern SECRET_PARAM_PATTERN = Pattern.compile(
-            "(?i)((?:password|key_store_password)=)[^;?&]*");
-
     @SuppressWarnings({"java:S5869", "java:S6353"}) // ASCII-only character class is intentional for SQL identifier safety
     private static final Pattern VALID_DATABASE_NAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_]([a-zA-Z0-9_.\\-]*[a-zA-Z0-9_])?$");
 
@@ -325,6 +326,50 @@ public class ClickHouseClient implements AutoCloseable {
         return Math.min(questionIdx, semicolonIdx);
     }
 
+    /**
+     * Percent-encodes a connection-string value so that neither {@link #QUERY_PARAM_PATTERN} nor the
+     * driver's own URI parser can misread it. Lives next to the parser it is the inverse of.
+     *
+     * <p>Two parsers stand between a configured password and the server. This one splits on
+     * {@code ; ? & =} and maps every backslash to {@code /}; the driver then parses the JDBC URL as a
+     * URI and percent-decodes each parameter. Measured against
+     * {@code com.clickhouse.jdbc.internal.ClickHouseJdbcUrlParser} 0.9.6, unencoded values fail in
+     * three distinct ways: {@code #} silently truncates the value <em>and drops every parameter after
+     * it</em>; a backslash, a double quote, angle brackets, braces, a pipe, a caret and a backtick are
+     * rejected with {@code Invalid URI}; and a raw {@code +} decodes to a space, so the wrong password
+     * is sent without any error at all.
+     *
+     * <p>Hence an allow-list rather than a list of known-bad characters: only RFC 3986 unreserved
+     * characters plus {@code /} and {@code :} are emitted verbatim — enough to keep an ordinary
+     * truststore path (including a Windows drive letter) readable in logs. Everything else, including
+     * every non-ASCII byte, is percent-encoded from its UTF-8 bytes. The driver decodes those back as
+     * UTF-8, so a Cyrillic password or path round-trips exactly; emitting the raw bytes as characters
+     * instead would produce the mojibake form, which that parser rejects outright.
+     *
+     * @param value raw credential or path, never {@code null}
+     * @return the value with everything outside the safe set percent-encoded
+     */
+    public static String encodeConnectionStringValue(String value) {
+        StringBuilder encoded = new StringBuilder(value.length());
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            if (isSafeConnectionStringChar(c)) {
+                encoded.append((char) c);
+            } else {
+                encoded.append('%').append(HEX[c >>> 4]).append(HEX[c & 0x0F]);
+            }
+        }
+        return encoded.toString();
+    }
+
+    private static boolean isSafeConnectionStringChar(int c) {
+        return (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '.' || c == '~'
+                || c == '/' || c == ':';
+    }
+
     private static String extractQueryParams(String remainder) {
         StringBuilder params = new StringBuilder();
         Matcher matcher = QUERY_PARAM_PATTERN.matcher(remainder);
@@ -341,17 +386,22 @@ public class ClickHouseClient implements AutoCloseable {
             // Normalize Windows backslashes to forward slashes in path-like values
             // to prevent URISyntaxException when ClickHouse JDBC driver parses the URL
             String normalizedVal = val.replace('\\', '/');
-            params.append(key.toLowerCase()).append("=").append(normalizedVal);
+            params.append(key.toLowerCase(Locale.ROOT)).append("=").append(normalizedVal);
         }
 
         return params.isEmpty() ? "" : "?" + params;
     }
 
+    /**
+     * Redacts credentials before a connection string reaches a log line.
+     *
+     * <p>Delegates to {@link CredentialMasker} rather than keeping a second regex: this class used to
+     * carry its own {@code password|key_store_password} pattern, so the project had two maskers that
+     * could — and eventually would — drift apart. The existing tests pin the output, which is what
+     * makes the delegation safe to assert rather than assume.
+     */
     static String maskSecrets(String url) {
-        if (url == null) {
-            return null;
-        }
-        return SECRET_PARAM_PATTERN.matcher(url).replaceAll("$1***");
+        return CredentialMasker.mask(url);
     }
 
     /**

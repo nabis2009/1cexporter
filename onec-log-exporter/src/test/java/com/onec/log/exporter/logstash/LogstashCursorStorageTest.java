@@ -162,9 +162,13 @@ class LogstashCursorStorageTest {
         assertThrows(NullPointerException.class, () -> new LogstashCursorStorage(null));
     }
 
+    /**
+     * A flush that cannot write says so. The persister reads a normal return as "on disk", so a
+     * swallowed failure was neither counted in {@code onec.log.cursor.failures} nor retried (#138).
+     */
     @Test
     @DisabledOnOs(OS.WINDOWS)
-    void shouldLogWarningOnFlushToReadOnlyDirectory() throws IOException {
+    void flushToReadOnlyDirectoryThrows() throws IOException {
         Path readOnlyDir = tempDir.resolve("readonly");
         Files.createDirectories(readOnlyDir);
         Path readOnlyCursor = readOnlyDir.resolve("cursor.json");
@@ -184,9 +188,12 @@ class LogstashCursorStorageTest {
             EventLogPosition position = new EventLogPosition("test.lgp", 100L, 10L, 1L);
 
             readOnlyStorage.savePositionSync(position);
-            readOnlyStorage.flush();
 
+            assertThrows(LogstashStorageException.class, readOnlyStorage::flush,
+                    "a flush that wrote nothing must not return as if the cursor were on disk");
             assertFalse(Files.exists(readOnlyCursor), "Cursor file should not be created in read-only directory");
+            assertEquals(1L, readOnlyStorage.readPositionSync().getId(),
+                    "failed flush must restore the position to pending (#151)");
         } finally {
             readOnlyDir.toFile().setWritable(true);
         }
@@ -355,7 +362,8 @@ class LogstashCursorStorageTest {
 
     /**
      * A failed write must leave the position pending so a later flush can retry it — otherwise a
-     * transient disk error silently drops the cursor update.
+     * transient disk error silently drops the cursor update. The flush reports the failure, and the
+     * position is pending by the time it does.
      *
      * <p>The failure is injected by pointing the cursor at an existing directory, which makes
      * {@code RandomAccessFile} throw deterministically: there is no way to hold the write lock from
@@ -368,7 +376,7 @@ class LogstashCursorStorageTest {
 
         try (var failing = new LogstashCursorStorage(unwritable, NOPLogger.NOP_LOGGER, null, 1, 1L, 3600)) {
             failing.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
-            failing.flush();
+            assertThrows(LogstashStorageException.class, failing::flush);
 
             EventLogPosition pending = failing.readPositionSync();
             assertNotNull(pending, "a failed write must not discard the position");
@@ -378,6 +386,20 @@ class LogstashCursorStorageTest {
             failing.savePositionSync(new EventLogPosition("f.lgp", 200L, 20L, 2L));
             assertEquals(2L, failing.readPositionSync().getId());
         }
+    }
+
+    /**
+     * The final flush on close has nobody to report a failed write to: it logs it, and close still
+     * completes — the executor and the flush scheduler are released either way.
+     */
+    @Test
+    void closeLogsAFailedFinalFlushInsteadOfThrowing() throws IOException {
+        Path unwritable = tempDir.resolve("cursor-as-directory");
+        Files.createDirectory(unwritable);
+        var failing = new LogstashCursorStorage(unwritable, NOPLogger.NOP_LOGGER, null, 1, 1L, 3600);
+        failing.savePositionSync(new EventLogPosition("f.lgp", 100L, 10L, 1L));
+
+        assertDoesNotThrow(failing::close);
     }
 
     /** Deleting the cursor means "export from scratch"; the monotonic guard must not veto that. */
@@ -435,5 +457,31 @@ class LogstashCursorStorageTest {
         assertTrue(content.contains("test.lgp"));
         assertTrue(content.contains("endPosition"));
         assertTrue(content.contains("12345"));
+    }
+
+    @Test
+    void scheduledFlushSurvivesErrorAndPersistsOnNextTick() throws Exception {
+        Path file = tempDir.resolve("error-recovery-cursor.json");
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var persisted = new CountDownLatch(1);
+        try (var resilient = new LogstashCursorStorage(file, NOPLogger.NOP_LOGGER, null, 1, 10L, 1) {
+            @Override
+            void doSavePosition(EventLogPosition position) {
+                if (attempts.incrementAndGet() == 1) {
+                    throw new AssertionError("synthetic Error on first scheduled flush");
+                }
+                super.doSavePosition(position);
+                persisted.countDown();
+            }
+        }) {
+            resilient.savePositionSync(new EventLogPosition("24010100.lgp", 777L, 88L, 7L));
+
+            assertTrue(persisted.await(10, TimeUnit.SECONDS),
+                    "scheduled flush must keep running after Error and persist the restored pending position");
+            EventLogPosition onDisk = readFromDisk(file);
+            assertNotNull(onDisk);
+            assertEquals(777L, onDisk.getEndPosition());
+            assertEquals(7L, onDisk.getId());
+        }
     }
 }

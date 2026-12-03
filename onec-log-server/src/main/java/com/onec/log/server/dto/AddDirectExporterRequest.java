@@ -2,6 +2,7 @@ package com.onec.log.server.dto;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.onec.log.server.validation.ValidStorageIds;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 
@@ -10,7 +11,7 @@ import java.util.List;
 public record AddDirectExporterRequest(
         @NotBlank String path,
         @NotBlank String name,
-        @NotEmpty List<String> storageIds,
+        @NotEmpty @ValidStorageIds List<String> storageIds,
         Boolean enabled
 ) {
     @JsonCreator

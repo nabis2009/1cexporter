@@ -9,7 +9,6 @@ import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
-import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.logging.DeferredLogFactory;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Configuration;
@@ -22,10 +21,9 @@ import java.util.Map;
 import static com.onec.log.starter.SchedulerParallelismEnvironmentPostProcessor.PROPERTY_KEY;
 import static com.onec.log.starter.SchedulerParallelismEnvironmentPostProcessor.SYSTEM_PROPERTY;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.core.env.StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME;
 
@@ -39,10 +37,10 @@ class SchedulerParallelismEnvironmentPostProcessorTest {
      */
     private static final String SAFE_PARALLELISM = "64";
 
-    // Recording log: the migration window replaces a startup failure with a warning, so "the warning was
-    // actually emitted" is part of the contract, not just its wording. isWarnEnabled/isInfoEnabled are
-    // stubbed true so that adding a conventional `if (log.isWarnEnabled())` guard later cannot turn these
-    // assertions into silent no-ops — a mock answers false by default.
+    // Recording log: "the low-parallelism warning was actually emitted" is part of the contract, not just
+    // its wording. isWarnEnabled/isInfoEnabled are stubbed true so that adding a conventional
+    // `if (log.isWarnEnabled())` guard later cannot turn these assertions into silent no-ops — a mock
+    // answers false by default.
     private final Log recordedLog = mock(Log.class);
 
     {
@@ -115,8 +113,8 @@ class SchedulerParallelismEnvironmentPostProcessorTest {
         assertThat(System.getProperty(SYSTEM_PROPERTY)).isEqualTo(SAFE_PARALLELISM);
     }
 
-    // --- Value parsing (was exercised through postProcessEnvironment before 2.8; the strict branch now
-    // depends on the property source, so the parser is tested directly) ---
+    // --- Value parsing. Tested directly rather than through postProcessEnvironment: a value low enough to
+    // exercise the range check would also be applied to the whole surefire fork (see SAFE_PARALLELISM). ---
 
     @ParameterizedTest
     @ValueSource(strings = {"abc", "3.5"})
@@ -179,92 +177,23 @@ class SchedulerParallelismEnvironmentPostProcessorTest {
         }
     }
 
-    // --- Property source classification ---
-
-    @Test
-    void valueFromSystemPropertiesIsNotConfigFile() {
-        var env = environmentWithSource(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME, SAFE_PARALLELISM);
-
-        String source = SchedulerParallelismEnvironmentPostProcessor.sourceName(env).orElseThrow();
-
-        assertThat(source).isEqualTo(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.isPreexistingSource(source)).isTrue();
-    }
-
-    /**
-     * Production shape: Boot attaches a "configurationProperties" wrapper at the head of the list which
-     * answers for every key of every underlying source. Without skipping it the real origin is never
-     * resolved — the strict -D/env branch becomes dead code and every value looks like a config file.
-     * Reproduced against a real server before the guard was added.
-     */
-    @Test
-    void attachedConfigurationPropertiesWrapperDoesNotShadowTheRealSource() {
-        var env = environmentWithSource(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME, "abc");
-        ConfigurationPropertySources.attach(env);
-
-        String source = SchedulerParallelismEnvironmentPostProcessor.sourceName(env).orElseThrow();
-
-        assertThat(source).isEqualTo(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.isPreexistingSource(source)).isTrue();
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> processor.postProcessEnvironment(env, application));
-    }
-
-    @Test
-    void valueFromArbitrarySourceIsConfigFile() {
-        var env = new StandardEnvironment();
-        env.getPropertySources().addFirst(
-                new MapPropertySource("Config resource 'application.yml'", Map.of(PROPERTY_KEY, SAFE_PARALLELISM)));
-
-        String source = SchedulerParallelismEnvironmentPostProcessor.sourceName(env).orElseThrow();
-
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.isPreexistingSource(source)).isFalse();
-    }
-
-    // --- Invalid value: strict for pre-existing sources, migration window for config files ---
+    // --- Invalid value fails startup, whatever the source (2.9: the 2.8 migration window is gone) ---
 
     @ParameterizedTest
     @ValueSource(strings = {"abc", "0", "32768"})
-    void invalidValueFromConfigFileDoesNotFailStartup(String value) {
+    void invalidValueFromConfigFileNowFailsStartup(String value) {
         var env = new StandardEnvironment();
         env.getPropertySources().addFirst(
                 new MapPropertySource("Config resource 'application.yml'", Map.of(PROPERTY_KEY, value)));
 
-        processor.postProcessEnvironment(env, application);
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> processor.postProcessEnvironment(env, application));
 
         assertThat(System.getProperty(SYSTEM_PROPERTY)).isNull();
-        verify(recordedLog).warn(argThat(message -> String.valueOf(message).contains(value)));
-    }
-
-    /**
-     * The warning replaces a startup failure, so it is the operator's only signal that the value was
-     * dropped: it has to name both the value and the file it came from.
-     */
-    @Test
-    void invalidValueAdvisoryNamesValueAndSource() {
-        String message = SchedulerParallelismEnvironmentPostProcessor.invalidValueAdvisory(
-                "  abc  ", "Config resource 'class path resource [application.yml]'");
-
-        assertThat(message)
-                .contains(PROPERTY_KEY)
-                .contains("'abc'")
-                .contains("application.yml")
-                .contains("between 1 and 32767")
-                .contains("configuration files");
     }
 
     @Test
-    void invalidValueAdvisorySaysSoWhenSourceIsUnknown() {
-        String message = SchedulerParallelismEnvironmentPostProcessor.invalidValueAdvisory(
-                "abc", SchedulerParallelismEnvironmentPostProcessor.SOURCE_UNKNOWN);
-
-        assertThat(message)
-                .contains("could not be determined")
-                .doesNotContain("source: unknown");
-    }
-
-    @Test
-    void invalidValueFromSystemPropertiesStillThrows() {
+    void invalidValueFromSystemPropertiesFailsStartup() {
         var env = environmentWithSource(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME, "abc");
 
         assertThatIllegalArgumentException()
@@ -272,15 +201,36 @@ class SchedulerParallelismEnvironmentPostProcessorTest {
                 .withMessageContaining("must be a positive integer");
     }
 
-    // --- Migration advisory ---
-
+    /** The dedicated type is what lets the FailureAnalyzer recognise the failure without matching text. */
     @Test
-    void migrationAdvisoryOnlyForConfigFileSource() {
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.migrationAdvisory(true, 1, 8))
+    void invalidValueThrowsTheAnalyzableType() {
+        var env = environmentWithSource(SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME, "  abc  ");
+
+        assertThatExceptionOfType(SchedulerParallelismConfigurationException.class)
+                .isThrownBy(() -> processor.postProcessEnvironment(env, application))
+                .satisfies(ex -> {
+                    assertThat(ex.getRawValue()).isEqualTo("abc");
+                    assertThat(ex.getPropertyName()).isEqualTo(PROPERTY_KEY);
+                });
+    }
+
+    // --- Low-parallelism advisory ---
+
+    /**
+     * Exercised through the static helper, never through {@code postProcessEnvironment}: triggering the
+     * warning needs a value below the processor count, and that value would then be applied to the whole
+     * surefire fork (see {@link #SAFE_PARALLELISM}).
+     */
+    @Test
+    void warnsWhenParallelismBelowProcessorCount() {
+        assertThat(SchedulerParallelismEnvironmentPostProcessor.lowParallelismAdvisory(4, 8))
                 .isPresent()
-                .hasValueSatisfying(message -> assertThat(message).contains("configuration files"));
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.migrationAdvisory(false, 1, 8)).isEmpty();
-        assertThat(SchedulerParallelismEnvironmentPostProcessor.migrationAdvisory(true, 64, 8)).isEmpty();
+                .hasValueSatisfying(message -> assertThat(message)
+                        .contains(PROPERTY_KEY + "=4")
+                        .contains("(8)")
+                        .doesNotContain("2.8"));
+        assertThat(SchedulerParallelismEnvironmentPostProcessor.lowParallelismAdvisory(8, 8)).isEmpty();
+        assertThat(SchedulerParallelismEnvironmentPostProcessor.lowParallelismAdvisory(64, 8)).isEmpty();
     }
 
     /** Replaces the JVM's real systemProperties source with an in-memory one — nothing leaks into the fork. */

@@ -58,7 +58,7 @@ public final class StorageUrlRules {
     /**
      * {@code file} в матрице отсутствует намеренно: у файлового хранилища {@code url} не
      * используется вовсе, за обязательность {@code outputDirectory} отвечает
-     * {@code StorageService.validateStorageFields}.
+     * {@code StorageService.validateRequiredFields}.
      */
     private static final Map<String, Rule> RULES = Map.of(
             "clickhouse", new Rule(orderedSet(JDBC), false,
@@ -90,7 +90,7 @@ public final class StorageUrlRules {
      *
      * <p>Пустой и {@code null} url считаются валидными — как и в {@link ValidUrl}. Обязательность
      * задаётся отдельно: для файлов конфигурации это {@link ValidStorageConfigValidator},
-     * для UI — {@code StorageService.validateStorageFields}.
+     * для UI — {@code StorageService.validateRequiredFields}.
      *
      * @return {@code true}, если проверять нечего или значение проходит правило типа
      */

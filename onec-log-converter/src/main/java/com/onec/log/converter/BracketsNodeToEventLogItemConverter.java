@@ -7,6 +7,9 @@ import com.onec.log.model.TransactionStatus;
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.PoisonPositions;
 import com.onec.log.core.exception.LogParseException;
+import com.onec.log.core.exception.ConversionCancelledException;
+import com.onec.log.core.exception.ConversionInterruptedException;
+import com.onec.log.core.exception.ReferenceResolutionException;
 import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import lombok.extern.slf4j.Slf4j;
 
@@ -19,8 +22,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -127,18 +132,18 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
             throw new IllegalStateException("Converter is already closed");
         }
         if (parsedData.getCount() < MIN_EVENT_FIELDS) {
+            // Every top-level node of an .lgp is an event; one this short is a broken record, and the
+            // event is lost like any other failed conversion — counted and logged, not skipped quietly.
             skippedInsufficientFields.incrementAndGet();
+            recordFailure(fileName);
+            log.warn("Skipping malformed event in file '{}' at position {}: {} fields, at least {} expected",
+                    fileName, endPosition, parsedData.getCount(), MIN_EVENT_FIELDS);
             return Optional.empty();
         }
 
         long convertStart = System.nanoTime();
         try {
             LocalDateTime dateTime = parseEventDateTime(parsedData.get(EventLogField.DATE_TIME.index()));
-            if (dateTime == null) {
-                failedConversions.incrementAndGet();
-                converterMetrics.recordConversionFailure(fileName);
-                return Optional.empty();
-            }
 
             if (skipEventsBeforeDate != null && dateTime.isBefore(skipEventsBeforeDate)) {
                 skippedBeforeDate.incrementAndGet();
@@ -222,21 +227,59 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
             // session restarts and re-reads this event from the persisted cursor (at-least-once).
             // The metric was already recorded at the throw site.
             throw e;
+        } catch (ConversionInterruptedException e) {
+            // Must precede the RuntimeException branch below, which is a supertype and would absorb
+            // it. (Order relative to LogParseException is free: the two are siblings under
+            // OnecLogException, so neither can swallow the other.) An interrupt is not a malformed
+            // event: returning an empty result here would drop the event permanently, because the
+            // cursor has already moved past it. Not counted as a conversion failure — nothing about
+            // the event failed.
+            throw e;
+        } catch (ConversionCancelledException e) {
+            // Must precede the RuntimeException branch below, like the interrupt above. The caller cancelled
+            // while the references were being resolved, and the event is not built: its references may be
+            // empty. Not a malformed event and not a failure — nothing to count; the reader returns no event,
+            // and the next session reads this one again (#148).
+            log.debug("Converting the event at position {} of file '{}' was cancelled; the event is read again",
+                    endPosition, fileName);
+            throw e;
+        } catch (ReferenceResolutionException e) {
+            // Must precede the RuntimeException branch below. The failures that end here — the .lgf could not be
+            // read, its reader is disposed, a provider threw — once went to the two branches below and dropped the
+            // event. It is not a malformed one: the record is fine, its references broke, and an empty result would
+            // drop the event with the cursor past it. It goes on, the session fails, and the next one reads the
+            // event again. Not counted as a conversion failure, and no poison record: skipping the event would not
+            // cure the cause, and the next event with an uncached reference would break the same way (ADR-0017).
+            // One line naming the event, without the stack trace: the manager logs that, with the failure.
+            Throwable cause = e.getCause();
+            log.error("Resolving the references of the event at position {} of file '{}' broke: {}: {}; "
+                            + "the session fails and the event is read again",
+                    endPosition, fileName, cause.getClass().getSimpleName(), cause.getMessage());
+            throw e;
         } catch (LogParseException e) {
-            failedConversions.incrementAndGet();
-            converterMetrics.recordConversionFailure(fileName);
+            recordFailure(fileName);
             log.warn("Failed to convert event from file '{}' at position {}: {}",
                     fileName, endPosition, e.getMessage());
             return Optional.empty();
-        } catch (Exception e) {
-            failedConversions.incrementAndGet();
-            converterMetrics.recordConversionFailure(fileName);
+        } catch (RuntimeException e) {
+            // Narrowed from Exception: nothing here throws a checked exception, so the two catch the
+            // same set today. The point is the boundary — after the branch above, a wider catch would
+            // once again be able to absorb an interrupt.
+            recordFailure(fileName);
             log.error("Unexpected error converting event from file '{}' at position {}",
                     fileName, endPosition, e);
-            if (Thread.currentThread().isInterrupted()) {
-                Thread.currentThread().interrupt();
-            }
             return Optional.empty();
+        } catch (Error e) { // NOSONAR java:S1181 - logged and rethrown: the session fails, see below
+            // Not a malformed event: an Error here speaks of the runtime or the .lgf, not of this record,
+            // and an empty result would drop the event with the cursor already past it. It goes on as
+            // itself, the session fails, and the next one reads the event again. Not counted as a
+            // conversion failure, and no poison record either: skipping the event would not cure the
+            // cause, and the next event with an uncached reference would break the same way (ADR-0016).
+            // One line naming the event, without the stack trace: the manager logs that, with the failure.
+            log.error("Converting the event at position {} of file '{}' broke: {}: {}; "
+                            + "the session fails and the event is read again",
+                    endPosition, fileName, e.getClass().getSimpleName(), e.getMessage());
+            throw e;
         } finally {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - convertStart);
             converterMetrics.recordConversionDuration(fileName, durationMs);
@@ -303,15 +346,23 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
 
     private ResolvedReferences resolveReferencesInParallel(ReferenceIds ids, String fileName, long endPosition,
                                                            CancellationToken cancellationToken) {
-        ResolvedReferences cached = tryResolveSynchronously(ids);
+        ResolvedReferences cached;
+        try {
+            cached = tryResolveSynchronously(ids);
+        } catch (RuntimeException e) {
+            // A provider's cache lookup broke: the same failure as a resolution task's, the same way out —
+            // a cancellation included, which wins over it there too.
+            throwIfCancelled(cancellationToken, fileName, endPosition, e);
+            throw new ReferenceResolutionException(fileName, endPosition, e);
+        }
         if (cached != null) {
             return cached;
         }
 
         // Combined token: the resolution tasks observe cancellation either from the caller OR
-        // from a local timeout flag. On timeout we set localCancel so the in-flight tasks (which
-        // check isCancellationRequested() inside LgfReader.readTill) return promptly and release
-        // the LgfReader write-lock, instead of lingering and cascading timeouts onto later events.
+        // from a local flag. On timeout, and on the first Error of a task, we set localCancel so the
+        // in-flight tasks (which check isCancellationRequested() inside LgfReader.readTill) return promptly
+        // and release the LgfReader write-lock, instead of lingering and cascading timeouts onto later events.
         AtomicBoolean localCancel = new AtomicBoolean(false);
         CancellationToken combined = () -> cancellationToken.isCancellationRequested() || localCancel.get();
 
@@ -336,29 +387,59 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                 userFuture, computerFuture, applicationFuture, eventFuture,
                 metadataFuture, serverFuture, mainPortFuture, addPortFuture);
 
+        // allOf completes only once all eight tasks have, so an Error of one task waited for the rest: with a
+        // neighbour hanging, it became a resolution timeout, past three restarts the event became a poison
+        // record, and the Error itself was logged nowhere (ADR-0016). The first Error cuts the wait, and the
+        // branch below cancels the neighbours. Any other failure still waits for all the tasks.
         try {
-            CompletableFuture.allOf(allFutures.toArray(CompletableFuture[]::new))
+            CompletableFuture.anyOf(CompletableFuture.allOf(allFutures.toArray(CompletableFuture[]::new)),
+                            firstErrorOf(allFutures))
                     .get(referenceResolutionTimeoutSeconds, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
+            Error taskError = findError(allFutures);
             localCancel.set(true);       // the real stop signal for the in-flight tasks
             cancelAllFutures(allFutures); // cosmetic for CompletableFuture (does NOT interrupt running tasks)
+            if (taskError != null) {
+                throw taskError;
+            }
+            // A task that did not finish in time may have been waiting for the caller's cancellation: on a stop,
+            // the timeout would count towards a poison record for an event that only has to be read again.
+            throwIfCancelled(cancellationToken, fileName, endPosition, e);
             converterMetrics.recordReferenceTimeout(fileName);
             throw new ReferenceResolutionTimeoutException(fileName, endPosition, e);
         } catch (InterruptedException e) {
             localCancel.set(true);
             cancelAllFutures(allFutures);
             Thread.currentThread().interrupt();
-            throw new LogParseException("Reference resolution was interrupted", e);
+            throwIfCancelled(cancellationToken, fileName, endPosition, e);
+            // NOT a LogParseException: that is the "malformed event" channel, and convert() turns it
+            // into an empty result, so an interrupted event was silently dropped with the cursor
+            // already past it. An interrupt is infrastructure, like a resolution timeout — propagate.
+            throw new ConversionInterruptedException("Reference resolution was interrupted", e);
         } catch (Exception e) {
+            // Inspect allFutures BEFORE cancelAllFutures: if a sibling failed with a RuntimeException
+            // to the left of a task that failed with an Error, allOf can complete with the sibling before
+            // firstErrorOf's callback runs (#150). An Error from any completed task always wins.
+            Throwable failure = selectFailure(e, allFutures);
             localCancel.set(true);
             cancelAllFutures(allFutures);
-            Throwable cause = e.getCause();
-            if (cause instanceof RuntimeException re) {
-                throw re;
+            // An Error goes on as itself, as one thrown on this thread does (convert, ADR-0016). Wrapped in
+            // a LogParseException, it became a malformed event: dropped, with the cursor past it (#140).
+            if (failure instanceof Error error) {
+                throw error;
             }
-            throw new LogParseException("Failed to resolve references", cause != null ? cause : e);
+            // A task may fail because of the cancellation itself; either way the event is read again.
+            throwIfCancelled(cancellationToken, fileName, endPosition, failure);
+            // Any other failure is one of the references, not of the record: the .lgf could not be read, its reader
+            // is disposed, a provider threw. As a LogParseException it read as a malformed event, and the event was
+            // dropped with the cursor past it (#147).
+            throw new ReferenceResolutionException(fileName, endPosition, failure);
         }
 
+        // The tasks see the caller's cancellation through the combined token and may end without having read what
+        // they were asked for: LgfReader leaves its read early and answers with an empty value. An event built
+        // from such answers went to storage with empty references and the cursor past it (#148).
+        throwIfCancelled(cancellationToken, fileName, endPosition, null);
         return new ResolvedReferences(
                 userFuture.join(),
                 computerFuture.join(),
@@ -391,6 +472,24 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
         return new ResolvedReferences(user, computer, application, event, metadata, server, mainPort, addPort);
     }
 
+    /**
+     * Throws {@link ConversionCancelledException} if the caller has cancelled: whatever the resolution ended
+     * with — results, a failure or a timeout — it no longer decides the event. An {@link Error} is checked
+     * before this and goes on as itself.
+     *
+     * @param replaced the failure or timeout the cancellation takes the place of, or {@code null}
+     */
+    private static void throwIfCancelled(CancellationToken cancellationToken, String fileName, long endPosition,
+                                         Throwable replaced) {
+        if (cancellationToken.isCancellationRequested()) {
+            String message = "Resolving the references of the event at position " + endPosition + " of file '"
+                    + fileName + "' was cancelled";
+            throw replaced != null
+                    ? new ConversionCancelledException(message, replaced)
+                    : new ConversionCancelledException(message);
+        }
+    }
+
     // NOTE: for CompletableFuture, cancel(true) does NOT interrupt a running supplyAsync task —
     // it only completes the future exceptionally. The actual stop signal is the localCancel flag
     // wired into the combined CancellationToken (see resolveReferencesInParallel). Do not rely on
@@ -399,19 +498,76 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
         futures.forEach(f -> f.cancel(true));
     }
 
-    private LocalDateTime parseEventDateTime(BracketsNode dateNode) {
-        try {
-            String dateStr = dateNode.asString();
-            if (dateStr == null) {
-                log.warn("Event date is null, skipping event");
-                return null;
-            }
-            LocalDateTime localDt = LocalDateTime.parse(dateStr, DATE_FORMATTER);
-            return toUtc(timeZone, localDt);
-        } catch (DateTimeParseException _) {
-            log.warn("Invalid event date format: '{}', skipping event", dateNode.asString());
-            return null;
+    /**
+     * Fails with the first {@link Error} any of the tasks ends with, and never completes otherwise. A
+     * {@code supplyAsync} task reports what it threw wrapped in a {@link CompletionException}.
+     */
+    private static CompletableFuture<Void> firstErrorOf(List<CompletableFuture<?>> futures) {
+        CompletableFuture<Void> firstError = new CompletableFuture<>();
+        for (CompletableFuture<?> future : futures) {
+            future.whenComplete((_, failure) -> {
+                Throwable thrown = unwrapCompletion(failure);
+                if (thrown instanceof Error error) {
+                    firstError.completeExceptionally(error);
+                }
+            });
         }
+        return firstError;
+    }
+
+    /**
+     * Picks the failure to propagate when waiting on {@code futures} ended exceptionally (#150).
+     * An {@link Error} on any already-failed future wins over a sibling's {@link Exception} even if
+     * {@code allOf} completed with the sibling before {@link #firstErrorOf}'s callback ran.
+     */
+    static Throwable selectFailure(Throwable caught, List<? extends CompletableFuture<?>> futures) {
+        Throwable cause = unwrapCompletion(caught.getCause() != null ? caught.getCause() : caught);
+        if (cause instanceof Error) {
+            return cause;
+        }
+        Error taskError = findError(futures);
+        return taskError != null ? taskError : cause;
+    }
+
+    private static Error findError(List<? extends CompletableFuture<?>> futures) {
+        for (CompletableFuture<?> future : futures) {
+            if (future.state() == Future.State.FAILED) {
+                Throwable thrown = unwrapCompletion(future.exceptionNow());
+                if (thrown instanceof Error error) {
+                    return error;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Throwable unwrapCompletion(Throwable failure) {
+        Throwable current = failure;
+        while (current instanceof CompletionException wrapped && wrapped.getCause() != null) {
+            current = wrapped.getCause();
+        }
+        return current;
+    }
+
+    /**
+     * A missing or malformed date is a broken record: it goes the way of any field parse error, so
+     * {@code convert} counts it and logs it with the event's file and position in one place.
+     */
+    private LocalDateTime parseEventDateTime(BracketsNode dateNode) {
+        String dateStr = dateNode.asString();
+        if (dateStr == null) {
+            throw new LogParseException("missing event date");
+        }
+        try {
+            return toUtc(timeZone, LocalDateTime.parse(dateStr, DATE_FORMATTER));
+        } catch (DateTimeParseException e) {
+            throw new LogParseException("invalid event date '" + dateStr + "'", e);
+        }
+    }
+
+    private void recordFailure(String fileName) {
+        failedConversions.incrementAndGet();
+        converterMetrics.recordConversionFailure(fileName);
     }
 
     private LocalDateTime toUtc(ZoneId zoneId, LocalDateTime dateTime) {
@@ -420,7 +576,10 @@ public class BracketsNodeToEventLogItemConverter implements EventLogConverter {
                 .toLocalDateTime();
     }
 
-    /** @apiNote Exposed for tests only — internal counter of items skipped for insufficient fields. */
+    /**
+     * @apiNote Exposed for tests only — internal counter of items skipped for insufficient fields. Each
+     * is also a failed conversion, counted in {@link #getFailedConversions}.
+     */
     public long getSkippedInsufficientFields() {
         return skippedInsufficientFields.get();
     }

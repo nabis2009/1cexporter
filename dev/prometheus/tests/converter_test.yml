@@ -1,0 +1,179 @@
+# promtool test rules — алерты на потерю событий конвертером (#136).
+#
+# Ряды моделируют то, что отдаёт /actuator/prometheus: onec_log_converter_failures_total{file} и
+# onec_log_converter_poison_skipped_total{file} заводятся нулём вместе с прочими метрами файла и растут
+# на событие (MicrometerConverterMetricsPrometheusContractTest). Интервал 15s совпадает с
+# evaluation_interval из prometheus.yml. Моменты сняты прогоном; точки — не на границах окна, кроме
+# последнего горящего и первого погасшего сэмпла.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Ошибка конвертации одного события на 10:15. Алерт горит с того же сэмпла — for нет — и гаснет,
+  # когда ноль 10:00 уходит из окна 15m: последний сэмпл с ним в окне — 24:45. Нулевой ряд другого
+  # файла молчит: алерт — по файлу. Одно событие — чтобы порог выше малой потери этот кейс краснил.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '0x40 1x200'
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261008000000.lgp"}'
+        values: '0x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+      - eval_time: 10m15s
+        alertname: OnecLogConverterFailures
+        exp_alerts: &failures_firing
+          - exp_labels: &file_labels
+              severity: critical
+              job: 1cexporter
+              instance: app:8080
+              file: 20261009000000.lgp
+            exp_annotations:
+              summary: "Конвертер потерял события файла 20261009000000.lgp"
+              description: "Событие журнала не сконвертировано и пропущено, курсор ушёл за него. ИБ, позиция и причина — WARN «Failed to convert event» или «Skipping malformed event», ERROR «Unexpected error converting event»"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogConverterFailures"
+      - eval_time: 24m45s
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+      - eval_time: 25m
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+
+  # Ошибки раз в 14 мин 45 с — 10:15, 25:00, 39:45 — держат алерт без перерыва: каждая успевает до
+  # того, как предыдущая уйдёт из окна. Точки — последний сэмпл перед следующей ошибкой и сама ошибка.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '0x40 1x58 2x58 3x80'
+    alert_rule_test:
+      - eval_time: 24m45s
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+      - eval_time: 25m
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+      - eval_time: 39m30s
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+      - eval_time: 39m45s
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+
+  # Слепое пятно, а не требование: ошибка на первой же конвертации файла в процессе (или первая после
+  # вытеснения метров файла из кеша) — ряд приходит сразу ненулевым, у increase() нет нуля для
+  # сравнения, алерт молчит. Ветки «ненулевой ряд моложе окна» нет намеренно (комментарий правила);
+  # если её добавят, кейс переворачивается вместе с рунбуком.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '_x40 1x80'
+    alert_rule_test:
+      - eval_time: 10m15s
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+
+  # Рестарт процесса: счётчик начинается заново с нуля после минуты без скрейпов. Сброс — не ошибка,
+  # алерт молчит.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '5x40 _x4 0x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+
+  # Рестарт, затем ошибка на 14:00: она видна через сброс.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_failures_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '5x40 _x4 0x10 1x80'
+    alert_rule_test:
+      - eval_time: 13m45s
+        alertname: OnecLogConverterFailures
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: OnecLogConverterFailures
+        exp_alerts: *failures_firing
+
+  # Ядовитая запись пропущена на 10:15: горит так же, до 24:45. Нулевой ряд другого файла молчит.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_poison_skipped_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '0x40 1x200'
+      - series: 'onec_log_converter_poison_skipped_total{job="1cexporter",instance="app:8080",file="20261008000000.lgp"}'
+        values: '0x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: []
+      - eval_time: 10m15s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: &poison_firing
+          - exp_labels: *file_labels
+            exp_annotations:
+              summary: "Пропущена ядовитая запись в файле 20261009000000.lgp"
+              description: "Разрешение ссылок на событии раз за разом упиралось в таймаут, и событие пропущено, курсор ушёл за него. ИБ и позиция — ERROR «Skipping poison event»"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogConverterPoisonSkipped"
+      - eval_time: 24m45s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing
+      - eval_time: 25m
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: []
+
+  # Пропуски раз в 14 мин 45 с держат алерт без перерыва.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_poison_skipped_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '0x40 1x58 2x58 3x80'
+    alert_rule_test:
+      - eval_time: 24m45s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing
+      - eval_time: 25m
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing
+      - eval_time: 39m30s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing
+      - eval_time: 39m45s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing
+
+  # Слепое пятно то же, что у ошибок, но на деле почти недостижимо: пропуску предшествуют таймауты на
+  # том же файле, и ряд к нему уже снят нулём. Кейс держит описание честным.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_poison_skipped_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '_x40 1x80'
+    alert_rule_test:
+      - eval_time: 10m15s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: []
+
+  # Рестарт: сброс молчит, пропуск после него на 14:00 виден через сброс.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_converter_poison_skipped_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '5x40 _x4 0x10 1x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: []
+      - eval_time: 13m45s
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: OnecLogConverterPoisonSkipped
+        exp_alerts: *poison_firing

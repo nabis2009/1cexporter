@@ -14,7 +14,7 @@ services:
   1cexporter:
     image: nabi911/onec-log-server:latest
     # Для воспроизводимости закрепите версию, например:
-    #   image: nabi911/onec-log-server:2.6.0
+    #   image: nabi911/onec-log-server:2.8.0
     # Образ собран только под linux/amd64 — на arm64 (Apple Silicon) платформу
     # необходимо указать явно, иначе compose упадёт на манифесте.
     platform: linux/amd64
@@ -27,7 +27,7 @@ services:
       # Все записываемые файлы выносим на том. Без этого конфигурация остаётся
       # в writable-слое контейнера и теряется при `down` или смене тега.
       # На тегах <= 2.5.0 без тома приложение вообще не стартует
-      # (/app принадлежит root); с 2.6.0 стартует, но конфигурация эфемерна.
+      # (/app принадлежит root); начиная с 2.8.0 на Hub стартует, но конфигурация эфемерна.
       ONEC_LOG_SECURITY_USERS_FILE: /config/users.json
       ONEC_LOG_SERVER_STORAGES_FILE: /config/storages.json
       ONEC_LOG_SERVER_CONFIG_FILE: /config/config.json
@@ -35,12 +35,26 @@ services:
       # Иначе spill-буфер пишется в системный temp и теряется при рестарте
       # (spill включён по умолчанию).
       ONEC_LOG_SPILL_DIRECTORY: /config/spill
+      # Курсоры файловых бэкендов (Logstash, Loki, Alloy, VictoriaLogs, File).
+      # Без этих переменных курсоры лежат в /tmp контейнера и пропадают при `down`,
+      # смене тега или `tmpfs: /tmp` — экспортёр начинает читать журнал с начала.
+      # ClickHouse, Elasticsearch и OpenSearch хранят курсор в самом хранилище.
+      # Перенос существующих курсоров из /tmp: скопируйте из контейнера
+      # `/tmp/<type>-cursor-<name>.json` в `./config/cursors/<type>/<name>-cursor.json`
+      # (при заданном каталоге имя файла без префикса `<type>-cursor-`).
+      ONEC_LOG_LOGSTASH_CURSOR_FILE_PATH: /config/cursors/logstash
+      ONEC_LOG_LOKI_CURSOR_FILE_PATH: /config/cursors/loki
+      ONEC_LOG_ALLOY_CURSOR_FILE_PATH: /config/cursors/alloy
+      ONEC_LOG_VICTORIALOGS_CURSOR_FILE_PATH: /config/cursors/victorialogs
+      ONEC_LOG_FILE_CURSOR_FILE_PATH: /config/cursors/file
       # Сессионная cookie помечена Secure по умолчанию и по http:// браузером не сохраняется.
       # Раскомментируйте, если открываете UI без TLS-прокси, иначе вход молча не работает.
       # SERVER_SERVLET_SESSION_COOKIE_SECURE: "false"
       # ВНИМАНИЕ: JAVA_OPTS/JAVA_HEAP_OPTS в этом образе НЕ работают — ENTRYPOINT
-      # задан в exec-форме, без шелла. JVM настраивается через JAVA_TOOL_OPTIONS:
-      # JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m"
+      # задан в exec-форме, без шелла. Vector API (--add-modules=jdk.incubator.vector)
+      # уже включён в ENTRYPOINT; остальные флаги JVM задаются через JAVA_TOOL_OPTIONS
+      # (на Java 25+ для --add-modules внутри JAVA_TOOL_OPTIONS обязательна форма с '='):
+      # JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m -XX:+ExitOnOutOfMemoryError"
     healthcheck:
       # В образе нет curl и wget, а /bin/sh — это dash, где нет /dev/tcp.
       # Поэтому форма CMD (не CMD-SHELL) с явным вызовом bash.
@@ -50,3 +64,11 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    # Дефолт Docker — 10 с, после чего SIGTERM превращается в SIGKILL. Без этой строки дренаж
+    # очереди и сохранение курсора обрываются: только на остановку экспортёров уходит до
+    # onec.log.shutdown.graceful-timeout-sec + force-timeout-sec (35 с по умолчанию).
+    # Эти 45 с делятся между двумя последовательными фазами: сначала дренаж экспортёров, затем
+    # дренаж незавершённых HTTP-запросов (server.shutdown=graceful). Экспортёры идут первыми и
+    # успевают всегда; SIGKILL в остатке окна безопасен для курсора — теряется только недокачанный
+    # ответ, ровно как при immediate. Подробнее — docs/RUNBOOKS.md.
+    stop_grace_period: 45s

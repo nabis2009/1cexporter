@@ -146,6 +146,41 @@ public class SecurityConfig {
      *   <li><b>CORS policy</b> — restricts allowed origins via {@link CorsConfig}</li>
      * </ul>
      *
+     * <p><b>Why {@code /ws-status/**} is exempt too.</b> SockJS falls back to HTTP transports when
+     * the native WebSocket upgrade does not survive the reverse proxy, and every fallback needs
+     * {@code POST} for its send channel ({@code xhr_send}, {@code xhr_streaming}, {@code jsonp_send}),
+     * even when the receive channel is a {@code GET}. Without this exemption the {@code CONNECT}
+     * frame can never leave, so the dashboard silently degrades to REST polling
+     * ({@code static/js/dashboard.js}) and only retries on a page reload. The exemption removes the
+     * CSRF <em>token</em> check and nothing else; four independent controls remain:
+     * <ol>
+     *   <li><b>Authentication is untouched</b> — {@code anyRequest().authenticated()} still applies
+     *       to {@code /ws-status/**}.</li>
+     *   <li><b>SockJS performs its own server-side Origin check on every transport request</b> when
+     *       the {@code Origin} header is present: {@code AbstractSockJsService.checkOrigin} accepts
+     *       same-origin requests and otherwise matches the header against the list configured by
+     *       {@code WebSocketConfig.registerStompEndpoints}, answering {@code 403} on a mismatch —
+     *       exactly the job a CSRF token would do here. A request <em>without</em> an
+     *       {@code Origin} header passes ({@code WebUtils.isSameOrigin} returns {@code true}), for
+     *       the same reason it does in {@link OriginValidationFilter}: a browser always sends the
+     *       header on a cross-origin POST, API-first clients do not.</li>
+     *   <li><b>{@code SameSite=Lax}</b> keeps the session cookie off cross-site POSTs, and HTTP
+     *       Basic credentials are not auto-attached cross-origin — the same reasoning already
+     *       recorded above for {@code /api/**}.</li>
+     *   <li><b>The inbound STOMP channel is subscribe-only</b> — the project declares no
+     *       {@code @MessageMapping} or {@code @SubscribeMapping} handler at all, and
+     *       {@link StompInboundSecurityInterceptor} rejects every client publication frame — every
+     *       frame typed {@code SimpMessageType.MESSAGE}, which covers both {@code SEND} and a
+     *       hand-crafted server-side {@code MESSAGE} — with a STOMP {@code ERROR} and a closed
+     *       session, so a client cannot make the simple broker relay a fabricated status to other
+     *       dashboards either.</li>
+     * </ol>
+     *
+     * <p><b>What remains, stated plainly:</b> a client may still {@code SUBSCRIBE} to any
+     * {@code /topic/**} destination. The simple broker only relays what the server publishes, so
+     * that yields nothing beyond {@code /topic/status}; a subscription whitelist is deliberately
+     * not introduced because it would have to track every future topic for no gain.
+     *
      * @param http the {@link HttpSecurity} to configure
      * @return the configured {@link SecurityFilterChain}
      * @see OriginValidationFilter
@@ -161,7 +196,7 @@ public class SecurityConfig {
             http
                 .cors(Customizer.withDefaults())
                 .csrf(csrf -> csrf
-                    .ignoringRequestMatchers("/api/**")
+                    .ignoringRequestMatchers("/api/**", "/ws-status/**")
                 )
                 .addFilterBefore(originValidationFilter, UsernamePasswordAuthenticationFilter.class)
                 .authorizeHttpRequests(requests -> requests

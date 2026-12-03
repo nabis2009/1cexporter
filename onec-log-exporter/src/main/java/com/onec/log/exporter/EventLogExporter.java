@@ -11,7 +11,9 @@ import com.onec.log.core.exception.LogFileNotFoundException;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.core.ExportContext;
 import com.onec.log.core.WorkAdmission;
+import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
+import com.onec.log.exporter.circuitbreaker.CircuitBreakerOwner;
 import com.onec.log.exporter.cursor.CursorWatermarkPersister;
 import com.onec.log.exporter.cursor.CursorWatermarkTracker;
 import com.onec.log.exporter.metrics.ExportMetrics;
@@ -38,7 +40,6 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -86,6 +87,20 @@ public class EventLogExporter implements AutoCloseable {
 
     private final String destination;
     private final @Nullable String exporterName;
+    /**
+     * Stable per-exporter discriminator from {@link ExportContext}. Tells this exporter apart from a
+     * namesake serving the same information base into another storage, so decommissioning one does
+     * not take the other's meters with it (issue #62). Null when the context carries none.
+     */
+    private final @Nullable String storageQualifier;
+    /**
+     * This session's hold on the exporter's circuit breaker meters (ADR-0011); null without metrics or
+     * when the storage has no breaker. Released in {@link #close()}, after the writer is closed, so the
+     * calls the writer makes while closing are counted too — unless closing outlives the close budget:
+     * then it is released once the budget runs out, and the calls the interrupted writer still makes
+     * are not counted.
+     */
+    private final ExportMetrics.@Nullable CircuitBreakerBinding circuitBreakerBinding;
     private final ExecutorService writerExecutor;
     private final BlockingQueue<EventLogItem> queue;
     private final AtomicBoolean disposed = new AtomicBoolean(false);
@@ -104,6 +119,27 @@ public class EventLogExporter implements AutoCloseable {
     private final AtomicReference<Observation> sessionObservation = new AtomicReference<>();
     /** Admission control for active (backlog-draining) work; UNLIMITED unless the manager injects a throttle. */
     private final AtomicReference<WorkAdmission> workAdmission = new AtomicReference<>(WorkAdmission.UNLIMITED);
+    private static final Runnable NO_ACTION = () -> { };
+    /** Run once the session reaches work; see {@link #setOnReachedWork}. */
+    private final AtomicReference<Runnable> onReachedWork = new AtomicReference<>(NO_ACTION);
+    /**
+     * What this session fails with, or {@code null} while nothing has broken: the exception
+     * {@link #start} throws, worded for the part that broke and carrying its cause. Set once, by the
+     * first part that breaks outside shutdown: a writer thread that leaves its loop (see
+     * {@link #writerStopped}), or the cursor persister's worker (see {@link #persisterDied}). The
+     * producer stops on it, and {@link #doStart} throws it once the pipeline is closed. Neither
+     * recovers on its own. With no writer left the queue fills, the producer blocks holding its
+     * work-admission slot, and the session would stay alive doing nothing (ADR-0013); with no persister
+     * the session would write on while the cursor stays put, and every event since would be re-read
+     * after a restart (ADR-0015).
+     */
+    private final AtomicReference<EventLogExporterException> sessionFailure = new AtomicReference<>();
+    /**
+     * The caller's cancellation token, set by {@link #doStart} before the writers start. A stop begins
+     * when the caller raises it, not when the pipeline gets round to shutting the writers down: a writer
+     * or the persister that breaks in between breaks during the stop (see {@link #stopping}).
+     */
+    private final AtomicReference<AtomicBoolean> callerToken = new AtomicReference<>(new AtomicBoolean());
 
     /**
      * Serializes batch <em>claiming</em> (poll + drain + sequence assignment) so that the
@@ -146,24 +182,22 @@ public class EventLogExporter implements AutoCloseable {
      *
      * <h2>Ownership contract</h2>
      *
-     * <p>The outcome of a batch is owned by exactly two classes, and only they may increment
-     * {@code onec.log.events.lost} / {@code onec.log.events.spilled.exported}:
-     * <ul>
-     *   <li>{@link EventLogExporter} — the default owner. It sees the batch through its retry layer
-     *       and knows whether the data reached storage, reached the spill disk, or is gone.</li>
-     *   <li>{@code FallbackEventLogWriter} — the terminal owner when spill is enabled. When both the
-     *       primary write and the disk spill fail it accounts the loss itself and reports
-     *       {@code LOST}; the exporter then deliberately does not re-count (see
-     *       {@code WriterTask#writeBatch}).</li>
-     * </ul>
+     * <p>The outcome of a batch is owned by this class alone, and only it may increment
+     * {@code onec.log.events.lost}, {@code onec.log.events.discarded} and
+     * {@code onec.log.events.spilled.exported}. It sees the batch through its retry layer and knows
+     * whether the data reached storage, reached the spill disk, or reached neither — and it alone
+     * knows whether the cursor moves past the batch, which is what makes a batch that reached neither
+     * lost rather than re-read (ADR-0012). {@code FallbackEventLogWriter} reports a batch that
+     * neither the primary write nor the disk spill took by failing the write, and counts nothing;
+     * {@code LostAccountingOwnershipTest} enforces both halves.
      *
      * <p>A storage must <strong>never</strong> account its own failure. Doing so is wrong twice
-     * over: the exception it raises is normally retriable, so the batch is spilled and later
+     * over: with the spill buffer on, whatever exception it raises spills the batch, which is later
      * replayed (no loss at all — yet {@code events.lost} would grow in exactly the RPO-safe
      * configuration the spill buffer exists for), and the exporter counts the same batch again once
      * its own retries are exhausted. {@code ClickHouseStorage}, {@code AbstractBulkStorage} (ES/OS),
      * {@code LogstashStorage} and {@code AbstractHttpStorage} (Loki/Alloy/VictoriaLogs) all follow
-     * this rule; {@code LostAccountingOwnershipTest} enforces it.
+     * this rule.
      *
      * <p>Consequence for the accounting unit: a storage that internally splits a batch (by target
      * index, for instance) and fails partway still yields one exporter-level outcome for the whole
@@ -173,11 +207,21 @@ public class EventLogExporter implements AutoCloseable {
      * <ul>
      *   <li>{@code WRITTEN} — durable in storage. Advance the watermark.</li>
      *   <li>{@code SPILLED} — on the local spill disk only. Hold the watermark until replay.</li>
-     *   <li>{@code LOST} — gone, accounted. Advance the watermark: no replay will ever confirm it.</li>
-     *   <li>{@code ABANDONED} — the forced-shutdown deadline expired while the write was still in
-     *       flight, and the writer is a {@code FallbackEventLogWriter}. Neither accounted nor
-     *       confirmed: the decorator's {@code exceptionally} stage still owns this batch and will
-     *       spill it or account it when the write finally settles. See {@code writeBatchOnce}.</li>
+     *   <li>{@code LOST} — neither the storage nor the spill buffer took it. Advance the watermark with
+     *       the batch's events as lost: no replay will ever confirm it. They are counted in
+     *       {@code events.lost} once the watermark reaches the durable cursor, and as discarded
+     *       ({@code cursor_held}) if the session ends before it does — see
+     *       {@link #confirmWatermark}. The name is where such a batch usually ends, not a verdict.</li>
+     *   <li>{@code ABANDONED} — the forced-shutdown deadline expired, or an interrupt ended the wait,
+     *       while the write was still in flight; or the write left no outcome at all, because it threw
+     *       past the retry layer — an {@code Error}, thrown or reported, or a failure escaping it — and
+     *       the session ends on that (ADR-0013). Never confirmed, so the cursor stays before the batch
+     *       and the next session re-reads it; accounted once, when abandoned, as discarded
+     *       ({@code in_flight}) — or as lost when the cursor does not persist. Whatever the write does
+     *       later is nobody's to count, so without a persisted cursor {@code lost} can be an overcount:
+     *       the write may still deliver the batch, or the spill decorator spill it for the next session
+     *       to replay. An overcount is the safer error for a loss counter (ADR-0012). See
+     *       {@code WriterTask#abandon}.</li>
      * </ul>
      */
     private enum WriteOutcome { WRITTEN, SPILLED, LOST, ABANDONED }
@@ -229,10 +273,11 @@ public class EventLogExporter implements AutoCloseable {
         this.zoneId = settings.getTimeZone() != null ? settings.getTimeZone() : ZoneId.systemDefault();
         this.destination = StorageDestinationResolver.resolve(writer);
         this.exporterName = exportContext != null ? exportContext.databaseName() : null;
+        this.storageQualifier = exportContext != null ? exportContext.storageQualifier() : null;
 
         if (metrics != null) {
             if (exporterName != null) {
-                metrics.initializeForExporter(destination, exporterName);
+                metrics.initializeForExporter(destination, exporterName, storageQualifier);
             } else {
                 metrics.initializeForDestination(destination);
             }
@@ -243,6 +288,23 @@ public class EventLogExporter implements AutoCloseable {
         int queueCapacity = settings.getPortion() * settings.getCollectedFactor();
         this.queue = new ArrayBlockingQueue<>(queueCapacity);
         this.writerExecutor = Executors.newVirtualThreadPerTaskExecutor();
+
+        // Last, once nothing above can throw: a binding taken by a constructor that then failed would
+        // never be released.
+        CircuitBreaker breaker = storageCircuitBreaker(writer);
+        this.circuitBreakerBinding = metrics != null && breaker != null
+                ? metrics.bindCircuitBreaker(destination, exporterName, storageQualifier, breaker)
+                : null;
+    }
+
+    /**
+     * The circuit breaker of the storage behind {@code writer}, past the spill decorator; null when the
+     * storage has none.
+     */
+    private static @Nullable CircuitBreaker storageCircuitBreaker(EventLogWriter writer) {
+        EventLogWriter storage = writer instanceof FallbackEventLogWriter fallback
+                ? fallback.getPrimaryWriter() : writer;
+        return storage instanceof CircuitBreakerOwner owner ? owner.getCircuitBreaker() : null;
     }
 
     /**
@@ -260,6 +322,25 @@ public class EventLogExporter implements AutoCloseable {
      */
     public void setWorkAdmission(@Nullable WorkAdmission admission) {
         this.workAdmission.set(admission != null ? admission : WorkAdmission.UNLIMITED);
+    }
+
+    /**
+     * Sets the action run once the session reaches work: the resume position has been read and the
+     * journal is open on it. From that point the session only reads the journal and writes to
+     * storage, and a write the storage does not accept is handled inside the session — by retry or
+     * by the spill buffer — instead of ending it. {@code null} resets to no action. Call before
+     * {@link #start}.
+     *
+     * <p>Runs once per {@link #start}, on the calling thread and inside the session's MDC context,
+     * before the first event is read. It is not run when the session fails earlier, which is the
+     * point: a storage that connects lazily (Elasticsearch, OpenSearch) is first contacted by the
+     * cursor read, so an unreachable node fails the session here and not while the storage is being
+     * created. The exporters manager ends an exporter failure in this action (GitLab #110).
+     *
+     * @param action the action, or {@code null} for none
+     */
+    public void setOnReachedWork(@Nullable Runnable action) {
+        this.onReachedWork.set(action != null ? action : NO_ACTION);
     }
 
     private void validateSettings() {
@@ -290,7 +371,9 @@ public class EventLogExporter implements AutoCloseable {
      * This method blocks until the process is cancelled or completed (in archive mode).
      *
      * @param cancellationToken Token to signal cancellation of the process.
-     * @throws EventLogExporterException if a critical error occurs during initialization or processing.
+     * @throws EventLogExporterException if a critical error occurs during initialization or processing,
+     *                                   or the session's writing or its cursor persister broke
+     *                                   (ADR-0013, ADR-0015).
      * @throws InterruptedException      if the thread is interrupted while waiting.
      */
     public void start(AtomicBoolean cancellationToken) throws EventLogExporterException, InterruptedException {
@@ -320,6 +403,7 @@ public class EventLogExporter implements AutoCloseable {
 
     private void doStart(AtomicBoolean cancellationToken) throws EventLogExporterException, InterruptedException {
         logStartupInfo();
+        callerToken.set(cancellationToken);
 
         int threads = settings.getWritingMaxDop();
         for (int i = 0; i < threads; i++) {
@@ -329,9 +413,16 @@ public class EventLogExporter implements AutoCloseable {
         if (metrics != null && exportContext != null) {
             metrics.registerQueueGauge(
                     exportContext.databaseName(),
+                    exportContext.storageQualifier(),
                     queue::size,
                     () -> queue.size() + queue.remainingCapacity()
             );
+            // Read through the reference on scrape: the tracker is created later, in initializeReader.
+            metrics.registerCursorPendingGauge(destination, exportContext.databaseName(),
+                    exportContext.storageQualifier(), () -> {
+                        CursorWatermarkTracker tracker = watermarkTracker.get();
+                        return tracker == null ? 0 : tracker.pendingCount();
+                    });
         }
 
         this.sessionObservation.set(Observation.createNotStarted("onec.log.export.session", observationRegistry.get())
@@ -339,6 +430,7 @@ public class EventLogExporter implements AutoCloseable {
                 .start());
         try {
             initializeReader();
+            onReachedWork.get().run();
             processEventLoop(cancellationToken);
         } finally {
             shutdownPipeline();
@@ -347,6 +439,37 @@ public class EventLogExporter implements AutoCloseable {
                 session.stop();
             }
         }
+        throwIfSessionFailed();
+    }
+
+    /**
+     * Fails a session that something broke. The manager records it as the exporter's failure and tries
+     * again after the retry pause, and the next session resumes from the persisted cursor — the batch
+     * a writer died on included: it was never confirmed (ADR-0013). After the persister's death that
+     * cursor is older still: it stays where the last save left it (ADR-0015).
+     */
+    private void throwIfSessionFailed() throws EventLogExporterException {
+        EventLogExporterException failure = sessionFailure.get();
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /**
+     * Records what this session fails with, unless something broke first: the first failure is the one
+     * reported.
+     *
+     * <p>The message names the cause's class because {@code StackOverflowError} and its kin carry no
+     * message of their own, and the reason shown for the exporter then comes from this wrapper.
+     *
+     * @param what  what broke, as the start of the message ("Writing to …")
+     * @param cause what broke it
+     * @return {@code true} if this call recorded the session failure; {@code false} if an earlier
+     *         failure had already claimed it
+     */
+    private boolean failSession(String what, Throwable cause) {
+        return sessionFailure.compareAndSet(null, new EventLogExporterException(
+                what + " broke on " + cause.getClass().getSimpleName() + "; the session fails", cause));
     }
 
     private void logStartupInfo() {
@@ -373,12 +496,14 @@ public class EventLogExporter implements AutoCloseable {
         }
         if (positionWriter != null) {
             this.watermarkPersister.set(new CursorWatermarkPersister(positionWriter, destination,
-                    WATERMARK_SAVE_TIMEOUT, WATERMARK_RETRY_DELAY, WATERMARK_WARN_INTERVAL, logger));
+                    WATERMARK_SAVE_TIMEOUT, WATERMARK_RETRY_DELAY, WATERMARK_WARN_INTERVAL, logger, metrics,
+                    this::persisterDied));
         }
 
         // RPO-safe spill: when the writer buffers to disk, hold the cursor back for spilled batches
-        // and advance it only when they are replayed (or accounted as lost on eviction). The
-        // coordinator bridges the replay service to this session's watermark. See docs/design/spill-rpo.md.
+        // and advance it only when they are replayed (or, on eviction, confirmed with their events as
+        // lost). The coordinator bridges the replay service to this session's watermark. See
+        // docs/design/spill-rpo.md.
         if (writer instanceof FallbackEventLogWriter fallback) {
             SpillWatermarkCoordinator coordinator =
                     new SpillWatermarkCoordinator(this::confirmWatermark, this::recordLostItems);
@@ -429,7 +554,7 @@ public class EventLogExporter implements AutoCloseable {
                     readerFactory.createReader(settings, position),
                     "ReaderFactory returned null reader");
         } catch (LogFileNotFoundException e) {
-            if (position == null) {
+            if (position == null || !isCursorFileMissing(e, position)) {
                 throw e;
             }
             logger.warn("Cursor file '{}' no longer exists (likely rotated by 1C). Resetting position to start from beginning.",
@@ -438,6 +563,21 @@ public class EventLogExporter implements AutoCloseable {
                     readerFactory.createReader(settings, null),
                     "ReaderFactory returned null reader");
         }
+    }
+
+    /**
+     * Whether the missing file is the cursor's {@code .lgp}, the one 1C may have rotated away. Any other missing
+     * file, the {@code .lgf} above all, is no rotation: resetting the cursor would export the log again from its
+     * start, and the session fails instead (#153). An exception that names no file — thrown by a third-party
+     * reader factory, say — counts as the cursor's, as it did before.
+     */
+    private static boolean isCursorFileMissing(LogFileNotFoundException e, EventLogPosition position) {
+        Path missing = e.getMissingFile();
+        if (missing == null) {
+            return true;
+        }
+        Path name = missing.getFileName();
+        return name != null && name.toString().equals(position.getFileName());
     }
 
     /**
@@ -451,13 +591,19 @@ public class EventLogExporter implements AutoCloseable {
     }
 
     private void processEventLoop(AtomicBoolean cancellationToken) throws InterruptedException {
-        CancellationToken readerCancellationToken = cancellationToken::get;
+        // A failed session stops the producer as the caller's cancellation does: after broken writing,
+        // reading on would only fill a queue nobody drains, and the full queue would hold the
+        // work-admission slot forever; after the persister's death it would only add to what the next
+        // session re-reads. The caller's token itself is left alone — the manager reads it as "restart
+        // with the new configuration", without the retry pause and without recording a failure
+        // (ADR-0013).
+        CancellationToken stop = () -> cancellationToken.get() || sessionFailure.get() != null;
         AdmissionState admission = new AdmissionState();
 
         try {
-            while (!cancellationToken.get()) {
-                if (!processSingleEvent(cancellationToken, readerCancellationToken, admission)) {
-                    return; // cancelled while waiting for a work-admission slot
+            while (!stop.isCancellationRequested()) {
+                if (!processSingleEvent(stop, admission)) {
+                    return; // stopped while waiting for a work-admission slot
                 }
             }
         } finally {
@@ -466,27 +612,27 @@ public class EventLogExporter implements AutoCloseable {
     }
 
     /**
-     * @return {@code false} if cancellation was observed while waiting for an admission slot
+     * @param stop the caller's cancellation or broken writing
+     * @return {@code false} if a stop was observed while waiting for an admission slot
      *         (the loop must stop); {@code true} otherwise.
      */
-    private boolean processSingleEvent(AtomicBoolean cancellationToken,
-                                       CancellationToken readerCancellationToken,
-                                       AdmissionState admission) throws InterruptedException {
+    private boolean processSingleEvent(CancellationToken stop, AdmissionState admission)
+            throws InterruptedException {
         EventLogItem item = null;
         boolean timedOut = false;
 
         long startTime = System.currentTimeMillis();
         try {
-            item = eventLogReader.get().readNextEventLogItem(readerCancellationToken);
+            item = eventLogReader.get().readNextEventLogItem(stop);
         } catch (EventLogReaderTimeoutException _) {
             timedOut = true;
         }
 
         if (item != null) {
-            if (!ensureAdmitted(admission, readerCancellationToken)) {
+            if (!ensureAdmitted(admission, stop)) {
                 return false;
             }
-            dispatchReadItem(item, startTime, cancellationToken);
+            dispatchReadItem(item, startTime, stop);
             return true;
         }
 
@@ -537,37 +683,37 @@ public class EventLogExporter implements AutoCloseable {
     }
 
     /** Records read metrics and enqueues a successfully read item, honouring in-flight cancellation. */
-    private void dispatchReadItem(EventLogItem item, long startTime, AtomicBoolean cancellationToken)
+    private void dispatchReadItem(EventLogItem item, long startTime, CancellationToken stop)
             throws InterruptedException {
         recordReadMetric(startTime);
         if (metrics != null) {
             metrics.recordIngestLag(destination, lagFrom(item.getDateTime()));
         }
-        if (cancellationToken.get()) {
+        if (stop.isCancellationRequested()) {
             // Cancellation in flight: try to hand the already-read event to the queue so
             // the consumers' drain phase can still write it. If the queue cannot accept it
             // (full while shutting down) it was never dispatched, so it is a discard.
             if (!queue.offer(item)) {
-                recordUndispatched(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
+                recordUnconfirmed(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
             }
         } else if (!queue.offer(item)) {
             if (metrics != null && exporterName != null) {
-                metrics.recordQueueBlocked(exporterName);
+                metrics.recordQueueBlocked(exporterName, storageQualifier);
             }
-            enqueueBlocking(item, cancellationToken);
+            enqueueBlocking(item, stop);
         }
         checkFileChange();
     }
 
-    private void enqueueBlocking(EventLogItem item, AtomicBoolean cancellationToken) throws InterruptedException {
+    private void enqueueBlocking(EventLogItem item, CancellationToken stop) throws InterruptedException {
         long pollMs = Math.max(50L, settings.getIdlePauseMs());
-        while (!cancellationToken.get()) {
+        while (!stop.isCancellationRequested()) {
             if (queue.offer(item, pollMs, TimeUnit.MILLISECONDS)) {
                 return;
             }
         }
         // Cancelled while waiting: never dispatched, so the watermark never passed it.
-        recordUndispatched(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
+        recordUnconfirmed(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
     }
 
     private void recordReadMetric(long startTime) {
@@ -686,25 +832,75 @@ public class EventLogExporter implements AutoCloseable {
     }
 
     /**
-     * Makes a broken assumption visible: {@code ABANDONED} never confirms the watermark, which is
-     * only safe because the interrupt that produced it comes from our own {@code shutdownNow()} and
-     * the tracker dies with the session.
+     * A writer thread leaves its loop for good, not by shutdown's doing — on an {@link Error}, a failure
+     * that escaped the retry layer, or an interrupt from outside (#134).
      *
-     * <p>Nothing else interrupts writer threads today, but the contract does not forbid it, and an
-     * interrupt from anywhere else would freeze the watermark of a still-running pipeline: the cursor
-     * would stop advancing and the gap-free tracker would accumulate an unconfirmed tail. Without
-     * this warning that reads as "the cursor just stopped for no reason".
+     * <p>Outside shutdown that breaks the session's writing: the failure goes to {@link #sessionFailure},
+     * the producer stops on it, and the session fails once the pipeline is closed. The line here marks
+     * the moment and names the cause; the stack trace is logged once, by the manager, with the
+     * exporter's failure — and repeats of the same failure log a single WARN line there (#87).
      *
-     * @param batchSize number of events in the abandoned batch, for the log line
+     * <p>During shutdown the session is ending anyway, so it does not fail on this: a stop that met an
+     * {@code Error} is still a stop, and a configuration reload must not paint the exporter as failing.
+     * The shutdown begins with the caller's token, before the pipeline shuts the writers down. Nobody
+     * else reports the failure then, so the line carries the stack trace. An {@code Error} that is
+     * deterministic shows again in the next session, which does fail on it.
+     *
+     * @param cause what stopped the thread
      */
-    private void warnIfInterruptedOutsideShutdown(int batchSize) {
-        if (forcedDrainDeadlineNanos.get() != NOT_FORCED
-                || (writerExecutor != null && writerExecutor.isShutdown())) {
+    private void writerStopped(Throwable cause) {
+        if (stopping()) {
+            logger.error("Writer thread for {} stopped during shutdown", destination, cause);
             return;
         }
-        logger.warn("Writer thread for {} was interrupted outside shutdown: {} items are abandoned "
-                        + "and the cursor watermark will not advance past them while this session runs",
-                destination, batchSize);
+        if (failSession("Writing to " + destination, cause)) {
+            logger.error("Writer thread for {} stopped: {}: {}; the session fails",
+                    destination, cause.getClass().getSimpleName(), cause.getMessage());
+        } else {
+            // Another part already claimed sessionFailure; nobody else will log this cause's stack trace (#151).
+            logger.error("Writer thread for {} stopped after the session had already failed",
+                    destination, cause);
+        }
+    }
+
+    /**
+     * The cursor persister's worker died — on an {@link Error} the save threw or reported, a failure
+     * that escaped its loop, or an interrupt (#138). Called on that worker, in the session's MDC.
+     *
+     * <p>Outside shutdown the session fails, as on a writer thread's death (ADR-0015): it would
+     * otherwise write on while the cursor stays put, and the next session would re-read everything
+     * written since. The persister already turns new watermarks away, so a loss confirmed from now on is
+     * held, not lost. The line marks the moment; the manager logs the stack trace with the exporter's
+     * failure.
+     *
+     * <p>During shutdown — the final save after the pipeline closed included — the session is ending
+     * anyway, and it does not fail on this, by the rule of {@link #writerStopped}. The line carries the
+     * stack trace then, since nobody else reports it.
+     *
+     * @param cause what killed the worker
+     */
+    private void persisterDied(Throwable cause) {
+        if (stopping()) {
+            logger.error("Cursor watermark persister for {} stopped during shutdown", destination, cause);
+            return;
+        }
+        if (failSession("Saving the cursor for " + destination, cause)) {
+            logger.error("Cursor watermark persister for {} stopped: {}: {}; the session fails",
+                    destination, cause.getClass().getSimpleName(), cause.getMessage());
+        } else {
+            // Another part already claimed sessionFailure; nobody else will log this cause's stack trace (#151).
+            logger.error("Cursor watermark persister for {} stopped after the session had already failed",
+                    destination, cause);
+        }
+    }
+
+    /**
+     * Whether the session's stop has begun: the caller raised its token, or the pipeline is shutting the
+     * writers down — at the end of an archive run, or once something failed the session. A part that
+     * breaks from then on does not fail the session (ADR-0013, ADR-0015).
+     */
+    private boolean stopping() {
+        return writerExecutor.isShutdown() || callerToken.get().get();
     }
 
     /**
@@ -732,27 +928,46 @@ public class EventLogExporter implements AutoCloseable {
         if (!leftover.isEmpty()) {
             logger.warn("Shutdown with {} items remaining in queue for {}",
                     leftover.size(), destination);
-            recordUndispatched(leftover.size(), ExportMetrics.DISCARD_REASON_SHUTDOWN);
+            recordUnconfirmed(leftover.size(), ExportMetrics.DISCARD_REASON_SHUTDOWN);
         }
         return leftover.size();
     }
 
     /**
-     * Accounts events that never got a dispatch sequence, so the watermark never moved past them.
+     * Accounts events the cursor stays before for good: they never got a dispatch sequence, or their
+     * batch was abandoned with the write in flight and is never confirmed. Counted here, once.
      *
      * <p>With a persisted cursor they are re-read on restart, which makes them a discard rather than
      * a loss — counting them as {@code events.lost} would inflate the SLO metric in the most common
      * situation there is, a restart under load. Without a persisted cursor nothing will bring them
      * back, so they are a genuine loss.
+     *
+     * <p>For an abandoned batch that loss can be an overcount. Whatever the write does later is
+     * nobody's to count, and it may still deliver the batch, or the spill decorator spill it for the
+     * next session to replay. Only a custom storage supplied through {@code exportStorageFactory}
+     * can incur it: every built-in one persists the cursor. An overcount is the safer error for a loss
+     * counter (ADR-0012).
      */
-    private void recordUndispatched(int count, String reason) {
+    private void recordUnconfirmed(int count, String reason) {
         if (metrics == null) {
             return;
         }
         if (cursorIsPersisted()) {
-            metrics.recordDiscarded(destination, exporterName, reason, count);
+            metrics.recordDiscarded(destination, exporterName, storageQualifier, reason, count);
         } else {
             recordLostItems(count);
+        }
+    }
+
+    /**
+     * Accounts lost events the cursor did not reach before the session ended: the next session
+     * re-reads them. Only reachable with a persisted cursor — without one the loss was already counted
+     * when the batch was confirmed.
+     */
+    private void recordCursorHeld(long count) {
+        if (metrics != null && count > 0) {
+            metrics.recordDiscarded(destination, exporterName, storageQualifier,
+                    ExportMetrics.DISCARD_REASON_CURSOR_HELD, count);
         }
     }
 
@@ -771,12 +986,14 @@ public class EventLogExporter implements AutoCloseable {
         return positionWriter != null;
     }
 
-    private void recordLostItems(int count) {
-        if (metrics != null) {
+    private void recordLostItems(long count) {
+        if (metrics != null && count > 0) {
             if (exporterName != null) {
-                metrics.recordLostItems(destination, exporterName, count);
+                metrics.recordLostItems(destination, exporterName, storageQualifier, count);
             } else {
-                metrics.recordLostItems(destination, count);
+                // The destination-only overload keeps its 2.8 int signature; the cap only matters if a
+                // single advance passes 2^31 events.
+                metrics.recordLostItems(destination, (int) Math.min(count, Integer.MAX_VALUE));
             }
         }
     }
@@ -801,33 +1018,86 @@ public class EventLogExporter implements AutoCloseable {
     /**
      * Confirms a dispatch sequence + position to the gap-free watermark tracker and, if the contiguous
      * prefix advanced, hands the new watermark to the single-flight persister. Shared by the write path
-     * ({@link WriterTask#confirmAndPersist}) and the spill replay path (via {@link SpillWatermarkCoordinator}),
+     * ({@link WriterTask#finishBatch}) and the spill replay path (via {@link SpillWatermarkCoordinator}),
      * so it must stay safe to call from both writer threads and the replay thread — it is: the tracker and
-     * persister are each internally lock-guarded.
+     * persister are each internally lock-guarded. Never blocks on cursor I/O: the persister coalesces to
+     * the latest value, bounds each save attempt, and retries failures.
+     *
+     * <p>The two calls are deliberately left as separate critical sections rather than joined under one
+     * lock on this hot path. Threads therefore leave {@code confirm} in ascending order but may enter
+     * {@code offer} in any order — which is fine, because the persister rejects a watermark older than
+     * the highest it has already accepted, by construction rather than by trusting callers (GitLab #48).
+     *
+     * <p>{@code lostEvents} are the events of the batch that neither the storage nor the spill buffer
+     * took. They become {@code events.lost} only once the cursor moves past the batch — when the
+     * persister accepts a watermark at or beyond it. Until then a stop hands them back to the next
+     * session, which re-reads them, so the ones the cursor never reaches are a discard
+     * ({@code cursor_held}) instead: those behind a batch that still holds the cursor when the session
+     * ends, and those confirmed after the persister closed or died — unless a watermark it accepted
+     * before already covers them (ADR-0012). Without a persisted cursor nothing re-reads them, and they
+     * are lost at once.
      */
-    private void confirmWatermark(long seq, EventLogPosition position) {
+    private void confirmWatermark(long seq, EventLogPosition position, int lostEvents) {
+        int tracked = lostEvents;
+        if (lostEvents > 0 && !cursorIsPersisted()) {
+            recordLostItems(lostEvents);
+            tracked = 0;
+        }
         CursorWatermarkTracker tracker = watermarkTracker.get();
         if (tracker == null) {
+            recordLostItems(tracked); // no session watermark: nothing holds the cursor back
             return;
         }
-        Optional<EventLogPosition> advanced = tracker.confirm(seq, position);
+        CursorWatermarkTracker.Advance advance = tracker.confirm(seq, position, tracked);
+        recordCursorHeld(advance.heldLoss());
         CursorWatermarkPersister persister = watermarkPersister.get();
-        if (advanced.isPresent() && persister != null) {
-            persister.offer(advanced.get());
+        boolean reachesCursor = advance.watermark() == null
+                || (persister != null && persister.offer(advance.watermark()));
+        if (reachesCursor) {
+            recordLostItems(advance.passedLoss());
+        } else {
+            recordCursorHeld(advance.passedLoss());
         }
     }
 
     @Override
     public void close() throws EventLogExporterException {
         if (disposed.compareAndSet(false, true)) {
-            shutdownPipeline();
-            // After the pipeline stops no new watermarks can arrive; flush the last one
-            // (bounded final attempt) before the underlying writer is closed.
-            CursorWatermarkPersister persister = watermarkPersister.get();
-            if (persister != null) {
-                persister.close();
+            try {
+                shutdownPipeline();
+                // After the pipeline stops no new watermarks can arrive; flush the last one
+                // (bounded final attempt) before the underlying writer is closed.
+                CursorWatermarkPersister persister = watermarkPersister.get();
+                if (persister != null) {
+                    persister.close();
+                }
+                sealWatermark();
+                closeResourcesInParallel();
+            } finally {
+                if (circuitBreakerBinding != null) {
+                    circuitBreakerBinding.close();
+                }
             }
-            closeResourcesInParallel();
+        }
+    }
+
+    /**
+     * Ends the session's cursor: lost events the watermark never reached are re-read by the next
+     * session, so they are accounted as discarded. Runs after the persister closed — nothing moves the
+     * cursor any more — and before the writer closes, so a write still settling there finds the tracker
+     * sealed and is accounted the same way.
+     */
+    private void sealWatermark() {
+        CursorWatermarkTracker tracker = watermarkTracker.get();
+        if (tracker == null) {
+            return;
+        }
+        long held = tracker.seal();
+        if (held > 0) {
+            logger.warn("{} event(s) for {} that neither the storage nor the spill buffer took stay "
+                            + "before the persisted cursor — re-read on restart, counted as discarded",
+                    held, destination);
+            recordCursorHeld(held);
         }
     }
 
@@ -861,6 +1131,11 @@ public class EventLogExporter implements AutoCloseable {
             } catch (Exception e) {
                 logger.error("Failed to close {}: {}", name, e.getMessage());
                 exceptions.add(e);
+            } catch (Error e) { // NOSONAR java:S1181 - see below
+                // Caught on purpose (java:S1181): uncaught, it would end this thread with a trace on
+                // System.err only, and close() would report success for a resource that never closed.
+                logger.error("Failed to close {}", name, e);
+                exceptions.add(new EventLogExporterException("Failed to close " + name, e));
             }
         }));
     }
@@ -969,10 +1244,19 @@ public class EventLogExporter implements AutoCloseable {
                 }
             } catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
-            } catch (RuntimeException e) {
-                // Unexpected failure (a bug escaping writeBatch's retry/circuit-breaker layer):
-                // log the stack trace once and terminate the writer without draining.
-                logger.error("Writer loop stopped on unexpected failure for {}", destination, e);
+            } catch (RuntimeException | Error e) { // NOSONAR java:S1181 - broken writing fails the session
+                // Not a failed write — those end in an outcome — but broken writing: an Error, thrown
+                // here or reported by the write, or a failure that escaped writeBatch's retry layer.
+                // This thread stops without draining.
+                writerStopped(e);
+                return;
+            }
+            if (!writerExecutor.isShutdown()) {
+                // Nothing interrupts a writer outside shutdown today; if something does, a writer is
+                // still gone, and it stops without draining as on an Error: what is queued is left to
+                // the surviving writers, or discarded at shutdown and re-read.
+                writerStopped(new IllegalStateException(
+                        "Writer thread for " + destination + " was interrupted outside shutdown"));
                 return;
             }
 
@@ -985,18 +1269,19 @@ public class EventLogExporter implements AutoCloseable {
          * The (cheap) claim is serialized; the (expensive) write runs outside the lock.
          *
          * <p><strong>Invariant:</strong> every sequence this method hands out MUST be passed to
-         * {@link #confirmAndPersist} exactly once, otherwise the gap-free watermark stalls
+         * {@link #finishBatch} exactly once, otherwise the gap-free watermark stalls
          * permanently at the missing sequence. Callers satisfy this by routing the returned
-         * sequence straight into a {@code try { … } finally { confirmAndPersist(seq, …) }} with no
+         * sequence straight into a {@code try { … } finally { finishBatch(seq, …) }} with no
          * interruptible or throwing operation in between (the {@link #positionOf} read is pure and
          * cannot fail for a non-empty batch). A {@code SPILLED} batch confirms later, through the
          * coordinator, rather than never.
          *
-         * <p>There is exactly one legal exception: a batch {@code ABANDONED} at the forced-shutdown
-         * deadline is never confirmed, so the watermark stops there. That is intentional and cannot
-         * strand a running pipeline — the session is ending, the tracker dies with it, and the cursor
-         * simply stays at the last confirmed sequence, which is what makes the abandoned events
-         * re-readable on restart.
+         * <p>There is exactly one legal exception: an {@code ABANDONED} batch is never confirmed, so
+         * the watermark stops there. A batch is abandoned only when the session is ending — at the
+         * forced-shutdown deadline, or because its write threw past the retry layer and the writing
+         * broke (ADR-0013). That is intentional and cannot strand a running pipeline: the tracker dies
+         * with the session, and the cursor simply stays at the last confirmed sequence, which is what
+         * makes the abandoned events re-readable on restart.
          *
          * @return the assigned dispatch sequence, or {@code -1} if no item was available
          */
@@ -1035,10 +1320,13 @@ public class EventLogExporter implements AutoCloseable {
                 // The write is still in flight — the interrupt aborted our wait, not the write.
                 result = abandonInterrupted(batch.size());
                 throw e;
-            } catch (RuntimeException e) {
-                // Account the lost items here; the stack trace is logged once by runConsumerLoop,
-                // which the rethrow unwinds to (the writer executor would otherwise swallow it).
-                recordLostItems(batch.size());
+            } catch (RuntimeException | Error e) { // NOSONAR java:S1181 - the batch is abandoned and rethrown
+                // The write left no outcome, and this thread is about to stop (runConsumerLoop), ending
+                // the session: it fails on this, or it was stopping already. So the batch need not be
+                // confirmed to keep a running cursor moving — and must not be: its fate is unknown, and
+                // the next session re-reads it instead of losing it (ADR-0013). A result already decided
+                // stands: a batch written before a metric threw is still written.
+                result = decidedOrAbandoned(result, batch.size());
                 throw e;
             } finally {
                 finishBatch(seq, position, batch, result);
@@ -1046,7 +1334,7 @@ public class EventLogExporter implements AutoCloseable {
         }
 
         /**
-         * Best-effort drain of whatever is still queued once the writer loop has stopped.
+         * Best-effort drain of whatever is still queued once the writer loop has stopped for shutdown.
          *
          * <p>In the forced phase the loop is bounded by {@link #remainingDrainBudgetMs()} and each
          * batch gets a single write attempt ({@link #writeBatchOnce}) instead of the full retry
@@ -1084,6 +1372,7 @@ public class EventLogExporter implements AutoCloseable {
 
                 EventLogPosition position = positionOf(batch.get(batch.size() - 1));
                 boolean interruptedNow = false;
+                boolean stoppedOnError = false;
                 WriteResult result = null;
                 try {
                     long writeStart = System.currentTimeMillis();
@@ -1098,11 +1387,24 @@ public class EventLogExporter implements AutoCloseable {
                     result = abandonInterrupted(batch.size());
                     interruptedNow = true;
                 } catch (RuntimeException e) {
-                    // Best-effort drain during shutdown: account the items, let finishBatch
-                    // keep the watermark contiguous, and keep draining.
-                    logger.error("Unexpected write failure during drain, {} items lost for {}",
-                            batch.size(), destination, e);
-                    recordLostItems(batch.size());
+                    // Best-effort drain during shutdown: a write without an outcome is abandoned for the
+                    // next session to re-read, as in processBatch (ADR-0013), and the drain goes on. A
+                    // batch whose write had settled before a metric threw keeps its outcome.
+                    boolean undecided = result == null;
+                    result = decidedOrAbandoned(result, batch.size());
+                    if (undecided) {
+                        logger.error("Unexpected write failure during drain, {} items not delivered to {}; {}",
+                                batch.size(), destination, abandonedFate(), e);
+                    } else {
+                        logger.error("Unexpected failure during drain after the write of {} items to {} ended {}",
+                                batch.size(), destination, result.outcome(), e);
+                    }
+                } catch (Error e) { // NOSONAR java:S1181 - ends this thread's drain, see below
+                    // An Error ends this thread's drain: the batch is abandoned like any write without
+                    // an outcome, and what is still queued is discarded at shutdown and re-read.
+                    result = decidedOrAbandoned(result, batch.size());
+                    writerStopped(e);
+                    stoppedOnError = true;
                 } finally {
                     finishBatch(seq, position, batch, result);
                 }
@@ -1110,19 +1412,13 @@ public class EventLogExporter implements AutoCloseable {
                     wasInterrupted = true;
                     draining = false;
                 }
+                if (stoppedOnError) {
+                    draining = false;
+                }
             }
             if (wasInterrupted) {
                 Thread.currentThread().interrupt();
             }
-        }
-
-        /**
-         * Confirms the batch to the gap-free watermark (shared logic in {@link #confirmWatermark}).
-         * Never blocks on cursor I/O: the persister coalesces to the latest value, bounds each save
-         * attempt, and retries failures.
-         */
-        private void confirmAndPersist(long seq, EventLogPosition position) {
-            confirmWatermark(seq, position);
         }
 
         /**
@@ -1155,11 +1451,29 @@ public class EventLogExporter implements AutoCloseable {
             try {
                 retryStrategy.execute(
                     () -> writer.writeEventLogDataAsync(snapshot).get(),
-                    () -> Thread.currentThread().isInterrupted()
+                    () -> false
                 );
                 return new WriteResult(WriteOutcome.WRITTEN, null);
             } catch (RetryExhaustedException e) {
                 return classifyFailure(e.getCause(), batch.size(), e, maxRetryAttempts);
+            }
+        }
+
+        /**
+         * Rethrows an {@link Error} the write reported — the cause of a failed future, or wrapped by the
+         * spill decorator, which does not spill one — so that it breaks the writing exactly like one the
+         * storage throws on this thread. Whose thread a storage runs its code on is an accident, not a
+         * reason to lose the batch in one case and stop the session in the other (ADR-0013).
+         *
+         * <p>What counts as reported is {@link RetryStrategy#reportedError}'s call, the one the retry
+         * layer stops on. An {@code Error} a storage wrapped in an exception of its own is not: that is
+         * the storage's ordinary failure — spilled, or lost without the spill buffer, like any other
+         * (#129).
+         */
+        private static void rethrowError(Throwable failure) {
+            Error error = RetryStrategy.reportedError(failure);
+            if (error != null) {
+                throw error;
             }
         }
 
@@ -1191,99 +1505,117 @@ public class EventLogExporter implements AutoCloseable {
         }
 
         /**
-         * Hands over a batch whose write was interrupted mid-wait, on the same rule as
-         * {@link #abandonInFlight}: the interrupt aborted our {@code get()}, not the write, so with a
-         * {@link FallbackEventLogWriter} the decorator still owns the outcome and will spill or
-         * account the batch when the write settles. Counting it here would double-count precisely the
-         * batches the spill buffer exists to save, and confirming the watermark would let the cursor
-         * run past data that ends up only on the spill disk.
+         * Abandons a batch whose write was interrupted mid-wait, on the same rule as
+         * {@link #abandonInFlight}: the interrupt aborted our {@code get()}, not the write.
          */
         private WriteResult abandonInterrupted(int batchSize) {
-            if (writer instanceof FallbackEventLogWriter) {
-                warnIfInterruptedOutsideShutdown(batchSize);
-                logger.warn("Interrupted while waiting for {} items to {}; "
-                        + "the spill decorator owns their outcome", batchSize, destination);
-                return new WriteResult(WriteOutcome.ABANDONED, null);
-            }
-            logger.warn("Interrupted during write, {} items lost for {}", batchSize, destination);
-            recordLostItems(batchSize);
-            return null; // null keeps the existing LOST path in finishBatch: confirm and move on
+            logger.warn("Interrupted while waiting for {} items to {}; {}",
+                    batchSize, destination, abandonedFate());
+            return abandon(batchSize);
         }
 
         /**
-         * Hands over a batch whose write did not settle within the forced-shutdown budget.
+         * Abandons a batch whose write did not settle within the forced-shutdown budget.
          *
-         * <p>With a {@link FallbackEventLogWriter} the outcome must NOT be accounted here. Its
-         * {@code exceptionally} stage runs whenever the write finally settles — after we walked away,
-         * possibly after {@code close()} — and accounts the batch itself (spilling it, or counting the
-         * loss when the spill disk is already closed). Counting here too would rebuild, one layer up,
-         * exactly the double-accounting this class now forbids in the storages.
-         *
-         * <p>The watermark is not confirmed either: the batch's fate is unknown, so the cursor must
-         * not move past it. On restart the events are re-read (at-least-once); if the decorator did
-         * manage to spill them, the replay delivers them too and the duplicates are expected.
-         *
-         * <p>Without the decorator nobody else is watching, so the loss is accounted once here. The
-         * future is deliberately not cancelled: {@code CompletableFuture.cancel} ignores
+         * <p>The future is deliberately not cancelled: {@code CompletableFuture.cancel} ignores
          * {@code mayInterruptIfRunning}, so a {@code runAsync} write would keep going and could still
-         * succeed — cancelling would only make the metric wrong in the other direction.
+         * succeed.
          */
         private WriteResult abandonInFlight(int batchSize) {
-            if (writer instanceof FallbackEventLogWriter) {
-                logger.warn("Forced-shutdown budget expired with {} items still in flight to {}; "
-                                + "the spill decorator owns their outcome",
-                        batchSize, destination);
-                return new WriteResult(WriteOutcome.ABANDONED, null);
-            }
-            logger.error("Forced-shutdown budget expired, {} items lost to {}", batchSize, destination);
-            recordLostItems(batchSize);
-            return new WriteResult(WriteOutcome.LOST, null);
+            logger.warn("Forced-shutdown budget expired with {} items still in flight to {}; {}",
+                    batchSize, destination, abandonedFate());
+            return abandon(batchSize);
         }
 
         /**
-         * Maps a failed write to its outcome and accounts it. The cause must already be unwrapped:
+         * Walks away from a batch whose write is still in flight, or threw past the retry layer as the
+         * session's writing broke (ADR-0013). Its fate is unknown, so the watermark is not confirmed:
+         * the cursor must not move past it, and the next session re-reads it (at-least-once). If the
+         * write later succeeds, or the spill decorator manages to spill it, the re-read only adds
+         * expected duplicates.
+         *
+         * <p>Accounted here and only here, as discarded ({@code in_flight}) — or as lost when the
+         * cursor does not persist and nothing will re-read it. Whatever the write does later, the
+         * decorator included, counts nothing: counting at both ends would rebuild one layer up the
+         * double-accounting this class forbids in the storages (ADR-0012). Without a persisted cursor
+         * that loss can therefore be an overcount: the write may still deliver the batch, or the
+         * decorator spill it for the next session to replay. Only a custom storage supplied through
+         * {@code exportStorageFactory} gets there — every built-in one persists the cursor — and an
+         * overcount is the safer error for a loss counter.
+         *
+         * <p>The caller logs the circumstance first, ending the line with {@link #abandonedFate} — except
+         * when the writing broke: then {@link #writerStopped} logs it, and the batch's fate is in the
+         * line {@code logWatermarkOnShutdown} writes as the session ends.
+         */
+        private WriteResult abandon(int batchSize) {
+            recordUnconfirmed(batchSize, ExportMetrics.DISCARD_REASON_IN_FLIGHT);
+            return new WriteResult(WriteOutcome.ABANDONED, null);
+        }
+
+        /**
+         * The outcome a write that threw had already decided, or {@link #abandon} when it had none. Only
+         * a write that settled can have one — a batch written before a metric threw is still written.
+         */
+        private WriteResult decidedOrAbandoned(@Nullable WriteResult result, int batchSize) {
+            return result != null ? result : abandon(batchSize);
+        }
+
+        /** The tail of an abandoned batch's log line: what becomes of its events. */
+        private String abandonedFate() {
+            return cursorIsPersisted()
+                    ? "the cursor stays before them, so they are re-read on restart"
+                    : "without a persisted cursor nothing re-reads them, so they are lost";
+        }
+
+        /**
+         * Maps a failed write to its outcome and logs it; a {@code LOST} batch is accounted by
+         * {@link #finishBatch}, through the watermark. The cause must already be unwrapped:
          * {@code writeBatch} receives it from the retry layer, {@code writeBatchOnce} from
          * {@code ExecutionException} → possibly {@code CompletionException} → cause, and the
          * circuit-breaker branch below only matches on the real cause.
          *
+         * <p>An {@link Error} the write reported is rethrown here first, by {@link #rethrowError}, and gets
+         * no outcome (ADR-0013). One a storage wrapped in an exception of its own is classified, as that
+         * storage's ordinary failure — spilled, or lost without the spill buffer (#129).
+         *
          * @param cause    the unwrapped failure cause; may be null
          * @param size     number of events in the batch
-         * @param thrown   the exception to log with the stack trace
+         * @param thrown   the exception as caught: the one to log with the stack trace, and the one asked
+         *                 whether it reports an {@code Error}
          * @param attempts how many writes were actually made — the retry budget for
          *                 {@code writeBatch}, but exactly one for {@code writeBatchOnce}, which
          *                 bypasses the retry layer entirely
          */
         private WriteResult classifyFailure(@Nullable Throwable cause, int size, Exception thrown,
                                             int attempts) {
-            SpilledToBufferException spilled = findSpilled(cause);
+            rethrowError(thrown);
+            SpilledToBufferException spilled =
+                    ExceptionUtils.findCause(cause, SpilledToBufferException.class);
             if (spilled != null) {
                 logger.debug("Batch of {} items spilled to disk buffer for {}", size, destination);
                 if (metrics != null && exporterName != null) {
-                    metrics.recordSpilledExport(destination, exporterName, size);
+                    metrics.recordSpilledExport(destination, exporterName, storageQualifier, size);
                 }
                 // SPILLED: hold the watermark — the cursor must not advance past data that is only
                 // on the local spill disk. The replay (or eviction) of spillFile resolves this seq.
                 return new WriteResult(WriteOutcome.SPILLED, spilled.getSpillFile());
             }
             if (writer instanceof FallbackEventLogWriter) {
-                // Terminal handler. This branch relies on an invariant with two halves, and the
-                // decorator's handleWriteFailure is what guarantees both: every failure leaving
-                // writeEventLogDataAsync has already been (a) accounted — re-counting here would
-                // double it — and (b) logged with the batch size. So the silence below is
-                // deliberate, not an omission: the whole diagnostic for this path belongs to the
-                // decorator. An unaccounted escape there therefore surfaces as no metric and no
-                // log line at all, which is precisely how issue #37 stayed invisible.
+                // Silent on purpose: the decorator's handleWriteFailure logs every failure leaving
+                // writeEventLogDataAsync with the batch size, so a line here would only repeat it. The
+                // loss is not the decorator's to count — finishBatch accounts it through the
+                // watermark, like any other, so even an escape the decorator never logged (issue #37)
+                // still shows in the metric.
                 return new WriteResult(WriteOutcome.LOST, null);
             }
             if (cause instanceof CircuitBreakerOpenException) {
-                logger.warn("Circuit breaker OPEN for {}, {} items lost. "
+                logger.warn("Circuit breaker rejected the batch for {}, {} items not delivered: {}. "
                                 + "Consider enabling spill buffer (onec.log.spill.enabled=true)",
-                        destination, size);
+                        destination, size, cause.getMessage());
             } else {
-                logger.error("Failed to write batch after {} attempt(s), {} items lost to {}",
+                logger.error("Failed to write batch after {} attempt(s), {} items not delivered to {}",
                         attempts, size, destination, thrown);
             }
-            recordLostItems(size);
             return new WriteResult(WriteOutcome.LOST, null);
         }
 
@@ -1300,46 +1632,71 @@ public class EventLogExporter implements AutoCloseable {
             return List.copyOf(batch);
         }
 
-        private static SpilledToBufferException findSpilled(Throwable throwable) {
-            Throwable current = throwable;
-            while (current != null) {
-                if (current instanceof SpilledToBufferException spilled) {
-                    return spilled;
-                }
-                current = current.getCause();
-            }
-            return null;
-        }
-
         /**
          * Decides the cursor watermark action after a batch attempt:
          * <ul>
-         *   <li>{@code SPILLED} → register with the coordinator and do NOT confirm: the watermark is held
-         *       until the spill file is replayed (or accounted on eviction). Falls back to confirming if
-         *       no coordinator is attached, so the pipeline can never deadlock.</li>
-         *   <li>{@code WRITTEN} or {@code LOST} (incl. exception paths where {@code result == null}) →
-         *       confirm so the watermark advances. {@code LOST} must advance — the data is gone and no
-         *       replay will ever confirm it; holding it would freeze the cursor forever.</li>
-         *   <li>{@code ABANDONED} → neither. The write is still in flight past the forced-shutdown
-         *       deadline, so its fate is unknown and the cursor must not move past it. This is the one
-         *       sequence that is never confirmed; see {@link #claimBatch}.</li>
+         *   <li>{@code SPILLED} with a spill file → register with the coordinator and do NOT confirm: the
+         *       watermark is held until the spill file is replayed (or accounted on eviction). Falls back
+         *       to confirming if no coordinator is attached, so the pipeline can never deadlock.</li>
+         *   <li>{@code SPILLED} <em>without</em> a spill file → there is nothing to register, so replay can
+         *       never resolve this sequence. Confirmed with its events as lost. Confirming is not optional:
+         *       {@code CursorWatermarkTracker} requires every claimed sequence to be confirmed exactly
+         *       once, and skipping it would stall the contiguous prefix forever — the cursor would stop
+         *       advancing for the whole session, not just for this batch, while {@code pending} grew
+         *       without bound. Structurally unreachable since {@code SpilledToBufferException} always
+         *       carries the file; kept as a guard for any future throw site.</li>
+         *   <li>{@code WRITTEN} → confirm so the watermark advances.</li>
+         *   <li>{@code LOST} → confirm with the batch's events as lost. {@code LOST} must advance — no
+         *       replay will ever confirm it, and holding it would freeze the cursor forever. The events
+         *       count as lost once the cursor moves past them ({@link #confirmWatermark}).</li>
+         *   <li>{@code ABANDONED} → neither. The write is still in flight — the forced-shutdown deadline
+         *       expired, or an interrupt ended the wait — or it threw past the retry layer and the
+         *       session ends on it, so its fate is unknown and the cursor must not move past it. This is
+         *       the one sequence that is never confirmed; see {@link #claimBatch}. Accounted when
+         *       abandoned.</li>
+         *   <li>{@code null} — no outcome recorded: every path that leaves the write without one
+         *       abandons the batch first, so only a failure while accounting the abandonment gets here.
+         *       Treated as {@code ABANDONED}, unaccounted: before #134 the batch was confirmed as lost
+         *       here, which let the cursor pass a batch whose fate nobody knew.</li>
          * </ul>
+         *
+         * <p>{@code case null} also makes the switch an enhanced one, which the compiler requires to be
+         * exhaustive: an outcome added later cannot fall through without a decision.
          */
         private void finishBatch(long seq, EventLogPosition position,
                                  ArrayList<EventLogItem> batch, @Nullable WriteResult result) {
             try {
-                if (result != null && result.outcome() == WriteOutcome.ABANDONED) {
-                    return;
-                }
-                SpillWatermarkCoordinator coordinator = spillCoordinator.get();
-                if (result != null && result.outcome() == WriteOutcome.SPILLED
-                        && result.spillFile() != null && coordinator != null) {
-                    coordinator.register(result.spillFile(), seq, position, batch.size());
-                } else {
-                    confirmAndPersist(seq, position);
+                switch (result == null ? null : result.outcome()) {
+                    case null -> { /* abandoned, but accounting it threw; see above */ }
+                    case LOST -> confirmWatermark(seq, position, batch.size());
+                    case WRITTEN -> confirmWatermark(seq, position, 0);
+                    case SPILLED -> settleSpilled(seq, position, batch.size(), result.spillFile());
+                    case ABANDONED -> { /* never confirmed: accounted when abandoned */ }
                 }
             } finally {
                 batch.clear();
+            }
+        }
+
+        /** Settles a {@code SPILLED} batch; see {@link #finishBatch}. */
+        private void settleSpilled(long seq, EventLogPosition position, int batchSize,
+                                   @Nullable Path spillFile) {
+            SpillWatermarkCoordinator coordinator = spillCoordinator.get();
+            if (spillFile == null) {
+                // Silently confirming here is what the cursor used to do: it advanced past data
+                // that only ever reached the spill disk and was never registered for replay. The
+                // data is unrecoverable either way, so the watermark must still advance — holding
+                // it would freeze the cursor for the entire session — but the loss is now
+                // accounted and loud instead of invisible.
+                logger.error("Batch of {} items was spilled without a spill file (seq={}); "
+                                + "replay can never resolve it, so its {} items are not delivered",
+                        batchSize, seq, batchSize);
+                confirmWatermark(seq, position, batchSize);
+            } else if (coordinator != null) {
+                coordinator.register(spillFile, seq, position, batchSize);
+            } else {
+                // No coordinator to hold it: confirming keeps the pipeline from deadlocking.
+                confirmWatermark(seq, position, 0);
             }
         }
 
@@ -1347,11 +1704,11 @@ public class EventLogExporter implements AutoCloseable {
             if (metrics != null) {
                 long duration = System.currentTimeMillis() - startTime;
                 if (exporterName != null) {
-                    metrics.recordExport(destination, exporterName, batchSize, duration);
-                    metrics.recordBatchSize(exporterName, batchSize);
+                    metrics.recordExport(destination, exporterName, storageQualifier, batchSize, duration);
+                    metrics.recordBatchSize(exporterName, storageQualifier, batchSize);
                 } else {
                     metrics.recordExport(destination, batchSize, duration);
-                    metrics.recordBatchSize(destination, batchSize);
+                    metrics.recordBatchSize(destination, null, batchSize);
                 }
             }
         }

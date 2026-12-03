@@ -67,6 +67,19 @@ public class OnecLogSpillProperties {
     private boolean evictionEnabled = true;
 
     /**
+     * Counted replay failures after which a spill file is moved to the buffer's quarantine.
+     *
+     * <p>A failure counts only if the storage accepted other events since the file's previous
+     * failure: the storage keeps rejecting this batch while taking others, so the batch itself is
+     * most likely what it refuses. An {@link Error} reported by replay is never counted (ADR-0014).
+     * A quarantined file is no longer replayed and releases the cursor;
+     * it stays on disk until {@link #ttlHours} and can be moved back into the buffer by hand.
+     * {@code 0} disables quarantine: such a batch holds the cursor until TTL. See ADR-0008.
+     */
+    @Min(value = 0, message = "quarantineAfterFailures must be non-negative (0 = disabled)")
+    private int quarantineAfterFailures = 3;
+
+    /**
      * How long {@code close()} may keep the spill buffer open for writes already handed to the primary
      * storage. Milliseconds; {@code 0} disables the wait.
      *

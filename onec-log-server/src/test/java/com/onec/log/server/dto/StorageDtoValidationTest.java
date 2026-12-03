@@ -86,7 +86,7 @@ class StorageDtoValidationTest {
     }
 
     /**
-     * Обязательность url обеспечивается ниже, в {@code StorageService.validateStorageFields}.
+     * Обязательность url обеспечивается ниже, в {@code StorageService.validateRequiredFields}.
      * Дублировать её здесь значило бы выдавать две ошибки на одну причину — тест закрепляет это,
      * чтобы правило не «починили» через полгода.
      */

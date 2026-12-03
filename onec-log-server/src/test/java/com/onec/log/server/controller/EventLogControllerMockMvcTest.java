@@ -1,5 +1,6 @@
 package com.onec.log.server.controller;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
 import com.onec.log.server.dto.EventLogPageDto;
@@ -281,7 +282,8 @@ class EventLogControllerMockMvcTest {
     @WithMockUser
     void export_withValidJsonFormat_shouldReturn200() throws Exception {
         doNothing().when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
 
         mockMvc.perform(get("/api/events/export")
                         .param("format", "json"))
@@ -294,7 +296,8 @@ class EventLogControllerMockMvcTest {
     @WithMockUser
     void export_withValidCsvFormat_shouldReturn200() throws Exception {
         doNothing().when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
 
         mockMvc.perform(get("/api/events/export")
                         .param("format", "csv"))

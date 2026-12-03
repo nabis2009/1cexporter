@@ -19,9 +19,11 @@ import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.connection.ConnectionManager;
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.util.ExceptionUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
+import java.util.Locale;
 import org.elasticsearch.client.RestClient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -38,7 +40,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -48,8 +50,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * against rotation-based indices. Query execution is wrapped in a {@link CircuitBreaker}
  * to prevent cascading failures when Elasticsearch is unavailable.
  *
- * <p>Connection management follows the same round-robin pattern as {@link ElasticSearchStorage}:
- * nodes are tried in order with exponential backoff on failure.
+ * <p>Connection management follows the same round-robin pattern as {@link ElasticSearchStorage}: one
+ * connection attempt, a single pass over the nodes. A failed attempt fails the query; the next query makes a
+ * new one (GitLab #122).
  *
  * @see EventLogQueryService
  * @see EventLogSearchCriteria
@@ -87,28 +90,32 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     private final CircuitBreaker circuitBreaker;
     private final ExportMetrics metrics;
 
-    private final boolean ownsExecutor;
-    private final ExecutorService ownedExecutor;
     private final AtomicInteger currentNodeIndex = new AtomicInteger(0);
+    private final @Nullable ExecutorService resetExecutor;
     private final ConnectionManager<ElasticSearchClientFactory.ConnectedClient> connectionManager;
 
+    /**
+     * Creates a query service that connects on the given executor.
+     *
+     * @param executor runs the connection attempt; {@code null} — the connection manager runs it on an executor
+     *                 of its own and stops that executor on close
+     */
     public ElasticSearchEventLogQueryService(ElasticSearchStorageSettings settings,
                                              CircuitBreaker circuitBreaker,
                                              @Nullable ExportMetrics metrics,
-                                             ExecutorService executor) {
+                                             @Nullable ExecutorService executor) {
         Objects.requireNonNull(settings, "settings must not be null");
         this.nodes = new ArrayList<>(settings.getNodes());
-        this.eventLogItemsIndex = ElasticSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase());
+        this.eventLogItemsIndex = ElasticSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase(Locale.ROOT));
         this.separation = settings.getSeparation();
         this.maxRetryTimeout = settings.getMaxRetryTimeout();
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         this.metrics = metrics;
-        this.ownsExecutor = (executor == null);
-        this.ownedExecutor = ownsExecutor ? Executors.newVirtualThreadPerTaskExecutor() : executor;
+        this.resetExecutor = executor;
 
         validateSettings();
 
-        this.connectionManager = buildConnectionManager(null);
+        this.connectionManager = buildConnectionManager(executor, null);
     }
 
     public ElasticSearchEventLogQueryService(ElasticSearchStorageSettings settings,
@@ -138,15 +145,14 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
                                       RestClient lowLevelClient) {
         Objects.requireNonNull(settings, "settings must not be null");
         this.nodes = new ArrayList<>(settings.getNodes());
-        this.eventLogItemsIndex = ElasticSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase());
+        this.eventLogItemsIndex = ElasticSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase(Locale.ROOT));
         this.separation = settings.getSeparation();
         this.maxRetryTimeout = settings.getMaxRetryTimeout();
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         this.metrics = metrics;
-        this.ownsExecutor = true;
-        this.ownedExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        this.resetExecutor = null;
 
-        this.connectionManager = buildConnectionManager(
+        this.connectionManager = buildConnectionManager(null,
                 new ElasticSearchClientFactory.ConnectedClient(client, lowLevelClient));
     }
 
@@ -160,12 +166,13 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     }
 
     private ConnectionManager<ElasticSearchClientFactory.ConnectedClient> buildConnectionManager(
+            @Nullable ExecutorService executor,
             @Nullable ElasticSearchClientFactory.ConnectedClient preConnected) {
         var builder = ConnectionManager.<ElasticSearchClientFactory.ConnectedClient>builder(CIRCUIT_BREAKER_NAME)
                 .connectFactory(() -> ElasticSearchClientFactory.connect(nodes, maxRetryTimeout, currentNodeIndex, "Query service"))
                 .closeAction(ElasticSearchEventLogQueryService::closeConnectedClient)
                 .closedExceptionSupplier(() -> new ElasticSearchStorageException("Query service is closed"))
-                .asyncExecutor(this.ownedExecutor);
+                .asyncExecutor(executor);
         if (preConnected != null) {
             builder.preConnectedClient(preConnected);
         }
@@ -195,24 +202,19 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     private CompletableFuture<EventLogSearchResult> executeSearch(EventLogSearchCriteria criteria) {
         long startTime = System.currentTimeMillis();
 
-        ElasticsearchAsyncClient currentClient;
+        ElasticSearchClientFactory.ConnectedClient connected;
         try {
-            currentClient = getClientOrFail();
+            connected = connectedOrFail();
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
+        ElasticsearchAsyncClient currentClient = connected.asyncClient();
 
         SearchRequest searchRequest = buildSearchRequest(criteria);
 
-        CompletableFuture<EventLogSearchResult> rejected = rejectIfCircuitBreakerOpen("Search");
-        if (rejected != null) {
-            return rejected;
-        }
-
         // ES 9.x async client does not throw checked IOException (unlike OpenSearch async client)
-        return currentClient.search(searchRequest, ObjectNode.class)
+        return circuitBreaker.executeAsync(() -> currentClient.search(searchRequest, ObjectNode.class)
                 .thenApply(response -> {
-                    circuitBreaker.recordSuccess();
                     var totalHits = response.hits().total();
                     long totalCount = totalHits != null ? totalHits.value() : 0L;
                     List<EventLogItem> items = response.hits().hits().stream()
@@ -221,21 +223,21 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
                             .toList();
                     recordQueryMetrics(System.currentTimeMillis() - startTime);
                     return new EventLogSearchResult(items, totalCount, criteria.offset(), criteria.limit());
-                }).exceptionally(ex -> {
-                    handleQueryFailure(ex);
-                    throw wrapException("Search query failed", ex);
+                })).exceptionally(ex -> {
+                    throw queryFailure("Search", ex, connected);
                 });
     }
 
     private CompletableFuture<Long> executeCount(EventLogSearchCriteria criteria) {
         long startTime = System.currentTimeMillis();
 
-        ElasticsearchAsyncClient currentClient;
+        ElasticSearchClientFactory.ConnectedClient connected;
         try {
-            currentClient = getClientOrFail();
+            connected = connectedOrFail();
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
+        ElasticsearchAsyncClient currentClient = connected.asyncClient();
 
         String indexPattern = buildIndexPattern();
         BoolQuery boolQuery = buildBoolQuery(criteria);
@@ -244,28 +246,21 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
                 .index(indexPattern)
                 .query(q -> q.bool(boolQuery)));
 
-        CompletableFuture<Long> rejected = rejectIfCircuitBreakerOpen("Count");
-        if (rejected != null) {
-            return rejected;
-        }
-
-        return currentClient.count(countRequest)
+        return circuitBreaker.executeAsync(() -> currentClient.count(countRequest)
                 .thenApply(response -> {
-                    circuitBreaker.recordSuccess();
                     recordQueryMetrics(System.currentTimeMillis() - startTime);
                     return response.count();
-                }).exceptionally(ex -> {
-                    handleQueryFailure(ex);
-                    throw wrapException("Count query failed", ex);
+                })).exceptionally(ex -> {
+                    throw queryFailure("Count", ex, connected);
                 });
     }
 
-    private ElasticsearchAsyncClient getClientOrFail() {
+    private ElasticSearchClientFactory.ConnectedClient connectedOrFail() {
         var connected = connectionManager.getClient();
         if (connected == null) {
             throw new ElasticSearchStorageException("Elasticsearch client is not connected");
         }
-        return connected.asyncClient();
+        return connected;
     }
 
     private SearchRequest buildSearchRequest(EventLogSearchCriteria criteria) {
@@ -288,27 +283,38 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
         });
     }
 
-    // NOTE: TOCTOU race condition exists between isCallPermitted() and the actual request.
-    // This is an architectural limitation of the async API — the circuit breaker check and
-    // the request execution cannot be performed atomically. The window is small and acceptable:
-    // in the worst case, a request may be sent right after the circuit breaker opens, which
-    // aligns with the at-least-once delivery semantics of the system.
-    @Nullable
-    private <T> CompletableFuture<T> rejectIfCircuitBreakerOpen(String queryType) {
-        if (!circuitBreaker.isCallPermitted()) {
-            recordQueryErrorMetrics();
-            log.warn("{} query rejected: circuit breaker is open", queryType);
-            return CompletableFuture.failedFuture(
-                    new StorageUnavailableException(UNAVAILABLE_MESSAGE,
-                            new CircuitBreakerOpenException(circuitBreaker.getName(), Duration.ZERO)));
+    /**
+     * Turns a failed query into what the caller gets: a rejection by the circuit breaker into
+     * {@link StorageUnavailableException}, anything else into a storage exception. The breaker has already
+     * recorded the outcome — {@link CircuitBreaker#executeAsync} does it once, when the query completes.
+     *
+     * <p>A connection error resets the client the query used, and only that one (GitLab #122): a query that
+     * failed late must not close the client another query has just connected.
+     */
+    private RuntimeException queryFailure(String queryType, Throwable ex,
+                                          ElasticSearchClientFactory.ConnectedClient connected) {
+        recordQueryErrorMetrics();
+        if (ExceptionUtils.unwrapCompletion(ex) instanceof CircuitBreakerOpenException rejected) {
+            log.warn("{} query rejected: {}", queryType, rejected.getMessage());
+            return new StorageUnavailableException(UNAVAILABLE_MESSAGE, rejected);
         }
-        return null;
+        if (ElasticSearchClientFactory.isConnectionError(ex)) {
+            resetClientOffIoThread(connected);
+        }
+        return wrapException(queryType + " query failed", ex);
     }
 
-    private void handleQueryFailure(Throwable ex) {
-        circuitBreaker.recordFailure();
-        recordQueryErrorMetrics();
-        connectionManager.resetOnConnectionError(ex, ElasticSearchClientFactory::isConnectionError);
+    private void resetClientOffIoThread(ElasticSearchClientFactory.ConnectedClient connected) {
+        Runnable reset = () -> connectionManager.resetClient(connected);
+        if (resetExecutor != null) {
+            try {
+                CompletableFuture.runAsync(reset, resetExecutor);
+            } catch (RejectedExecutionException _) {
+                // Executor is shutting down; close() closes the client directly.
+            }
+            return;
+        }
+        Thread.ofVirtual().name("elasticsearch-query-reset").start(reset);
     }
 
     private String buildIndexPattern() {
@@ -509,9 +515,6 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     @Override
     public void close() {
         connectionManager.close();
-        if (ownsExecutor) {
-            ownedExecutor.close();
-        }
         circuitBreaker.close();
     }
 

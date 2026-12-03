@@ -1,5 +1,6 @@
 package com.onec.log.server.controller;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.exception.StorageException;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
@@ -11,8 +12,6 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.io.BufferedReader;
@@ -21,8 +20,6 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
 import java.util.function.Consumer;
@@ -51,24 +48,6 @@ class EventLogExportAbortIntegrationTest {
 
     @LocalServerPort
     private int port;
-
-    /**
-     * Свой users-file на прогон.
-     *
-     * <p>Без него тест опирался бы на общий {@code 1cexporter-test-users.json} во временном
-     * каталоге: файл переживает сборки, и все, кто его трогает, оказываются связаны. Здесь
-     * зависимость особенно неявная — тест ходит под бутстрапным admin/admin и упал бы на
-     * {@code contains("HTTP/1.1 200")}, если бы кто-то сменил там пароль или заблокировал
-     * учётную запись подбором. Соседние интеграционные тесты
-     * ({@code ActuatorSessionAuthIntegrationTest}, {@code LoginLockoutIntegrationTest}) от этой
-     * связи уже ушли тем же способом.
-     */
-    @DynamicPropertySource
-    static void isolatedUsersFile(DynamicPropertyRegistry registry) throws IOException {
-        Path directory = Files.createTempDirectory("export-abort-it");
-        directory.toFile().deleteOnExit();
-        registry.add("onec.log.security.users-file", () -> directory.resolve("users.json").toString());
-    }
 
     @MockitoBean
     private EventLogSearchService searchService;
@@ -102,11 +81,12 @@ class EventLogExportAbortIntegrationTest {
                 .toList();
 
         doAnswer(invocation -> {
-            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(5);
+            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(6);
             consumer.accept(bigBatch);
             throw new StorageException("backend died mid-export");
         }).when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
 
         String raw = rawGet("/api/events/export?format=json");
 
@@ -146,11 +126,12 @@ class EventLogExportAbortIntegrationTest {
                 .toList();
 
         doAnswer(invocation -> {
-            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(5);
+            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(6);
             consumer.accept(bigBatch);
             throw new StorageException("backend died mid-export");
         }).when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
 
         String raw = rawGet("/api/events/export?format=csv");
 

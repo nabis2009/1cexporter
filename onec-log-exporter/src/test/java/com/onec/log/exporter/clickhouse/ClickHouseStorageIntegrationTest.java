@@ -1,8 +1,11 @@
 package com.onec.log.exporter.clickhouse;
 
+import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.retry.ExponentialBackoffRetry;
 import com.onec.log.exporter.retry.RetryExhaustedException;
 import com.onec.log.testkit.TestDataGenerator;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -268,6 +271,33 @@ class ClickHouseStorageIntegrationTest {
                 assertEquals(9, storage.availableWritePermits(),
                         "write concurrency must be capped at poolMaxSize - 1, with one connection "
                                 + "left for the cursor operations that bypass the semaphore");
+            }
+        }
+
+        /**
+         * GitLab #115: the storage builds its circuit breaker without the registry — the exporter session
+         * registers the breaker's meters under the exporter's tags (ADR-0011). A breaker built with the
+         * registry would register series tagged {@code name} alone, shared by every ClickHouse storage.
+         * The other storages are checked by {@code StorageCircuitBreakerRegistryTest}; this one needs a
+         * server, since its client creates the database in the constructor.
+         */
+        @Test
+        void builderBuildsCircuitBreakerWithoutRegistry() throws Exception {
+            Integer mappedPort = ClickHouseE2ETest.clickHouseContainer.getMappedPort(8123);
+            String host = ClickHouseE2ETest.clickHouseContainer.getHost();
+            String connectionUrl = String.format(
+                    "jdbc:clickhouse://%s:%d/default?user=default&password=test", host, mappedPort);
+            var registry = new SimpleMeterRegistry();
+
+            try (ClickHouseStorage _ = ClickHouseStorage.builder(connectionUrl)
+                    .logger(logger).metrics(new ExportMetrics(registry)).build()) {
+                List<Meter.Id> breakerMeters = registry.getMeters().stream()
+                        .map(Meter::getId)
+                        .filter(id -> id.getName().startsWith("onec.log.circuit.breaker."))
+                        .toList();
+
+                assertEquals(List.of(), breakerMeters,
+                        "the exporter session registers the storage's circuit breaker meters, not the storage");
             }
         }
 

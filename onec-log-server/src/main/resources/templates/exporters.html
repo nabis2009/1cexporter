@@ -21,6 +21,9 @@
     <!-- Alert placeholder -->
     <div id="alertPlaceholder"></div>
 
+    <!-- Затяжная неудача опроса: отдельно от alertPlaceholder, чтобы не затирать сообщения о действиях -->
+    <div id="exportersPollNotice"></div>
+
     <!-- Exporter cards container -->
     <div class="exporter-cards" id="exporterCards">
         <div class="card" style="padding:48px;text-align:center">
@@ -174,31 +177,6 @@
             <div class="dialog-footer">
                 <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
                 <button class="btn btn-primary" id="btnSaveExporter" type="button">Сохранить</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- ===== Stop Exporter Dialog ===== -->
-    <div class="dialog-backdrop" id="stopExporterDialog">
-        <div class="dialog dialog--destructive" style="max-width:480px">
-            <div class="dialog-header">
-                <span class="dialog-header__title">Остановить экспортер?</span>
-                <button class="dialog-header__close" data-dialog-close type="button">
-                    <span class="material-symbols-sharp">close</span>
-                </button>
-            </div>
-            <div class="dialog-body">
-                <div class="alert alert--warning">
-                    <span class="alert__icon material-symbols-sharp">warning</span>
-                    <div>
-                        <div class="font-medium" style="margin-bottom:4px">Экспорт будет остановлен</div>
-                        <span class="alert__text">Экспортер <strong id="stopExporterName"></strong> будет остановлен. При следующем запуске экспорт продолжится с последней сохранённой позиции.</span>
-                    </div>
-                </div>
-            </div>
-            <div class="dialog-footer">
-                <button class="btn btn-outline" data-dialog-close type="button">Отмена</button>
-                <button class="btn btn-destructive" id="btnConfirmStop" type="button">Остановить</button>
             </div>
         </div>
     </div>

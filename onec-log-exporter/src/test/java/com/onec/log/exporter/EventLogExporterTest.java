@@ -12,6 +12,7 @@ import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.spill.SpilledToBufferException;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.testkit.TestDataGenerator;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,6 +28,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -152,6 +154,12 @@ class EventLogExporterTest {
         exporter.close();
     }
 
+    /**
+     * The second half of the "a failing backend must not resume from zero" chain: a failed read never
+     * reaches {@code No previous position found. Starting from beginning.} The first half — that
+     * Elasticsearch and OpenSearch actually fail the read instead of answering {@code null} — is pinned
+     * by {@code ElasticSearchStorageUnitTest} and {@code OpenSearchStorageTest} (GitLab #74).
+     */
     @Test
     void testInitializationFailure() {
         when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.failedFuture(new RuntimeException("DB down")));
@@ -257,9 +265,59 @@ class EventLogExporterTest {
         thread.join(2000);
         exporter.close();
 
-        // The single item is accounted once, by the exporter — the writer is not a spill decorator,
-        // so nobody else owns the outcome.
+        // The single item is accounted once, by the exporter — the only owner of the loss counter
+        // (ADR-0012).
         Assertions.assertEquals(1L, counterTotal(registry, "onec.log.events.lost"));
+    }
+
+    /**
+     * An {@link Error} thrown by the storage synchronously fails the session, and the batch the writer
+     * died on is abandoned, not confirmed (ADR-0013). This writer persists no cursor, so nothing re-reads
+     * the batch: its events count as lost, once, when it is abandoned (ADR-0012), and not as discarded.
+     * Before #126 the Error took the batch with it unaccounted; before #134 the session lived on without
+     * its writer until stopped.
+     */
+    @Test
+    @Timeout(10)
+    void testSynchronousErrorFailsTheSessionAndCountsLostWithoutCursor() throws Exception {
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+
+        var item = TestDataGenerator.createMinimal();
+        AtomicInteger readCount = new AtomicInteger(0);
+        when(reader.readNextEventLogItem(any())).thenAnswer(_ -> {
+            if (readCount.incrementAndGet() <= 1) {
+                return item;
+            }
+            return null;
+        });
+
+        when(writer.writeEventLogDataAsync(any())).thenThrow(new Error("thrown by the storage itself"));
+
+        var registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger, metrics);
+        var failure = new AtomicReference<Exception>();
+
+        Thread thread = new Thread(() -> {
+            try {
+                exporter.start(new AtomicBoolean(false));
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        });
+        thread.start();
+        thread.join(5000);
+        Assertions.assertFalse(thread.isAlive(), "nobody stops the session: it fails by itself");
+        exporter.close();
+
+        Assertions.assertInstanceOf(EventLogExporterException.class, failure.get());
+        Assertions.assertInstanceOf(Error.class, failure.get().getCause());
+        Assertions.assertEquals(1L, counterTotal(registry, "onec.log.events.lost"));
+        Assertions.assertEquals(0.0, registry.find("onec.log.events.discarded")
+                .tag("reason", ExportMetrics.DISCARD_REASON_IN_FLIGHT).counters().stream()
+                .mapToDouble(Counter::count).sum());
     }
 
     @Test
@@ -510,7 +568,7 @@ class EventLogExporterTest {
     /** Sums all counters registered under {@code name}, regardless of tags. */
     private static long counterTotal(SimpleMeterRegistry registry, String name) {
         return (long) registry.find(name).counters().stream()
-                .mapToDouble(io.micrometer.core.instrument.Counter::count)
+                .mapToDouble(Counter::count)
                 .sum();
     }
 
@@ -559,12 +617,48 @@ class EventLogExporterTest {
     @Test
     @Timeout(10)
     void testRecoveryWhenCursorFileNotFound() throws Exception {
+        assertRotationFallback(new LogFileNotFoundException("Cannot find lgp file by path /logs/20251222000000.lgp",
+                Path.of("/logs", "20251222000000.lgp")));
+    }
+
+    /** An exception that names no file — from a third-party reader factory, say — still counts as a rotation. */
+    @Test
+    @Timeout(10)
+    void testRecoveryWhenAnUnnamedFileIsNotFound() throws Exception {
+        assertRotationFallback(new LogFileNotFoundException("Cannot find lgp file"));
+    }
+
+    /**
+     * A missing {@code .lgf} is no rotation of the cursor's file: resetting the cursor would export the log again
+     * from its start. The exception goes on, and the session fails on it (#153). Red before: the reader was
+     * created again from the start of the log under a WARN about a rotation that never happened.
+     */
+    @Test
+    @Timeout(10)
+    void testMissingLgfIsNotTakenForARotation() {
+        var position = new EventLogPosition("20251222000000.lgp", 100, 50, 42);
+        when(positionReader.readEventLogPositionAsync())
+                .thenReturn(CompletableFuture.completedFuture(position));
+        var missingLgf = new LogFileNotFoundException("Cannot find \"1Cv8.lgf\" at path: /logs/1Cv8.lgf",
+                Path.of("/logs", "1Cv8.lgf"));
+        when(readerFactory.createReader(settings, position)).thenThrow(missingLgf);
+
+        try (EventLogExporter exporter = new EventLogExporter(settings, writer, positionReader, readerFactory, logger)) {
+            var thrown = Assertions.assertThrows(LogFileNotFoundException.class,
+                    () -> exporter.start(new AtomicBoolean(false)));
+            Assertions.assertSame(missingLgf, thrown);
+        }
+
+        verify(readerFactory, never()).createReader(settings, null);
+        verify(logger, never()).warn(contains("no longer exists"), any(Object.class));
+    }
+
+    private void assertRotationFallback(LogFileNotFoundException missingCursorFile) throws Exception {
         var position = new EventLogPosition("20251222000000.lgp", 100, 50, 42);
         when(positionReader.readEventLogPositionAsync())
                 .thenReturn(CompletableFuture.completedFuture(position));
 
-        when(readerFactory.createReader(settings, position))
-                .thenThrow(new LogFileNotFoundException("Cannot find lgp file"));
+        when(readerFactory.createReader(settings, position)).thenThrow(missingCursorFile);
         when(readerFactory.createReader(settings, null)).thenReturn(reader);
 
         var item = TestDataGenerator.createMinimal();
@@ -635,7 +729,14 @@ class EventLogExporterTest {
                 .thenAnswer(inv -> {
                     EventLogPosition p = inv.getArgument(0);
                     savedIds.add(p.getId());
-                    return CompletableFuture.completedFuture(null);
+                    // Widen the in-flight save window so a stale offer has somewhere to land
+                    // (GitLab #48): with an already-completed future the window is ~0 and the race
+                    // only shows under full-suite load. This is a stress test, not the regression
+                    // guard — that is CursorWatermarkPersisterTest#rejectsStaleOfferArrivingWhile-
+                    // NewerSaveIsInFlight. savedIds.add stays in the synchronous part so it records
+                    // submission order; the persister is single-flight, so submission order equals
+                    // completion order and the strictly-increasing assertion keeps its meaning.
+                    return CompletableFuture.runAsync(() -> LockSupport.parkNanos(MILLISECONDS.toNanos(2)));
                 });
 
         EventLogExporter exporter = new EventLogExporter(
@@ -661,6 +762,55 @@ class EventLogExporterTest {
 
     @Test
     @Timeout(15)
+    void testSpillWithoutFileAdvancesWatermarkAndCountsLoss() throws Exception {
+        // A SPILLED outcome carrying no spill file cannot be registered with the coordinator, so replay
+        // can never resolve its sequence. The watermark must still advance — CursorWatermarkTracker
+        // requires every claimed sequence to be confirmed exactly once, and skipping the confirmation
+        // would stall the contiguous prefix for the entire session, not just this batch. The data is
+        // unrecoverable, so it is accounted as loss rather than confirmed silently.
+        int totalItems = 10;
+        when(settings.getWritingMaxDop()).thenReturn(1);
+        when(settings.getPortion()).thenReturn(5);
+
+        EventLogWriter spillingWriter = mock(EventLogWriter.class,
+                withSettings().extraInterfaces(EventLogPositionWriter.class));
+        when(positionReader.readEventLogPositionAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(readerFactory.createReader(any(), any())).thenReturn(reader);
+        setupReaderWithIncreasingIds(totalItems);
+
+        when(spillingWriter.writeEventLogDataAsync(any())).thenAnswer(inv -> {
+            List<?> batch = inv.getArgument(0);
+            return CompletableFuture.failedFuture(new SpilledToBufferException(
+                    batch.size(), new RuntimeException("storage down"), null));
+        });
+        List<Long> savedIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        when(((EventLogPositionWriter) spillingWriter).saveEventLogPositionAsync(any()))
+                .thenAnswer(inv -> {
+                    savedIds.add(((EventLogPosition) inv.getArgument(0)).getId());
+                    return CompletableFuture.completedFuture(null);
+                });
+
+        var registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        EventLogExporter exporter = new EventLogExporter(
+                settings, spillingWriter, positionReader, readerFactory, logger, metrics);
+        AtomicBoolean token = new AtomicBoolean(false);
+        Thread thread = startExporterInBackground(exporter, token);
+
+        await().atMost(10, SECONDS).until(() ->
+                !savedIds.isEmpty() && savedIds.get(savedIds.size() - 1) == totalItems);
+        token.set(true);
+        thread.join(5000);
+        exporter.close();
+
+        Assertions.assertEquals(totalItems, savedIds.get(savedIds.size() - 1),
+                "watermark must advance: holding an unregistrable sequence freezes the cursor forever");
+        Assertions.assertEquals(totalItems, counterTotal(registry, "onec.log.events.lost"),
+                "an unregistrable spill is unrecoverable and must be accounted, not confirmed silently");
+    }
+
+    @Test
+    @Timeout(15)
     void testWatermarkAdvancesWhenAllBatchesSpill() throws Exception {
         int totalItems = 20;
         when(settings.getWritingMaxDop()).thenReturn(2);
@@ -676,7 +826,8 @@ class EventLogExporterTest {
         when(spillingWriter.writeEventLogDataAsync(any())).thenAnswer(inv -> {
             List<?> batch = inv.getArgument(0);
             return CompletableFuture.failedFuture(
-                    new SpilledToBufferException(batch.size(), new RuntimeException("storage down")));
+                    new SpilledToBufferException(batch.size(), new RuntimeException("storage down"),
+                            Path.of("spill-durable.jsonl")));
         });
         List<Long> savedIds = new java.util.concurrent.CopyOnWriteArrayList<>();
         when(((EventLogPositionWriter) spillingWriter).saveEventLogPositionAsync(any()))

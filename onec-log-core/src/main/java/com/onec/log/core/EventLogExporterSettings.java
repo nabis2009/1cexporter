@@ -24,7 +24,7 @@ import java.util.Objects;
  * <p><strong>Thread safety:</strong> This class is mutable and not thread-safe.
  * It is intended to be fully configured during application startup (via Spring Boot
  * property binding) and then treated as effectively immutable. Do not modify
- * settings after passing them to {@link com.onec.log.exporter.EventLogExporter}.
+ * settings after passing them to {@code com.onec.log.exporter.EventLogExporter}.
  *
  * @see "EventLogExporter in onec-log-exporter module"
  */
@@ -118,10 +118,32 @@ public class EventLogExporterSettings {
     private long idlePauseMs = 500;
 
     /**
+     * Default maximum entries in each {@code .lgf} reference cache ({@code objects} and {@code referencedObjects}).
+     */
+    public static final int DEFAULT_LGF_CACHE_MAX_SIZE = 10_000;
+
+    /**
+     * Default TTL in seconds for cached {@code .lgf} references (1 hour).
+     */
+    public static final long DEFAULT_LGF_CACHE_TTL_SEC = 3_600;
+
+    /**
      * Timeout in seconds for resolving event log references (users, computers, metadata).
      * Must be positive. Default: 5.
      */
     private long referenceResolutionTimeoutSec = 5;
+
+    /**
+     * Maximum number of entries in each {@code .lgf} reference cache ({@code objects} and
+     * {@code referencedObjects}). Must be positive. Default: 10,000.
+     */
+    private int lgfCacheMaxSize = DEFAULT_LGF_CACHE_MAX_SIZE;
+
+    /**
+     * Time-to-live in seconds for cached {@code .lgf} references (expire-after-write).
+     * Must be positive. Default: 3,600 (1 hour).
+     */
+    private long lgfCacheTtlSec = DEFAULT_LGF_CACHE_TTL_SEC;
 
     /**
      * Maximum time (ms) a path may continuously hold a work-admission slot before voluntarily
@@ -219,6 +241,20 @@ public class EventLogExporterSettings {
             throw new IllegalArgumentException("ReferenceResolutionTimeoutSec must be > 0, got: " + referenceResolutionTimeoutSec);
         }
         this.referenceResolutionTimeoutSec = referenceResolutionTimeoutSec;
+    }
+
+    public void setLgfCacheMaxSize(int lgfCacheMaxSize) {
+        if (lgfCacheMaxSize <= 0) {
+            throw new IllegalArgumentException("LgfCacheMaxSize must be > 0, got: " + lgfCacheMaxSize);
+        }
+        this.lgfCacheMaxSize = lgfCacheMaxSize;
+    }
+
+    public void setLgfCacheTtlSec(long lgfCacheTtlSec) {
+        if (lgfCacheTtlSec <= 0) {
+            throw new IllegalArgumentException("LgfCacheTtlSec must be > 0, got: " + lgfCacheTtlSec);
+        }
+        this.lgfCacheTtlSec = lgfCacheTtlSec;
     }
 
     public void setTimeZone(ZoneId timeZone) {

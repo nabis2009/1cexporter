@@ -7,6 +7,7 @@ import com.onec.log.cli.PicocliTestFactory;
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.core.exception.LogParseException;
+import com.onec.log.core.exception.ReferenceResolutionException;
 import com.onec.log.parser.reader.LgfReader;
 import com.onec.log.parser.reader.LgpReader;
 import com.onec.log.testkit.TestDataGenerator;
@@ -19,12 +20,16 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
@@ -49,12 +54,15 @@ class ExportCommandNegativeTest {
     Path tempDir;
 
     private final ByteArrayOutputStream errContent = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream outContent = new ByteArrayOutputStream();
     private final PrintStream originalErr = System.err;
+    private final PrintStream originalOut = System.out;
     private ListAppender<ILoggingEvent> listAppender;
 
     @BeforeEach
     void setUp() {
         System.setErr(new PrintStream(errContent));
+        System.setOut(new PrintStream(outContent));
         Logger logger = (Logger) LoggerFactory.getLogger(ExportCommand.class);
         listAppender = new ListAppender<>();
         listAppender.start();
@@ -64,6 +72,7 @@ class ExportCommandNegativeTest {
     @AfterEach
     void tearDown() {
         System.setErr(originalErr);
+        System.setOut(originalOut);
         Logger logger = (Logger) LoggerFactory.getLogger(ExportCommand.class);
         logger.detachAppender(listAppender);
     }
@@ -80,7 +89,7 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute("nonexistent_file.lgp");
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage("Source file does not exist");
+            assertStderrContains("Source file does not exist");
         }
 
         @Test
@@ -94,7 +103,7 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute(lgpPath.toString());
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage("Global log format file (1Cv8.lgf) not found");
+            assertStderrContains("Global log format file (1Cv8.lgf) not found");
         }
 
         @Test
@@ -132,7 +141,7 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute(lgpPath.toString());
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage("Error parsing log file");
+            assertLoggedContains("Error parsing log file");
         }
 
         @Test
@@ -148,14 +157,64 @@ class ExportCommandNegativeTest {
             ExportCommand exportCommand = spy(new ExportCommand());
             doReturn(lgfReaderMock).when(exportCommand).createLgfReader(anyString());
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenThrow(new LogParseException("Invalid event structure"));
 
             CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
             int exitCode = cmd.execute(lgpPath.toString());
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage("Error parsing log file");
+            assertLoggedContains("Error parsing log file");
+        }
+
+        /** Red on develop: an unexpected error with exit code 2. */
+        @Test
+        @DisplayName("should fail with code 1 when the references cannot be resolved, writing to stdout")
+        void shouldFailWithCode1OnReferenceResolutionFailureToStdout() throws IOException {
+            ExportCommand exportCommand = commandFailingOnReferences();
+
+            int exitCode = new CommandLine(exportCommand, new PicocliTestFactory())
+                    .execute(tempDir.resolve("broken.lgp").toString());
+
+            assertThat(exitCode).isEqualTo(1);
+            assertReferenceFailureLoggedWithStackTrace();
+        }
+
+        /** Red on develop: wrapped as "Export to storage failed", as if the storage had broken. */
+        @Test
+        @DisplayName("should fail with code 1 when the references cannot be resolved, writing to storage")
+        void shouldFailWithCode1OnReferenceResolutionFailureToStorage() throws IOException {
+            ExportCommand exportCommand = commandFailingOnReferences();
+            doReturn(mock(EventLogWriter.class)).when(exportCommand).createWriter();
+
+            int exitCode = new CommandLine(exportCommand, new PicocliTestFactory())
+                    .execute(tempDir.resolve("broken.lgp").toString(),
+                            "-t", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123");
+
+            assertThat(exitCode).isEqualTo(1);
+            assertReferenceFailureLoggedWithStackTrace();
+        }
+
+        /** A command whose reader fails to resolve the references of the first event (#147). */
+        private ExportCommand commandFailingOnReferences() throws IOException {
+            Files.createFile(tempDir.resolve("broken.lgp"));
+            Files.createFile(tempDir.resolve("1Cv8.lgf"));
+            LgpReader lgpReaderMock = mock(LgpReader.class);
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
+                    .thenThrow(new ReferenceResolutionException("broken.lgp", 42L,
+                            new LogParseException("I/O error while reading LGF file: 1Cv8.lgf")));
+            ExportCommand exportCommand = spy(new ExportCommand());
+            doReturn(mock(LgfReader.class)).when(exportCommand).createLgfReader(anyString());
+            doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
+            return exportCommand;
+        }
+
+        private void assertReferenceFailureLoggedWithStackTrace() {
+            assertThat(listAppender.list)
+                    .as("an ERROR naming the broken references, with the stack trace")
+                    .anyMatch(event -> event.getFormattedMessage().startsWith(
+                            "Error parsing log file: Resolving the references of the event at position 42")
+                            && event.getThrowableProxy() != null);
         }
     }
 
@@ -204,7 +263,7 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute(fullArgs);
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage(expectedMessage);
+            assertStderrContains(expectedMessage);
         }
 
         @Test
@@ -238,7 +297,7 @@ class ExportCommandNegativeTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             when(eventLogWriterMock.writeEventLogDataAsync(any()))
@@ -248,7 +307,7 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute(lgpPath.toString(), "-t", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123");
 
             assertThat(exitCode).isEqualTo(1);
-            assertLogContainsMessage("timed out");
+            assertStderrContains("timed out");
         }
 
         @Test
@@ -267,7 +326,7 @@ class ExportCommandNegativeTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             CompletableFuture<Void> failedFuture = new CompletableFuture<>();
@@ -278,6 +337,29 @@ class ExportCommandNegativeTest {
             int exitCode = cmd.execute(lgpPath.toString(), "-t", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123");
 
             assertThat(exitCode).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("should return exit code 1 (not 2) when createWriter fails on storage initialization")
+        void shouldReturnExitCode1WhenCreateWriterFails() throws Exception {
+            Path lgpPath = tempDir.resolve("test.lgp");
+            Path lgfPath = tempDir.resolve("1Cv8.lgf");
+            Files.createFile(lgpPath);
+            Files.createFile(lgfPath);
+
+            LgfReader lgfReaderMock = mock(LgfReader.class);
+            LgpReader lgpReaderMock = mock(LgpReader.class);
+            ExportCommand exportCommand = spy(new ExportCommand());
+            doReturn(lgfReaderMock).when(exportCommand).createLgfReader(anyString());
+            doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
+            doThrow(new IllegalStateException("Failed to ensure database 'probe' exists"))
+                    .when(exportCommand).createWriter();
+
+            CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
+            int exitCode = cmd.execute(lgpPath.toString(), "-t", "clickhouse", "--ch-url", "jdbc:clickhouse://127.0.0.1:1/probe");
+
+            assertThat(exitCode).isEqualTo(1);
+            assertStderrContains("Export to storage failed");
         }
     }
 
@@ -319,7 +401,7 @@ class ExportCommandNegativeTest {
             ExportCommand exportCommand = spy(new ExportCommand());
             doReturn(lgfReaderMock).when(exportCommand).createLgfReader(anyString());
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenThrow(new LogParseException("Unexpected EOF"));
 
             CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
@@ -345,7 +427,7 @@ class ExportCommandNegativeTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             when(eventLogWriterMock.writeEventLogDataAsync(any()))
@@ -360,9 +442,152 @@ class ExportCommandNegativeTest {
         }
     }
 
-    private void assertLogContainsMessage(String message) {
-        boolean found = listAppender.list.stream()
+    @Nested
+    @DisplayName("Secrets")
+    class Secrets {
+
+        /**
+         * {@code --es-password} given bare with nothing to read from. picocli binds an empty string
+         * (measured: with {@code System.in} at end-of-stream it prompts, reads EOF and continues with
+         * {@code ""}), and before the guard the export went on to authenticate with an empty password.
+         */
+        @Test
+        @DisplayName("secret option given without a value is rejected, not silently emptied")
+        void secretGivenWithoutValueIsRejected() throws IOException {
+            Path lgpPath = tempDir.resolve("test.lgp");
+            Files.createFile(lgpPath);
+            Files.createFile(tempDir.resolve("1Cv8.lgf"));
+            InputStream originalIn = System.in;
+            System.setIn(new ByteArrayInputStream(new byte[0]));
+            try {
+                ExportCommand exportCommand = new ExportCommand();
+                CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
+
+                int exitCode = cmd.execute(lgpPath.toString(), "-t", "elasticsearch",
+                        "--es-hosts", "http://localhost:9200", "--es-index", "idx", "--es-password");
+
+                assertThat(exitCode).isEqualTo(1);
+                assertStderrContains("--es-password was given without a value");
+            } finally {
+                System.setIn(originalIn);
+            }
+        }
+
+        /**
+         * A secret with {@code --target stdout} is refused outright. picocli prints the prompt for a
+         * bare interactive option to stdout — the data channel — so the JSON stream would start with
+         * "Enter value for --es-password: ". Nothing legitimate needs a credential to print to stdout.
+         */
+        @Test
+        @DisplayName("secret option combined with --target stdout is refused")
+        void secretWithStdoutTargetIsRefused() throws IOException {
+            Path lgpPath = tempDir.resolve("test.lgp");
+            Files.createFile(lgpPath);
+            Files.createFile(tempDir.resolve("1Cv8.lgf"));
+
+            ExportCommand exportCommand = new ExportCommand();
+            CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
+
+            int exitCode = cmd.execute(lgpPath.toString(), "--target", "stdout", "--es-password=s3cret");
+
+            assertThat(exitCode).isEqualTo(1);
+            assertStderrContains("--es-password cannot be combined with --target stdout");
+        }
+
+        /**
+         * The guard matches on the bound value, not on the declared field type, so it keeps working
+         * when the secrets move to {@code char[]}. Without this case that migration would disarm the
+         * guard silently: every other test here goes through the {@code String} field.
+         */
+        @Test
+        @DisplayName("empty secret is recognised in both String and char[] form")
+        void emptySecretIsRecognisedInBothForms() {
+            assertThat(ExportCommand.isEmptySecret("")).isTrue();
+            assertThat(ExportCommand.isEmptySecret(new char[0])).isTrue();
+            assertThat(ExportCommand.isEmptySecret("s3cret")).isFalse();
+            assertThat(ExportCommand.isEmptySecret("s3cret".toCharArray())).isFalse();
+            assertThat(ExportCommand.isEmptySecret(null)).isFalse();
+        }
+
+        /** The same option with a value must keep working — this is the batch path. */
+        @Test
+        @DisplayName("secret option with a value is accepted")
+        void secretWithValueIsAccepted() throws IOException {
+            Path lgpPath = tempDir.resolve("test.lgp");
+            Files.createFile(lgpPath);
+            Files.createFile(tempDir.resolve("1Cv8.lgf"));
+
+            LgfReader lgfReaderMock = mock(LgfReader.class);
+            LgpReader lgpReaderMock = mock(LgpReader.class);
+            EventLogWriter writerMock = mock(EventLogWriter.class);
+            ExportCommand exportCommand = spy(new ExportCommand());
+            doReturn(lgfReaderMock).when(exportCommand).createLgfReader(anyString());
+            doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
+            doReturn(writerMock).when(exportCommand).createWriter();
+            when(writerMock.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
+
+            CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
+            int exitCode = cmd.execute(lgpPath.toString(), "-t", "elasticsearch",
+                    "--es-hosts", "http://localhost:9200", "--es-index", "idx",
+                    "--es-password=secret");
+
+            assertThat(exitCode).isZero();
+            assertThat(errContent.toString(StandardCharsets.UTF_8)).doesNotContain("was given without a value");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "--es-truststore-password",
+                "--os-truststore-password",
+                "--ls-truststore-password",
+                "--loki-truststore-password",
+                "--alloy-truststore-password",
+                "--vl-truststore-password"
+        })
+        @DisplayName("every new truststore password option is marked interactive and refused with --target stdout (#156)")
+        void truststorePasswordOptionsAreMarkedInteractiveAndRefusedWithStdout(String optionName) throws IOException {
+            Path lgpPath = tempDir.resolve("test.lgp");
+            if (!Files.exists(lgpPath)) {
+                Files.createFile(lgpPath);
+            }
+            Path lgfPath = tempDir.resolve("1Cv8.lgf");
+            if (!Files.exists(lgfPath)) {
+                Files.createFile(lgfPath);
+            }
+
+            ExportCommand exportCommand = new ExportCommand();
+            CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
+
+            int exitCode = cmd.execute(lgpPath.toString(), "--target", "stdout", optionName + "=s3cret");
+
+            assertThat(exitCode).isEqualTo(1);
+            assertStderrContains(optionName + " cannot be combined with --target stdout");
+        }
+    }
+
+    /**
+     * An operator-facing error must reach stderr and must never reach stdout.
+     *
+     * <p>This used to accept "on stderr <em>or</em> in the log", which passed on the version that sent
+     * every message to both — and with the default console appender the copy went to stdout, the data
+     * channel. An assertion that cannot fail on the code it is meant to guard is worse than none.
+     */
+    private void assertStderrContains(String message) {
+        assertThat(errContent.toString(StandardCharsets.UTF_8))
+                .as("operator error must be written to stderr")
+                .contains(message);
+        assertThat(outContent.toString(StandardCharsets.UTF_8))
+                .as("stdout is the data channel and must stay clean")
+                .doesNotContain(message);
+    }
+
+    /** For failures reported through the logger rather than through {@code printError}. */
+    private void assertLoggedContains(String message) {
+        assertThat(listAppender.list)
+                .as("expected the logger to record: %s", message)
                 .anyMatch(event -> event.getFormattedMessage().contains(message));
-        assertThat(found).withFailMessage("Expected log message containing: %s", message).isTrue();
+        assertThat(outContent.toString(StandardCharsets.UTF_8))
+                .as("stdout is the data channel and must stay clean")
+                .doesNotContain(message);
     }
 }

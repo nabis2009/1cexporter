@@ -200,6 +200,32 @@ public final class MdcContextManager {
         }, executor);
     }
 
+    /**
+     * Executes {@code supplier} synchronously on the current thread under the given MDC snapshot,
+     * restoring the thread's previous MDC afterwards.
+     *
+     * <p>Intended for {@link CompletableFuture} continuations (such as {@code .handle} or
+     * {@code .thenCompose}) that run on foreign threads after asynchronous I/O (#135). When
+     * {@code callerMdc} is {@code null}, any unrelated MDC already on the current thread is cleared
+     * for the duration of the call and restored in {@code finally}.
+     *
+     * @param callerMdc snapshot taken on the originating thread via {@link MDC#getCopyOfContextMap()};
+     *                  may be null
+     * @param supplier  the work to execute
+     * @param <T>       return type
+     * @return the supplier's result
+     */
+    public static <T> T callWithMdc(@Nullable Map<String, String> callerMdc, @NotNull Supplier<T> supplier) {
+        Objects.requireNonNull(supplier, "supplier must not be null");
+        Map<String, String> previousMdc = MDC.getCopyOfContextMap();
+        restoreOrClearMdc(callerMdc);
+        try {
+            return supplier.get();
+        } finally {
+            restoreOrClearMdc(previousMdc);
+        }
+    }
+
     private static void setMdc(Map<String, String> mdcMap) {
         if (mdcMap != null) {
             MDC.setContextMap(mdcMap);

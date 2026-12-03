@@ -5,7 +5,6 @@
   'use strict';
 
   var alertPlaceholder = document.getElementById('alertPlaceholder');
-  var stopTargetKey = null;
   var deleteTargetId = null;
   var storagesList = [];
 
@@ -24,6 +23,7 @@
     RUNNING:    { css: 'badge-success', label: 'Активен' },
     REGISTERED: { css: 'badge-muted',   label: 'Зарегистрирован' },
     DISABLED:   { css: 'badge-muted',   label: 'Выключен' },
+    NO_STORAGE: { css: 'badge-warning', label: 'Нет хранилища' },
     ERROR:      { css: 'badge-error',   label: 'Ошибка' },
     PAUSED:     { css: 'badge-warning', label: 'Пауза' },
     IDLE:       { css: 'badge-muted',   label: 'Ожидание' }
@@ -33,6 +33,109 @@
     folder: 'Папка кластера',
     direct: 'Прямой путь'
   };
+
+  var DIRECT_REFUSAL_MESSAGES = {
+    ALREADY_RUNNING: 'Экспортер уже запущен',
+    LOG_NOT_FOUND: 'Файл журнала регистрации (1Cv8.lgf) не найден по указанному пути',
+    SUPPRESSED: 'Экспортер остановлен вручную — запустите его явно',
+    RETRY_PAUSED: 'Экспортер ждёт паузу повторной попытки — запустите его явно, чтобы повторить сейчас',
+    BINDING_CONFLICT: 'Эта база данных и хранилище уже заняты другим экспортером',
+    EXECUTOR_UNAVAILABLE: 'Исполнитель экспортеров недоступен'
+  };
+
+  /* ── Failures ── */
+
+  var FAILURE_NAMES_SHOWN = 5;
+
+  function formatFailureMeta(since, consecutiveFailures) {
+    var parts = [];
+    if (since) {
+      var date = new Date(since);
+      if (!isNaN(date.getTime())) {
+        parts.push('с ' + date.toLocaleString('ru-RU'));
+      }
+    }
+    if (consecutiveFailures != null) {
+      parts.push('попыток: ' + consecutiveFailures);
+    }
+    return parts.join(' · ');
+  }
+
+  /*
+   * Отказы экспортёров регистрации, сгруппированные по тексту причины. У регистрации папки с
+   * удалённым хранилищем отказывают все базы с одной и той же причиной: три десятка одинаковых строк
+   * скрыли бы, что причина одна, а «первые N и ещё M» — что она одна у всех. Порядок групп — порядок первого
+   * появления: сервер уже упорядочил отказы по имени базы.
+   */
+  function groupFailuresByReason(failures) {
+    var groups = [];
+    var byReason = Object.create(null);
+    failures.forEach(function (failure) {
+      var reason = failure.reason || '';
+      var group = byReason[reason];
+      if (!group) {
+        group = { reason: reason, items: [] };
+        byReason[reason] = group;
+        groups.push(group);
+      }
+      group.items.push(failure);
+    });
+    return groups;
+  }
+
+  function renderFailureItem(exp, failure) {
+    var label = escapeHtml(failure.databaseName || failure.key || '');
+    var meta = formatFailureMeta(failure.since, failure.consecutiveFailures);
+    var metaHtml = meta ? ' <span class="exp-failure__meta">(' + escapeHtml(meta) + ')</span>' : '';
+    // Синхронный отказ запуска регистрации (#97) несёт в key id регистрации — отдельного экспортёра
+    // за ним нет, и /api/exporters/start его не поднимет. Для реального ключа экспортёра кнопка
+    // запускает повтор досрочно, не перезапуская остальные экспортёры регистрации (#111).
+    var retryBtn = (failure.key && failure.key !== exp.id)
+      ? '<button class="btn btn-outline btn-sm btn-start exp-failure__retry" data-key="' + escapeAttr(failure.key) +
+        '" title="Повторить попытку сейчас">' +
+        '  <span class="material-symbols-sharp" style="font-size:16px">play_arrow</span>' +
+        '</button>'
+      : '';
+    return '<div class="exp-failure__item">' +
+      '<span class="exp-failure__base">' + label + metaHtml + '</span>' +
+      retryBtn +
+      '</div>';
+  }
+
+  function renderFailures(exp) {
+    if (exp.status !== 'ERROR') return '';
+    var failures = exp.failures || [];
+
+    // ERROR без отказов — несостоявшийся запуск регистрации (например, каталога папки не было):
+    // экспортёров не завелось, отказывать было нечему, и причины у сервера нет — она в журнале.
+    if (failures.length === 0) {
+      return '<div class="alert alert--error exp-card-alert">' +
+        '  <span class="alert__icon material-symbols-sharp">error</span>' +
+        '  <span class="alert__text">Запуск регистрации не состоялся — причина в журнале сервера</span>' +
+        '</div>';
+    }
+
+    return '<div class="alert alert--error exp-card-alert">' +
+      '  <span class="alert__icon material-symbols-sharp">error</span>' +
+      '  <div class="alert__text">' +
+      groupFailuresByReason(failures).map(function (group) {
+        var shown = group.items.slice(0, FAILURE_NAMES_SHOWN).map(function (item) {
+          return renderFailureItem(exp, item);
+        }).join('');
+        var rest = group.items.slice(FAILURE_NAMES_SHOWN);
+        var moreHtml = rest.length > 0
+          ? '<details class="exp-failure__more"><summary>и ещё ' + rest.length + '</summary>' +
+            rest.map(function (item) { return renderFailureItem(exp, item); }).join('') +
+            '</details>'
+          : '';
+        return '<div class="exp-failure">' +
+          '<div class="exp-failure__bases">' + shown + moreHtml + '</div>' +
+          '<div class="exp-failure__reason font-mono">' + escapeHtml(group.reason) + '</div>' +
+          '</div>';
+      }).join('') +
+      '  </div>' +
+      '</div>';
+  }
 
   function renderCard(exp) {
     var badge = statusBadge[exp.status] || statusBadge.IDLE;
@@ -109,6 +212,7 @@
       '    </div>' +
       '  </div>' +
       '  <div class="exp-card-content">' + detailField + '</div>' +
+      renderFailures(exp) +
       '</div>';
   }
 
@@ -143,16 +247,131 @@
     }
   });
 
+  /* ── Load & poll ── */
+
+  /*
+   * Страница перечитывает список сама. Иначе сразу после сохранения правки она показывала бы
+   * «Активен»: PUT забывает отказ и поднимает новую сессию, которая к моменту ответа ещё не успела
+   * упасть, — и так до ручного обновления, даже если правка не помогла.
+   */
+  var POLL_INTERVAL_MS = 5000;
+  // Одна неудача опроса — не повод для плашки: сеть моргнула. О затяжной сообщает одна строка.
+  var POLL_FAILURES_BEFORE_NOTICE = 3;
+
+  var lastBody = null;
+  var lastData = null;
+  var lastSuccessAt = null;
+  var consecutiveFailures = 0;
+  var loadInFlight = false;
+  var reloadPending = false;
+  var pollTimer = null;
+
   function load() {
-    fetch('/api/exporters')
-      .then(function (r) { return r.json(); })
-      .then(function (data) { renderAll(data); })
+    // Запрос уже идёт — перечитать сразу после него: загрузка после сохранения не должна
+    // потеряться за тиком опроса, который начался раньше неё.
+    if (loadInFlight) {
+      reloadPending = true;
+      return;
+    }
+    loadInFlight = true;
+    // X-Requested-With обязателен: без него сервер отвечает на истёкший сеанс 401 с вызовом Basic,
+    // и браузер поверх страницы открывает собственное окно входа.
+    fetch('/api/exporters', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+      .then(function (r) {
+        // Сервер отвечает, но сеанс не признаёт — это не сбой связи, и ждать трёх неудач незачем:
+        // данные не обновятся, пока не войти заново. Так же поступает дашборд.
+        if (r.status === 401 || r.status === 403) {
+          showPollNotice('expired');
+          return null;
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(function (body) {
+        if (body === null) return;
+        var data = JSON.parse(body);
+        consecutiveFailures = 0;
+        lastSuccessAt = new Date();
+        showPollNotice(null);
+        // Тот же ответ — те же карточки: перерисовка раз в пять секунд сбрасывала бы hover и фокус.
+        if (body !== lastBody) {
+          lastBody = body;
+          lastData = data;
+          renderAll(data);
+        }
+      })
       .catch(function () {
-        document.getElementById('exporterCards').innerHTML =
-          '<div class="alert alert--error"><span class="alert__icon material-symbols-sharp">error</span>' +
-          '<span class="alert__text">Не удалось загрузить данные экспортеров</span></div>';
+        consecutiveFailures++;
+        if (lastData === null) {
+          document.getElementById('exporterCards').innerHTML =
+            '<div class="alert alert--error"><span class="alert__icon material-symbols-sharp">error</span>' +
+            '<span class="alert__text">Не удалось загрузить данные экспортеров</span></div>';
+        } else if (consecutiveFailures >= POLL_FAILURES_BEFORE_NOTICE) {
+          showPollNotice('offline');
+        }
+      })
+      .finally(function () {
+        loadInFlight = false;
+        if (reloadPending) {
+          reloadPending = false;
+          load();
+        }
       });
   }
+
+  /*
+   * Строка над карточками о том, почему данные могли устареть. Карта представлений, как CHANNEL_VIEW
+   * на дашборде: состояние выбирает запись, а не ветвление в каждом месте, где она нужна.
+   */
+  var POLL_NOTICE_VIEW = {
+    offline: {
+      icon: 'sync_problem',
+      text: 'Не удаётся обновить список экспортеров'
+    },
+    expired: {
+      icon: 'lock',
+      text: 'Сеанс завершён: войдите заново, иначе список не будет обновляться'
+    }
+  };
+
+  /** state — ключ POLL_NOTICE_VIEW, или null, когда данные свежие и строки нет. */
+  function showPollNotice(state) {
+    var notice = document.getElementById('exportersPollNotice');
+    if (!notice) return;
+    var view = state ? POLL_NOTICE_VIEW[state] : null;
+    if (!view) {
+      notice.innerHTML = '';
+      return;
+    }
+    var since = lastSuccessAt ? ' — данные на ' + lastSuccessAt.toLocaleTimeString('ru-RU') : '';
+    notice.innerHTML =
+      '<div class="alert alert--warning">' +
+      '  <span class="alert__icon material-symbols-sharp">' + view.icon + '</span>' +
+      '  <span class="alert__text">' + escapeHtml(view.text + since) + '</span>' +
+      '</div>';
+  }
+
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(load, POLL_INTERVAL_MS);
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  // Скрытая вкладка не опрашивает: смотреть не на что, а запрос — это пересчёт снимка статуса.
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      stopPolling();
+    } else {
+      load();
+      startPolling();
+    }
+  });
 
   /* ── Default enabled from global config ── */
 
@@ -180,6 +399,9 @@
         storagesList = data || [];
         populateStorageSelect('exporterStorage', '');
         populateStorageSelect('editStorage', '');
+        // Карточки могли отрисоваться раньше хранилищ — с идентификаторами вместо имён. Опрос их не
+        // исправит: ответ не изменился, и перерисовки не будет.
+        if (lastData !== null) renderAll(lastData);
       })
       .catch(function () { storagesList = []; });
   }
@@ -281,8 +503,11 @@
           resetAddForm();
           if (data.started) {
             showAlert('success', 'Экспортер запущен');
+          } else if (data.reason === 'DISABLED') {
+            showAlert('success', 'Экспортер зарегистрирован (выключен)');
           } else {
-            showAlert('error', data.message || 'Экспортер уже запущен или лог не найден');
+            var reasonMsg = data.reason && DIRECT_REFUSAL_MESSAGES[data.reason];
+            showAlert('error', reasonMsg || data.message || 'Экспортер не запущен');
           }
           load();
         })
@@ -396,35 +621,6 @@
     });
   }
 
-  /* ── Stop exporter ── */
-
-  var btnStop = document.getElementById('btnConfirmStop');
-  if (btnStop) {
-    btnStop.addEventListener('click', function () {
-      if (!stopTargetKey) return;
-      alertPlaceholder.innerHTML = '';
-
-      fetch('/api/exporters/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: stopTargetKey })
-      })
-      .then(handleResponse)
-      .then(function (data) {
-        Dialogs.close('stopExporterDialog');
-        if (data.stopped) {
-          showAlert('success', 'Экспортер остановлен');
-        } else {
-          showAlert('error', data.message || 'Экспортер не найден');
-        }
-        load();
-      })
-      .catch(function (error) {
-        showAlert('error', 'Ошибка остановки: ' + error.message);
-      });
-    });
-  }
-
   function handleResponse(response) {
     if (response.ok) return response.json();
     return response.json().then(function (err) {
@@ -452,6 +648,7 @@
   }
 
   load();
+  if (!document.hidden) startPolling();
 
   /* ── Public API (for button handlers) ── */
 
@@ -470,6 +667,10 @@
       .then(function (data) {
         if (data.started) {
           showAlert('success', 'Экспортер запущен');
+        } else if (data.retryBroughtForward) {
+          // Цикл жив и ждал паузу повторной попытки — нового не заводится, но повтор ускорен.
+          // Не «работает»: экспортёр в отказе, пока не дошёл до работы (GLOSSARY.md).
+          showAlert('success', 'Экспортер ждал паузу повторной попытки — попытка запущена досрочно');
         } else {
           showAlert('error', data.message || 'Экспортер не запущен');
         }
@@ -478,11 +679,6 @@
       .catch(function (error) {
         showAlert('error', 'Ошибка запуска: ' + error.message);
       });
-    },
-    confirmStop: function (key, name) {
-      stopTargetKey = key;
-      document.getElementById('stopExporterName').textContent = name;
-      Dialogs.open('stopExporterDialog');
     },
     confirmDelete: function (id, name) {
       deleteTargetId = id;

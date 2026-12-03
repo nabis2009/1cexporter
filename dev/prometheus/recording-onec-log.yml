@@ -13,13 +13,18 @@ groups:
 
       # Rate of change of the on-disk spill backlog, in bytes/sec. Positive
       # values for >15 min feed OnecLogSpillBacklogGrowing.
+      # Since 2.9 this fans out per exporter, not per destination: the underlying gauge is tagged
+      # destination+exporter+qualifier because every exporter owns its own spill directory and cap.
       - record: onec_log:spill_backlog_growth_bps
         expr: deriv(onec_log_spill_pending_bytes[5m])
 
       # Rough latency proxy: queued events divided by effective drain rate.
       # Useful as a dashboard panel; not used by alerts.
+      # queue_size carries only `exporter`, events_exported carries destination+exporter, so a
+      # bare `/` never matched and the rule silently produced nothing. The drain rate is summed
+      # per exporter (one exporter may feed several destinations). Pinned by tests/recording_test.yml.
       - record: onec_log:queue_latency_seconds
         expr: |
           onec_log_queue_size
           /
-          (rate(onec_log_events_exported_total[1m]) + 1)
+          (sum by (job, instance, exporter) (rate(onec_log_events_exported_total[1m])) + 1)

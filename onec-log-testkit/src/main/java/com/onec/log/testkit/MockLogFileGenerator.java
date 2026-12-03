@@ -11,6 +11,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -105,19 +106,21 @@ public class MockLogFileGenerator {
      * @return This generator.
      */
     public MockLogFileGenerator addStandardEvent(StandardEvent event) {
+        // Real 1C .lgp writes scalar tokens (date, status, transaction hex pair, severity)
+        // unquoted, and quotes only free-text fields (comment, data presentation).
         BracketsNodeBuilder builder = BracketsNodeBuilder.root()
-            .add(event.date().format(DATE_FORMATTER)) // 0: Date
-            .add(event.transactionStatus()) // 1: Status
+            .addUnquoted(event.date().format(DATE_FORMATTER)) // 0: Date
+            .addUnquoted(event.transactionStatus()) // 1: Status
             .addNode(b -> b // 2: Transaction Data
-                .add(toTransactionDateHex(event.date())) // DateHex
-                .add("0") // NumberHex (simplified)
+                .addUnquoted(toTransactionDateHex(event.date())) // DateHex
+                .add(0) // NumberHex (simplified)
             )
             .add(event.userRefId()) // 3: User
             .add(event.computerRefId()) // 4: Computer
             .add(event.appRefId()) // 5: App
             .add(0) // 6: Connection
             .add(event.eventRefId()) // 7: Event
-            .add(event.severity()) // 8: Severity
+            .addUnquoted(event.severity()) // 8: Severity
             .add(event.comment()) // 9: Comment
             .add(0) // 10: Metadata
             .addNode(b -> {}) // 11: Data
@@ -233,7 +236,7 @@ public class MockLogFileGenerator {
      */
     public static void appendPartialLgpEvent(Path path) throws IOException {
         Files.writeString(path,
-                ",\n{\"20240115104500\",\"N\",{\"244A134761A80\",\"0\"},1,1,1,0,1,\"I\",\"partial",
+                ",\n{20240115104500,N,{244A134761A80,0},1,1,1,0,1,I,\"partial",
                 StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
     }
 
@@ -277,6 +280,6 @@ public class MockLogFileGenerator {
     public static String toTransactionDateHex(LocalDateTime dateTime) {
         Objects.requireNonNull(dateTime, "dateTime must not be null");
         long secondsFrom1CEpoch = Duration.between(EPOCH_1C, dateTime).getSeconds();
-        return Long.toHexString(secondsFrom1CEpoch * TRANSACTION_TIME_MULTIPLIER).toUpperCase();
+        return Long.toHexString(secondsFrom1CEpoch * TRANSACTION_TIME_MULTIPLIER).toUpperCase(Locale.ROOT);
     }
 }

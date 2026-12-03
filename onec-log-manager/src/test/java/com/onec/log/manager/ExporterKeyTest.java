@@ -124,4 +124,19 @@ class ExporterKeyTest {
         // null storageId hashes as path|"" — distinct from a path that also differs
         assertNotEquals(nullId, new ExporterKey("/srv/1c/other", null).storageQualifier());
     }
+
+    @Test
+    void covers_CompositeScope_CoversOnlyItself() {
+        assertTrue(ExporterKey.covers("/srv/1c/buh|s1", "/srv/1c/buh|s1"));
+        assertFalse(ExporterKey.covers("/srv/1c/buh|s1", "/srv/1c/buh|s2"));
+        assertFalse(ExporterKey.covers("/srv/1c/buh|s1", "/srv/1c/buh"));
+    }
+
+    @Test
+    void covers_PathScope_CoversThePathAndEveryCompositeKeyOfIt() {
+        assertTrue(ExporterKey.covers("/srv/1c/buh", "/srv/1c/buh"));
+        assertTrue(ExporterKey.covers("/srv/1c/buh", "/srv/1c/buh|s1"));
+        // Путь-префикс — не тот же путь: иначе «Стоп» по /srv/1c/buh гасил бы и /srv/1c/buh-archive.
+        assertFalse(ExporterKey.covers("/srv/1c/buh", "/srv/1c/buh-archive|s1"));
+    }
 }

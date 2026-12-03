@@ -179,4 +179,26 @@ class ExporterAutoStarterTest {
         ExporterRegistrationDto updated = registryService.findById(saved.getId()).orElseThrow();
         assertEquals("NO_STORAGE", updated.getStatus());
     }
+
+    @Test
+    void run_withFailedFolderRegistration_recordsLaunchFailure() {
+        var launchFailureStore = new RegistrationLaunchFailureStore();
+        var starter = new ExporterAutoStarter(
+                registryService, Optional.of(exportersManager), launchFailureStore);
+        ExporterRegistrationDto saved = registryService.save(ExporterRegistrationDto.builder()
+                .type("folder")
+                .folder("/mnt/unmounted")
+                .storageIds(List.of("storage-1"))
+                .build());
+        when(exportersManager.addClstFolder(any(ClstFolder.class), anyList(), anyString()))
+                .thenThrow(new com.onec.log.core.exception.ConfigurationException(
+                        "Cluster folder does not exist: /mnt/unmounted"));
+
+        starter.run(null);
+
+        var failure = launchFailureStore.findById(saved.getId()).orElseThrow();
+        assertEquals("/mnt/unmounted", failure.target());
+        assertEquals("ConfigurationException: Cluster folder does not exist: /mnt/unmounted",
+                failure.maskedReason());
+    }
 }

@@ -53,10 +53,10 @@ import static org.mockito.Mockito.withSettings;
  *
  * <p>The trickiest case here is a write that settles <em>after</em> the deadline. The exporter has
  * already walked away, but {@code FallbackEventLogWriter.writeEventLogDataAsync} registered an
- * {@code exceptionally} stage that still runs and still accounts the batch. Counting the batch at
- * the deadline as well would rebuild, one layer up, the double-accounting this sprint removed from
- * the storages — so the exporter reports {@code ABANDONED} and stays out of it. A test with a
- * never-completing future cannot see this: the second increment only exists once the future settles.
+ * {@code exceptionally} stage that still runs. The exporter accounts the abandoned batch once, when
+ * it lets go of it, and the decorator counts nothing (ADR-0012) — counting at both ends would rebuild,
+ * one layer up, the double-accounting removed from the storages. A test with a never-completing
+ * future cannot see this: the second increment only exists once the future settles.
  *
  * @see EventLogExporterShutdownSpillTest the graceful-phase guard, which must stay green
  */
@@ -211,24 +211,30 @@ class EventLogExporterForcedShutdownTest {
     }
 
     /**
-     * The blocker case: the write settles <em>after</em> the deadline and the decorator accounts it.
-     * The exporter must not have accounted the same batch at the deadline.
+     * The blocker case: the write settles <em>after</em> the deadline. The exporter accounts the
+     * abandoned batch when it lets go of it — as lost here, because the writer persists no cursor and
+     * nothing will re-read it — and the late failure in the decorator must not count it again.
      *
-     * <p>The late failure is non-retriable, so the decorator takes its terminal branch and counts the
-     * loss without touching the spill disk — which keeps the assertion about ownership, not about
-     * spill mechanics.
+     * <p>The late failure is an {@link Error}, the one failure the decorator does not spill, so it takes
+     * its terminal branch without touching the spill disk — which keeps the assertion about ownership,
+     * not about spill mechanics. By then the exporter no longer waits for the write, so the Error does
+     * not fail the session (ADR-0013): it only settles a batch already abandoned.
      */
     @Test
     @Timeout(60)
-    @DisplayName("A write failing after the deadline is counted once, by the spill decorator")
+    @DisplayName("A write failing after the deadline is counted once, when the exporter abandons it")
     void lateFailureAfterDeadlineCountedOnce() throws Exception {
         int totalItems = 5;
         when(settings.getPortion()).thenReturn(totalItems * 2);
 
+        AtomicInteger settled = new AtomicInteger();
         EventLogWriter latePrimary = mock(EventLogWriter.class);
         when(latePrimary.writeEventLogDataAsync(any())).thenAnswer(_ ->
                 CompletableFuture.supplyAsync(
-                        () -> { throw new IllegalStateException("non-retriable, settled late"); },
+                        () -> {
+                            settled.incrementAndGet();
+                            throw new Error("unspillable, settled late");
+                        },
                         CompletableFuture.delayedExecutor(2, SECONDS)));
 
         Path spillDir = tempDir.resolve("spill-late-failure");
@@ -248,24 +254,20 @@ class EventLogExporterForcedShutdownTest {
             token.set(true);
             thread.join(20_000);
 
-            // Batches still in flight are left to the decorator; only the queue remainder (which the
-            // decorator never saw) may be accounted by the exporter here.
-            long accountedByExporter = counterTotal("onec.log.events.lost");
-            assertTrue(accountedByExporter < totalItems,
-                    "in-flight batches must be left to the decorator, but the exporter accounted "
-                            + accountedByExporter + " of " + totalItems);
+            // The abandoned batches and the queue remainder are accounted by the time the exporter stops.
+            assertEquals((long) totalItems, counterTotal("onec.log.events.lost"),
+                    "the exporter accounts what it lets go of, when it lets go of it");
 
-            // Once the write settles, the decorator accounts the rest — and nothing twice.
-            await().atMost(30, SECONDS).until(() ->
-                    counterTotal("onec.log.events.lost") >= totalItems);
+            // Once the write settles, the decorator counts nothing on top.
+            await().atMost(30, SECONDS).until(() -> settled.get() > 0);
             Thread.sleep(1000); // let a second increment land, so the assertion below can catch it
             assertEquals((long) totalItems, counterTotal("onec.log.events.lost"),
-                    "each event must be counted exactly once across both owners");
+                    "each event must be counted exactly once");
         }
     }
 
     /**
-     * The same handover, but the late failure is retriable: the decorator spills the batch, so nothing
+     * The same handover, but the late failure is an exception: the decorator spills the batch, so nothing
      * is lost at all. The watermark must not have advanced past the abandoned batch either — its fate
      * was unknown when the exporter let go of it.
      *
@@ -278,7 +280,7 @@ class EventLogExporterForcedShutdownTest {
      */
     @Test
     @Timeout(60)
-    @DisplayName("A retriable write settling after the deadline is spilled, not lost")
+    @DisplayName("A failed write settling after the deadline is spilled, not lost")
     void lateSpillAfterDeadlineKeepsLostZero() throws Exception {
         int totalItems = 5;
         when(settings.getPortion()).thenReturn(totalItems * 2);
@@ -288,7 +290,7 @@ class EventLogExporterForcedShutdownTest {
                 withSettings().extraInterfaces(EventLogPositionWriter.class));
         when(latePrimary.writeEventLogDataAsync(any())).thenAnswer(_ ->
                 CompletableFuture.supplyAsync(
-                        () -> { throw new StorageException("retriable, settled late"); },
+                        () -> { throw new StorageException("spillable, settled late"); },
                         CompletableFuture.delayedExecutor(2, SECONDS)));
         when(((EventLogPositionWriter) latePrimary).saveEventLogPositionAsync(any()))
                 .thenAnswer(inv -> {
@@ -317,13 +319,16 @@ class EventLogExporterForcedShutdownTest {
                     "the cursor must not advance past a batch whose fate is unknown: " + savedIds);
 
             // No Awaitility: close() itself waits for the abandoned write, so by the time it returns
-            // the batch has either reached the disk or been counted lost.
+            // the batch has either reached the disk or failed for good — and counts nowhere: it was
+            // accounted when abandoned.
             fallback.close();
 
             assertEquals(totalItems, totalSpilledItems(spillWriter),
                     "close() must hold the buffer open until the abandoned write settles");
             assertEquals(0L, counterTotal("onec.log.events.lost"),
                     "the decorator spilled every abandoned batch — nothing is lost");
+            assertEquals((long) totalItems, counterTotal("onec.log.events.discarded"),
+                    "the cursor stayed before every abandoned event, so all of them are re-read");
             exporter.close();
         }
     }

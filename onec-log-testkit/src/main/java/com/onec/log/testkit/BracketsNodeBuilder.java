@@ -36,6 +36,17 @@ public final class BracketsNodeBuilder {
     }
 
     /**
+     * Adds a raw unquoted token (date, status code, hex value, severity, etc.) to the current node.
+     * Matches real 1C {@code .lgp} encoding for non-string scalar fields.
+     * @param value The unquoted token value, or {@code null} for an empty slot.
+     * @return This builder.
+     */
+    public BracketsNodeBuilder addUnquoted(String value) {
+        children.add(value == null ? "" : value);
+        return this;
+    }
+
+    /**
      * Adds a generic object value (number, boolean, etc.) to the current node.
      * The value's toString() will be used without quotes. Null values are converted to empty string.
      * @param value The value.

@@ -103,10 +103,19 @@ graph LR
 Класс `EventLogExporter` управляет жизненным циклом процесса:
 
 * Инициализирует чтение с сохраненной позиции.
-* Читает события в главном потоке.
+* Читает события в главном потоке. `Error` из чтения — в том числе конвертера при разрешении ссылок
+  (ADR-0016) — выходит из `start()` как есть, после обычного закрытия конвейера, и менеджер записывает
+  отказ сессии; событие, на котором он случился, остаётся перед курсором. Так же, но обёрнутым в
+  `EventLogExporterException`, выходит исключение из чтения, в том числе сбой разрешения ссылок —
+  `ReferenceResolutionException` (ADR-0017). Отмена посреди разрешения ссылок события не даёт: читатель
+  возвращает `null`, событие перечитает следующая сессия (#148).
 * Помещает события в блокирующую очередь (`ArrayBlockingQueue`).
 * Управляет пулом потоков-писателей (`WriterTask`).
 * Обрабатывает корректное завершение (Graceful Shutdown).
+* Отказывает сессией, если запись сломалась: поток-писатель вышел из цикла не по остановке — на `Error`
+  или сбое мимо слоя повторов. Чтение останавливается, конвейер закрывается обычным путём, `start()`
+  бросает `EventLogExporterException`, и менеджер повторяет попытку после паузы (ADR-0013). Без этого
+  сессия жила бы без писателей, держа слот `max-concurrent-exporters`.
 
 ### 3. Writer (Писатель)
 
@@ -139,6 +148,12 @@ graph LR
 * Поддерживает кластерную конфигурацию с несколькими узлами.
 * Поддерживает Basic Auth и API Key аутентификацию.
 * Настраиваемая ротация индексов (по часам, дням).
+* **Монотонный курсор (2.9).** Документ курсора пишется с `version_type=external` и `version` = id
+  позиции, поэтому кластер сам отвергает (409) запись, которая откатила бы курсор назад. Это нужно
+  потому, что `CursorWatermarkPersister` бросает попытку по `saveTimeout`, **не отменяя** уже
+  отправленный запрос: медленный `save(30)` может примениться после `save(40)`. Отвергнутая запись —
+  не ошибка (в хранилище уже более новая позиция), future завершается успешно. Локальный guard,
+  как в `LogstashCursorStorage`, здесь бы не помог — переупорядочивание происходит внутри бэкенда.
 
 #### OpenSearchStorage
 
@@ -147,6 +162,7 @@ graph LR
 * Поддерживает Basic Auth и API Key аутентификацию.
 * Настраиваемая ротация индексов (по часам, дням, месяцам).
 * Опциональное отключение проверки SSL-сертификатов.
+* **Монотонный курсор (2.9)** — как в ElasticSearchStorage выше (`version_type=external`).
 
 #### LogstashStorage
 
@@ -159,6 +175,14 @@ graph LR
   TCP input в Logstash её не предоставляет (в отличие от прежнего HTTP input).
 * CircuitBreaker + exponential backoff retry.
 * Файловый курсор (`LogstashCursorStorage`) для crash recovery.
+* **Окно тихой потери при half-open TCP.** Успешная запись здесь — не доставка: `write` + `flush`
+  завершаются, как только байты попали в буфер сокета ядра. Если удалённая сторона закрыла
+  соединение незаметно для локальной, первая запись после закрытия обычно всё равно проходит, а
+  `RST` приходит только на следующей — батч считается `WRITTEN`, курсор уходит вперёд, переотправки
+  не будет. Закрыть окно на этом уровне нельзя: у TCP input нет подтверждения. `socketTimeout`
+  не помогает (ограничивает блокирующие **чтения**, а storage из сокета не читает), `SO_KEEPALIVE`
+  включён, но дефолтная пауза ОС — порядка двух часов. Кому такое неприемлемо — нужен бэкенд
+  с подтверждением.
 
 #### LokiStorage
 
@@ -202,7 +226,8 @@ graph LR
 #### FallbackEventLogWriter (Disk Spill Buffer)
 
 * Decorator над `EventLogWriter`, обеспечивающий graceful degradation.
-* При `RetryExhaustedException`, `CircuitBreakerOpenException`, `StorageException` или `RejectedExecutionException` перенаправляет батч в `DiskSpillWriter`.
+* При любом `Exception`, с которым хранилище не приняло запись, перенаправляет батч в `DiskSpillWriter`; `Error` не спиллится (ADR-0007): на нём отказывает сессия, а батч перечитывает следующая (ADR-0013).
+* Потерь не считает: батч, который не взяли ни хранилище, ни буфер, отдаёт экспортёру терминальным отказом записи, и учитывает его экспортёр (ADR-0012).
 * `DiskSpillWriter`: WAL-like буфер, один JSON Lines файл на батч, атомарная запись (temp file + `fsync` + rename).
 * `SpillReplayService`: фоновый сервис, переотправляющий сохранённые данные при восстановлении storage.
 * Настраиваемый максимальный размер буфера и интервал replay.
@@ -215,15 +240,15 @@ graph LR
 Исход каждого батча различается как `WriteOutcome { WRITTEN, SPILLED, LOST, ABANDONED }`:
 
 * **`WRITTEN`** — подтверждён хранилищем → watermark продвигается.
-* **`SPILLED`** — батч на нереплицированном spill-диске, ещё не в хранилище → seq **не подтверждается**; `SpillWatermarkCoordinator` держит курсор, пока `SpillReplayService` не проиграет файл (тогда `onReplayed` → подтверждение → продвижение). Это даёт **RPO=0**: durable-курсор никогда не опережает данные, подтверждённые хранилищем.
-* **`LOST`** — терминальная потеря (spill упал/переполнен либо CB OPEN без spill) → seq **подтверждается** (данных нет, иначе курсор замёрз бы навсегда; потеря видна в метрике `lost`). Eviction непроигранного spill-файла обрабатывается так же (`reconcileEvicted`).
-* **`ABANDONED`** — запись не уложилась в бюджет forced-shutdown, а writer обёрнут в spill-декоратор → экспортёр исход **не учитывает** и seq **не подтверждает**: судьба батча решится в `exceptionally`-стадии декоратора, которую тот дожидается в своём `close()` (дренаж, см. выше). Курсор останавливается перед батчем, события перечитываются на рестарте.
+* **`SPILLED`** — батч на нереплицированном spill-диске, ещё не в хранилище → seq **не подтверждается**; `SpillWatermarkCoordinator` держит курсор, пока `SpillReplayService` не проиграет файл (тогда `onReplayed` → подтверждение → продвижение) или не отправит безнадёжный батч в карантин (`onQuarantined`: курсор отпускается, файл остаётся на диске до `ttl-hours` — ADR-0008). Регистрация двухфазная (с 2.9): путь заявляет `DiskSpillWriter` через `SpillCommitListener` **до** появления файла в каталоге, sequence привязывает экспортёр в `finishBatch`. Поэтому replay, обогнавший привязку, подтверждает seq сразу и потерю не учитывает; эвикция ещё не привязанного файла учитывается отложенно — в момент привязки. Это даёт **RPO=0** для бэкендов, которые подтверждают запись: durable-курсор никогда не опережает данные, принятые хранилищем. **Оговорка для Logstash:** у TCP input подтверждения нет вовсе, поэтому там курсор трейлит «байты отданы ядру», а не «бэкенд принял» — см. раздел `LogstashStorage` выше.
+* **`LOST`** — батч, который не взяли ни хранилище, ни спилл (spill упал/переполнен либо CB OPEN без spill) → seq **подтверждается** вместе с событиями батча как потерянными (данных нет, иначе курсор замёрз бы навсегда). В метрику `lost` они идут, когда курсор уходит за батч — открытый персистер принимает водяной знак на нём или дальше; до чего курсор к концу сессии не дошёл, то `discarded` с `reason="cursor_held"`: следующая сессия это перечитает (с 2.9, ADR-0012). Eviction непроигранного spill-файла обрабатывается так же (`reconcileEvicted`).
+* **`ABANDONED`** — запись не уложилась в бюджет forced-shutdown (или ожидание прервано), либо бросила мимо слоя повторов (`Error`, сбой вне повторов) и сессия на этом кончается (ADR-0013) → seq **не подтверждается**, со spill-декоратором и без: судьба батча неизвестна, курсор останавливается перед ним, события перечитываются на рестарте. Экспортёр учитывает батч один раз, в момент броска, — `discarded` с `reason="in_flight"`, без сохраняемого курсора `lost`; чем кончится запись потом (декоратор дожидается её в своём `close()`, см. дренаж выше), не учитывается.
 
 Следствие (blast radius): один spilled-батч замораживает курсор для всех последующих до replay — корректно для RPO=0, но при рестарте до replay перечитываются и успешные «хвостовые» батчи (дубли гасятся `deterministicIds`/qualifier-`_id` для OS/ES, at-least-once для CH/HTTP). Для `File` spill отключён (общий диск — единая точка отказа). Подробности — `docs/design/spill-rpo.md`.
 
 #### Изоляция экспортёров (`storageQualifier`)
 
-Несколько экспортёров (в т.ч. несколько ИБ с совпадающим `databaseName`) могут писать в одно хранилище без коллизий курсора/данных. `ExporterKey` вычисляет стабильный `storageQualifier = sha256(path | storageId)[:16]`, который пробрасывается во все бэкенды (cursorId/`_id` для OS/ES, колонка `StorageQualifier` для ClickHouse, labels/attrs/stream-fields для Loki/Alloy/VictoriaLogs, имя файла для File, опционально index для Logstash) и в имя cursor-файла. Детали по ClickHouse и ограничения апгрейда — выше в разделе ClickHouseStorage; операционные процедуры — `docs/CONFIGURATION.md` и `docs/RUNBOOKS.md`.
+Несколько экспортёров (в т.ч. несколько ИБ с совпадающим `databaseName`) могут писать в одно хранилище без коллизий курсора/данных. `ExporterKey` вычисляет стабильный `storageQualifier = sha256(path | storageId)[:16]`, который пробрасывается во все бэкенды (cursorId/`_id` для OS/ES, колонка `StorageQualifier` для ClickHouse, labels/attrs/stream-fields для Loki/Alloy/VictoriaLogs, имя файла для File, опционально index для Logstash), в имя cursor-файла и — **с 2.9** — в каталог spill-буфера (`<base>/<destination>/<db>-<qualifier>`, см. `docs/design/spill-rpo.md`). Изоляцию буфера даёт только трёхаргументный `StorageFactory.createStorage`; вызовы без квалификатора делят один каталог `<db>-_none`. С 2.9 квалификатор доезжает и до метрик: `ExportContext.storageQualifier()` → `ExportMetrics`, где per-exporter метры ключуются `(destination, exporter, qualifier)`, поэтому однофамильцы не делят серии и снятие одного не уносит метры соседа. Наборы тегов при этом не изменились — их читают правила `dev/prometheus/` и пиннит `ExportMetricsPrometheusContractTest`; там, где тег-сет однофамильцев не различает (`{exporter}` у `queue.blocked`/`export.batch.size`/queue-gauge), серия общая и снимается только с уходом последнего владельца. Детали по ClickHouse и ограничения апгрейда — выше в разделе ClickHouseStorage; операционные процедуры — `docs/CONFIGURATION.md` и `docs/RUNBOOKS.md`.
 
 ### 4. Metrics (Метрики)
 
@@ -233,30 +258,37 @@ graph LR
 * `onec.log.export.duration` — таймер длительности экспорта пакета.
 * `onec.log.events.read` — счётчик прочитанных и конвертированных событий с тегом `source`.
 * `onec.log.read.duration` — таймер длительности чтения.
-* `onec.log.events.lost` — счётчик безвозвратно потерянных событий. Инкрементируют только `EventLogExporter` и `FallbackEventLogWriter`: хранилища исход не учитывают (их исключение обычно retriable → батч уходит в spill). Инвариант закреплён тестом `LostAccountingOwnershipTest`.
-* `onec.log.events.discarded` — счётчик событий, отброшенных до назначения dispatch-номера, теги `destination`/`exporter`/`reason` (`shutdown`, `queue_full_on_cancel`). При живом курсоре они перечитываются после рестарта, поэтому отделены от `lost`.
+* `onec.log.events.lost` — счётчик безвозвратно потерянных событий: растёт, когда курсор уходит за батч, который не взяли ни хранилище, ни spill (ADR-0012). Инкрементирует только `EventLogExporter`: ни хранилища (при включённом spill любое их исключение уводит батч в буфер — ADR-0007), ни spill-декоратор исход не учитывают. Инвариант закреплён тестом `LostAccountingOwnershipTest`.
+* `onec.log.events.discarded` — счётчик недоставленных событий, за которые курсор к концу сессии не ушёл, теги `destination`/`exporter`/`reason` (`shutdown`, `queue_full_on_cancel`, `in_flight`, `cursor_held`). При живом курсоре они перечитываются после рестарта, поэтому отделены от `lost`.
+* `onec.log.events.rejected` — счётчик отклонённых записей: событий, которые бэкенд принял в составе запроса, но сохранить не стал (OTLP `partial_success`), тег `destination`. Отделён от `lost` не потому, что потери нет, а потому, что владелец учёта другой: хранилище видит, что часть записей не сохранена, но не может их назвать, поэтому батч не проваливается. Читать вместе с `events.lost`.
+* `onec.log.events.bulk.unattributed` — счётчик событий в bulk-ответе, объявившем ошибки без атрибуции по документам, тег `destination`. Батч в этом случае уходит в spill/replay; счёт ведётся по первому ответу, иначе ретраи давали бы кратный учёт.
+* `onec.log.events.index.fallback` — счётчик событий, отправленных в `<index>-unknown` из-за нечитаемой отметки времени, тег `destination`. Деградация маршрутизации, не потеря. Отброшенные `null`-элементы сюда не попадают — они только логируются, чтобы безвозвратный drop не прятался в метрике с именем «fallback».
 * `onec.log.delivery.lag` / `onec.log.ingest.lag` — таймеры лага доставки (событие→запись) и чтения (событие→чтение), тег `destination`.
 * `onec.log.parser.errors` — счётчик ошибок парсинга `.lgp`/`.lgf`, теги `file`/`reason`.
 * `onec.log.queue.size` / `onec.log.queue.capacity` / `onec.log.queue.blocked` — наполнение и backpressure внутренней очереди, тег `exporter`.
 * `onec.log.query.executed` — счётчик выполненных запросов.
 * `onec.log.query.duration` — таймер длительности запросов.
 * `onec.log.query.errors` — счётчик ошибок запросов.
-* `onec.log.cursor.failures` — счётчик ошибок сохранения курсора.
+* `onec.log.cursor.failures` — счётчик неудачных **попыток** сохранения курсора (каждый ретрай считается отдельно; отвергнутая по монотонности запись ES/OpenSearch — нет, это не сбой; гибель персистера — `Error` сохранения, прерывание его потока — тоже нет: она роняет сессию, ADR-0015, #138). Серия пре-сеедится, поэтому `0` и «метрики нет» различимы.
 * `onec.log.events.spilled` — счётчик событий, сохранённых на диск.
 * `onec.log.events.spill.replayed` — счётчик событий, переотправленных с диска.
-* `onec.log.events.spill.dropped` — счётчик потерянных событий при переполнении буфера.
+* `onec.log.events.spill.dropped` — счётчик событий, которые буфер не принял при переполнении; в `onec.log.events.lost` они попадают, когда курсор уходит за их батч (ADR-0012).
 * `onec.log.events.spilled.exported` — счётчик событий, подтверждённых хранилищем после replay.
-* `onec.log.spill.pending.files` / `onec.log.spill.pending.bytes` — gauge наполнения spill-буфера.
+* `onec.log.spill.pending.files` / `onec.log.spill.pending.bytes` — gauge наполнения spill-буфера одного экспортёра; теги `destination`, `exporter`, `qualifier` (см. инвариант о join'ах в `docs/CONFIGURATION.md`). Серия снимается при остановке или самозавершении экспортёра по паре `(exporter, qualifier)` — до 2.9 висела до перезапуска процесса с замороженным значением.
 * `onec.log.spill.buffer.full` / `onec.log.spill.evicted.files` / `onec.log.spill.replay.duration` — отказы записи, эвикция и длительность replay.
+* `onec.log.spill.replay.failures` / `onec.log.events.spill.quarantined` — неудачные replay файлов буфера (засчитанные к карантину и нет) и события батчей, чей переезд в карантин отпустил курсор; теги `destination`, `exporter`, `qualifier`, серии регистрируются вместе с буфером (ADR-0008).
+* `onec.log.spill.quarantine.files` / `onec.log.spill.quarantine.bytes` — gauge файлов и байтов в карантине буфера; в бюджет `max-size-mb` не входят.
+* `onec.log.spill.oldest.held.age` — gauge возраста самого старого батча, держащего курсор; `0`, если такого нет. На нём стоит алерт `OnecLogSpillReplayFailure`.
+* `onec.log.cursor.pending.batches` — gauge подтверждённых батчей, ждущих более раннего неподтверждённого; растёт, пока батч в спилле держит курсор, и ограничен карантином.
 * `onec.log.export.batch.size` — distribution summary фактических размеров батчей, тег `exporter`.
 * `onec.log.metrics.tracked.exporters` — gauge числа отслеживаемых имён экспортёров (контроль кардинальности).
-* `onec.log.circuit.breaker.*` — gauge состояния и счётчики переходов CircuitBreaker.
+* `onec.log.circuit.breaker.*` — gauge состояния, счётчики вызовов по исходу (`success`/`failure`/`rejected`), неудач и переходов CircuitBreaker. Метры circuit breaker хранилища ведёт сессия экспортёра под тегами `destination`, `exporter`, `qualifier` (плюс `name`): хранилище строит circuit breaker без реестра, а `EventLogExporter` привязывает его к метрам экспортёра в `ExportMetrics` (ADR-0011). Между сессиями gauge — `NaN`, счётчики живут до остановки экспортёра. У circuit breaker сервисов запросов только тег `name`.
 
 Кроме `ExportMetrics` инструментированы и другие модули:
 
-* **Парсер** (`MicrometerParserMetrics` в starter, SPI `ParserMetrics`): `onec.log.parser.events.parsed` / `.skipped`, `onec.log.parser.parse.duration`, `onec.log.parser.errors`, `onec.log.parser.cache.*` (hit rate / size / evictions кэша `.lgf`), `onec.log.reader.lock.wait`.
-* **Конвертер** (`MicrometerConverterMetrics`, SPI `ConverterMetrics`): `onec.log.converter.duration`, `onec.log.converter.reference.timeout`, `onec.log.converter.failures`.
-* **Менеджер** (`ManagerMetrics`): `onec.log.manager.exporters.started` / `.stopped` / `.errors` / `.active`, `onec.log.manager.config.reloads`.
+* **Парсер** (`MicrometerParserMetrics` в starter, SPI `ParserMetrics`): `onec.log.parser.events.parsed` / `.skipped`, `onec.log.parser.parse.duration`, `onec.log.parser.errors`, `onec.log.parser.data.dropped` (символы, отброшенные из-за превышения `maxPendingDataSize` — потеря данных, в `.lgp` или в `.lgf`), `onec.log.parser.references.missing` (ссылки, которых нет в `.lgf`: событие записано с пустым значением, #152, алерт `OnecLogParserReferencesMissing`), `onec.log.parser.cache.*` (hit rate / size / evictions кэша `.lgf`), `onec.log.reader.lock.wait`, `onec.log.reader.rotation.forced` (принудительная ротация `.lgp`, алерт `OnecLogReaderRotationForced`).
+* **Конвертер** (`MicrometerConverterMetrics`, SPI `ConverterMetrics`): `onec.log.converter.duration`, `onec.log.converter.reference.timeout`, `onec.log.converter.failures` и `onec.log.converter.poison.skipped` (события, которые конвертер пропустил, — потеря данных; алерты `OnecLogConverterFailures` и `OnecLogConverterPoisonSkipped`). На `Error` и сбое разрешения ссылок конвертер событие не пропускает: сессия отказывает, событие перечитывается (ADR-0016, ADR-0017).
+* **Менеджер** (`ManagerMetrics`): `onec.log.manager.exporters.started` / `.stopped` / `.errors` / `.active` / `.failing` (число экспортёров в отказе, без тегов), `onec.log.manager.watchers.read.failed` (наблюдатели кластера со сбоем чтения `1CV8Clst.lst`, алерт `OnecLogClusterReadFailed`), `onec.log.manager.config.reloads`, а также `onec.log.exporter.admission.waiting` (число путей ИБ, ждущих слота допуска `max-concurrent-exporters`; имя вне префикса `onec.log.manager.*`, #104).
 * **Сервер** (`RateLimitFilter`): `onec.log.ratelimit.rejected`, `onec.log.ratelimit.cache.size`;
   (`LoginAttemptService`): `onec.log.auth.failures`, `onec.log.auth.lockouts`.
 
@@ -281,7 +313,7 @@ propagation не используется). При no-op `ObservationRegistry` �
 | **onec-log-parser** | Логика разбора файлов форматов 1С. Реализует интерфейс `EventLogReader`. Содержит `LgpReader`, `LgfReader`, `BracketsParser`. |
 | **onec-log-converter** | Конвертация AST (`BracketsNode`) в доменные объекты (`EventLogItem`). |
 | **onec-log-exporter** | Основная бизнес-логика экспорта. Содержит `EventLogExporter`, реализации `EventLogWriter` для ClickHouse, Elasticsearch, OpenSearch, Logstash, Loki, Alloy, VictoriaLogs и File, disk spill buffer (`FallbackEventLogWriter`), `ConnectionManager`, абстрактные базы `AbstractHttpStorage`/`AbstractBulkStorage`, а также `ExportMetrics`. |
-| **onec-log-manager** | Логика управления директориями кластера (`ClstWatcher`) и конфигурацией (`ExportersManager`). |
+| **onec-log-manager** | Логика управления директориями кластера (`ClstWatcher`) и конфигурацией (`ExportersManager`). Одно наблюдение за папками на процесс (`FolderWatchHub`): каталоги кластеров и папки журналов баз идут через один `WatchService` (ADR-0019). |
 | **onec-log-cli** | Консольное приложение для разового экспорта. Использует `picocli`. Поддерживает вывод в stdout (JSON/CSV/LOG) и экспорт в 7 сетевых хранилищ (ClickHouse, Elasticsearch, OpenSearch, Logstash, Loki, Alloy, VictoriaLogs). Хранилище `File` в CLI не поддерживается — его роль выполняет вывод в stdout с перенаправлением. Конфигурация через CLI-аргументы, переменные окружения (`ONEC_LOG_*`) и файл `onec-log-cli.json`. |
 | **onec-log-server** | Веб-сервер (Spring MVC), предоставляющий API и UI для управления. UI: Thymeleaf + Layout Dialect, Adaptive Multi-Density CSS дизайн-система (density toggle + theme toggle). |
 | **onec-log-spring-boot-starter** | Автоконфигурация Spring Boot. Связывает все компоненты воедино через `application.properties`. |

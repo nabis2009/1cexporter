@@ -39,12 +39,17 @@ import org.opensearch.client.opensearch.core.search.TotalHitsRelation;
 import org.opensearch.client.transport.OpenSearchTransport;
 
 import java.io.IOException;
+import java.net.ConnectException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static com.onec.log.exporter.circuitbreaker.CircuitBreakerTestSupport.tripOpen;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -462,9 +467,7 @@ class OpenSearchEventLogQueryServiceTest {
 
     @Test
     void searchEvents_whenCircuitBreakerOpen_shouldThrowStorageUnavailableException() {
-        for (int i = 0; i < 5; i++) {
-            circuitBreaker.recordFailure();
-        }
+        tripOpen(circuitBreaker);
         assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
 
         EventLogSearchCriteria criteria = EventLogSearchCriteria.defaults();
@@ -478,9 +481,7 @@ class OpenSearchEventLogQueryServiceTest {
 
     @Test
     void countEvents_whenCircuitBreakerOpen_shouldThrowStorageUnavailableException() {
-        for (int i = 0; i < 5; i++) {
-            circuitBreaker.recordFailure();
-        }
+        tripOpen(circuitBreaker);
         assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
 
         EventLogSearchCriteria criteria = EventLogSearchCriteria.defaults();
@@ -816,7 +817,7 @@ class OpenSearchEventLogQueryServiceTest {
                 .waitDurationInOpenState(Duration.ofSeconds(60))
                 .permittedCallsInHalfOpen(1)
                 .build();
-        openCb.recordFailure();
+        tripOpen(openCb);
 
         try (var serviceWithMetrics = new OpenSearchEventLogQueryService(
                 settings, openCb, metrics, mockClient, mockTransport)) {
@@ -846,6 +847,36 @@ class OpenSearchEventLogQueryServiceTest {
         queryService.close();
 
         verify(mockTransport, times(1)).close();
+    }
+
+    @Test
+    void connectionError_resetsClientOffClientIoThread() throws Exception {
+        CompletableFuture<SearchResponse<ObjectNode>> inFlight = new CompletableFuture<>();
+        when(mockClient.search(any(SearchRequest.class), eq(ObjectNode.class))).thenReturn(inFlight);
+
+        AtomicReference<Thread> closeThread = new AtomicReference<>();
+        CountDownLatch closed = new CountDownLatch(1);
+        doAnswer(_ -> {
+            closeThread.set(Thread.currentThread());
+            closed.countDown();
+            return null;
+        }).when(mockTransport).close();
+
+        CompletableFuture<EventLogSearchResult> queryFuture =
+                queryService.searchEvents(EventLogSearchCriteria.defaults());
+
+        AtomicReference<Thread> ioThread = new AtomicReference<>();
+        Thread simulatedIo = Thread.ofPlatform().name("fake-os-io").start(() -> {
+            ioThread.set(Thread.currentThread());
+            inFlight.completeExceptionally(new ConnectException("Connection refused"));
+        });
+        simulatedIo.join(5_000);
+
+        assertThrows(CompletionException.class, queryFuture::join);
+        assertTrue(closed.await(5, TimeUnit.SECONDS), "клиент должен быть сброшен при сетевой ошибке");
+        assertNotNull(closeThread.get());
+        assertNotSame(ioThread.get(), closeThread.get(),
+                "закрытие клиента не должно идти на его же I/O-потоке (#128)");
     }
 
     @Test
@@ -965,6 +996,126 @@ class OpenSearchEventLogQueryServiceTest {
         source.put("addPort", 1560);
         source.put("session", 999L);
         return source;
+    }
+
+    // --- Outcome of a query (#125) ---
+
+    /** Запрос, путь которого проверяется: у поиска и подсчёта исход записывается каждый в своей цепочке. */
+    private enum QueryKind {
+        SEARCH("Search"), COUNT("Count");
+
+        /** Начало сообщения о неудаче запроса. */
+        final String label;
+
+        QueryKind(String label) {
+            this.label = label;
+        }
+    }
+
+    /**
+     * Исход запроса записывается один раз. Прежде удача записывалась до разбора ответа, и неудачный разбор
+     * добавлял к ней ещё и неудачу.
+     */
+    @ParameterizedTest
+    @EnumSource(QueryKind.class)
+    void query_whenResponseCannotBeRead_recordsOneFailure(QueryKind query) throws IOException {
+        var registry = new SimpleMeterRegistry();
+        var breaker = CircuitBreaker.builder("os-query-outcome").meterRegistry(registry).build();
+        stubUnreadableResponse(query);
+
+        try (var service = new OpenSearchEventLogQueryService(
+                settings, breaker, null, mockClient, mockTransport)) {
+            var future = run(query, service);
+            assertThrows(CompletionException.class, future::join);
+
+            // До закрытия: закрытый сервис снимает метры своего circuit breaker.
+            assertEquals(0.0, callsWithOutcome(registry, "success"), "ответ не разобран — удачи нет");
+            assertEquals(1.0, callsWithOutcome(registry, "failure"));
+        }
+    }
+
+    /**
+     * Синхронное исключение клиента кончает пробный вызов. Прежде разрешение, взятое до запроса, ничем не
+     * возвращалось, и circuit breaker запросов — один на процесс — оставался в HALF_OPEN до рестарта.
+     */
+    @ParameterizedTest
+    @EnumSource(QueryKind.class)
+    void query_whenClientThrowsSynchronously_endsTheTrialCall(QueryKind query) throws Exception {
+        var breaker = CircuitBreaker.builder("os-query-trial")
+                .failureThreshold(1)
+                .waitDurationInOpenState(Duration.ofMillis(50))
+                .permittedCallsInHalfOpen(1)
+                .build();
+        tripOpen(breaker);
+        Thread.sleep(100); // NOSONAR - testing time-based transition
+        stubClientThrows(query, new IllegalStateException("client broke"));
+
+        try (var service = new OpenSearchEventLogQueryService(
+                settings, breaker, null, mockClient, mockTransport)) {
+            var future = run(query, service);
+            assertThrows(CompletionException.class, future::join);
+        }
+
+        assertEquals(CircuitBreaker.State.OPEN, breaker.getState(), "проба кончилась учтённой неудачей");
+    }
+
+    /** Клиент OpenSearch не запускает запрос и бросает проверяемый IOException — это неудача запроса, как прежде. */
+    @ParameterizedTest
+    @EnumSource(QueryKind.class)
+    void query_whenClientRefusesToStart_failsAsStorageException(QueryKind query) throws IOException {
+        var registry = new SimpleMeterRegistry();
+        var breaker = CircuitBreaker.builder("os-query-refused").meterRegistry(registry).build();
+        var refusal = new IOException("connection reset");
+        stubClientThrows(query, refusal);
+
+        try (var service = new OpenSearchEventLogQueryService(
+                settings, breaker, null, mockClient, mockTransport)) {
+            var future = run(query, service);
+            var ex = assertThrows(CompletionException.class, future::join);
+            var failure = assertInstanceOf(OpenSearchStorageException.class, ex.getCause());
+            assertEquals(query.label + " query failed", failure.getMessage());
+            assertSame(refusal, failure.getCause());
+            assertEquals(1.0, callsWithOutcome(registry, "failure"));
+        }
+    }
+
+    /** Ответ приходит, но разобрать его нельзя. */
+    @SuppressWarnings("unchecked")
+    private void stubUnreadableResponse(QueryKind query) throws IOException {
+        var unreadable = new IllegalStateException("unreadable response");
+        switch (query) {
+            case SEARCH -> {
+                SearchResponse<ObjectNode> response = mock(SearchResponse.class);
+                when(response.hits()).thenThrow(unreadable);
+                when(mockClient.search(any(SearchRequest.class), eq(ObjectNode.class)))
+                        .thenReturn(CompletableFuture.completedFuture(response));
+            }
+            case COUNT -> {
+                CountResponse response = mock(CountResponse.class);
+                when(response.count()).thenThrow(unreadable);
+                when(mockClient.count(any(CountRequest.class)))
+                        .thenReturn(CompletableFuture.completedFuture(response));
+            }
+        }
+    }
+
+    /** Клиент бросает, не вернув стадии. */
+    private void stubClientThrows(QueryKind query, Exception thrown) throws IOException {
+        switch (query) {
+            case SEARCH -> when(mockClient.search(any(SearchRequest.class), eq(ObjectNode.class))).thenThrow(thrown);
+            case COUNT -> when(mockClient.count(any(CountRequest.class))).thenThrow(thrown);
+        }
+    }
+
+    private static CompletableFuture<?> run(QueryKind query, OpenSearchEventLogQueryService service) {
+        return switch (query) {
+            case SEARCH -> service.searchEvents(EventLogSearchCriteria.defaults());
+            case COUNT -> service.countEvents(EventLogSearchCriteria.defaults());
+        };
+    }
+
+    private static double callsWithOutcome(SimpleMeterRegistry registry, String outcome) {
+        return registry.get("onec.log.circuit.breaker.calls").tag("outcome", outcome).counter().count();
     }
 
     private SearchResponse<ObjectNode> buildSearchResponse(List<ObjectNode> sources, long totalCount) {

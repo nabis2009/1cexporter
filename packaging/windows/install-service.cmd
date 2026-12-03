@@ -29,8 +29,9 @@ if errorlevel 1 (
 :: Server port (default: 8080). Uncomment to change:
 :: "%NSSM%" set 1CExporter AppEnvironmentExtra SERVER_PORT=8080
 
-:: SIMD-оптимизация парсера (~30% быстрее). Требует Java 25+. Раскомментируйте для включения:
-:: "%NSSM%" set 1CExporter AppEnvironmentExtra "JAVA_TOOL_OPTIONS=--add-modules jdk.incubator.vector"
+:: SIMD-оптимизация парсера (Vector API, ~30% быстрее) уже включена в jpackage-лаунчере.
+:: Если задаёте вручную через JAVA_TOOL_OPTIONS на Java 25+, обязательна форма с '=':
+:: "%NSSM%" set 1CExporter AppEnvironmentExtra "JAVA_TOOL_OPTIONS=--add-modules=jdk.incubator.vector"
 
 :: Configure log rotation
 set "LOG_DIR=C:\ProgramData\1cexporter\logs"

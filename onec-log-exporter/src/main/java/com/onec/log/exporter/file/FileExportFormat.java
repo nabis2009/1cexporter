@@ -1,5 +1,7 @@
 package com.onec.log.exporter.file;
 
+import java.util.Locale;
+
 /**
  * Supported file export formats.
  */
@@ -24,7 +26,7 @@ public enum FileExportFormat {
             throw new IllegalArgumentException("File export format name must not be null or empty");
         }
         try {
-            return FileExportFormat.valueOf(name.toUpperCase());
+            return FileExportFormat.valueOf(name.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unknown file export format: " + name, e);
         }

@@ -74,12 +74,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, rate(onec_log_converter_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "onec_log_converter_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.99\"}",
           "legendFormat": "p99 {{file}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.50, rate(onec_log_converter_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "onec_log_converter_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.5\"}",
           "legendFormat": "p50 {{file}}"
         }
       ],
@@ -128,6 +128,7 @@
       "id": 3,
       "title": "Conversion Failures (rate)",
       "type": "timeseries",
+      "description": "Events the converter skipped: the cursor moved past them, so they are lost before reaching the exporter and never counted in events lost. failures — the event could not be converted; poison_skipped — reference resolution kept timing out on it. OnecLogConverterFailures and OnecLogConverterPoisonSkipped fire on any increase.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -142,7 +143,12 @@
         {
           "refId": "A",
           "expr": "rate(onec_log_converter_failures_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "{{file}}"
+          "legendFormat": "failures {{file}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(onec_log_converter_poison_skipped_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "poison_skipped {{file}}"
         }
       ],
       "fieldConfig": {
@@ -169,11 +175,11 @@
     },
     {
       "id": 4,
-      "title": "Batch Size (histogram)",
+      "title": "Batch Size (p50 / p99)",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
-        "w": 8,
+        "w": 6,
         "x": 0,
         "y": 10
       },
@@ -184,12 +190,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, rate(onec_log_export_batch_size_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "onec_log_export_batch_size{job=~\"$job\", instance=~\"$instance\", quantile=\"0.99\"}",
           "legendFormat": "p99 {{exporter}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.50, rate(onec_log_export_batch_size_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "onec_log_export_batch_size{job=~\"$job\", instance=~\"$instance\", quantile=\"0.5\"}",
           "legendFormat": "p50 {{exporter}}"
         }
       ],
@@ -209,8 +215,8 @@
       "type": "timeseries",
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 8,
+        "w": 6,
+        "x": 6,
         "y": 10
       },
       "datasource": {
@@ -238,10 +244,11 @@
       "id": 6,
       "title": "Events Lost (rate)",
       "type": "timeseries",
+      "description": "Undelivered events the cursor moved past; never re-read (ADR-0012). OnecLogEventsLost fires on any increase.",
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 16,
+        "w": 6,
+        "x": 12,
         "y": 10
       },
       "datasource": {
@@ -265,6 +272,42 @@
           "color": {
             "mode": "fixed",
             "fixedColor": "red"
+          }
+        }
+      }
+    },
+    {
+      "id": 115,
+      "title": "Events Rejected (rate)",
+      "type": "timeseries",
+      "description": "Records the OTLP collector accepted in a request and then explicitly rejected (partial_success): a loss that bypasses events lost. Per backend, no exporter label. OnecLogEventsRejected fires on any increase.",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 10
+      },
+      "datasource": {
+        "uid": "ds-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(onec_log_events_rejected_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "{{destination}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "dark-red"
           }
         }
       }
@@ -329,7 +372,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, rate(onec_log_reader_lock_wait_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "onec_log_reader_lock_wait_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.99\"}",
           "legendFormat": "p99 {{file}}"
         }
       ],
@@ -520,7 +563,7 @@
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 6,
+        "w": 5,
         "x": 0,
         "y": 45
       },
@@ -550,13 +593,52 @@
       }
     },
     {
+      "id": 111,
+      "title": "Exporters Failing",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 5,
+        "y": 45
+      },
+      "datasource": {
+        "uid": "ds-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "onec_log_manager_exporters_failing{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "steps": [
+              {
+                "value": 0,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": 14,
       "title": "Exporters Started",
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 6,
+        "w": 5,
+        "x": 10,
         "y": 45
       },
       "datasource": {
@@ -582,8 +664,8 @@
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 12,
+        "w": 5,
+        "x": 15,
         "y": 45
       },
       "datasource": {
@@ -609,8 +691,8 @@
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 18,
+        "w": 4,
+        "x": 20,
         "y": 45
       },
       "datasource": {
@@ -713,12 +795,12 @@
         {
           "refId": "A",
           "expr": "onec_log_spill_pending_files{job=~\"$job\", instance=~\"$instance\"}",
-          "legendFormat": "files {{destination}}"
+          "legendFormat": "files {{destination}} / {{exporter}}"
         },
         {
           "refId": "B",
           "expr": "onec_log_spill_pending_bytes{job=~\"$job\", instance=~\"$instance\"}",
-          "legendFormat": "bytes {{destination}}"
+          "legendFormat": "bytes {{destination}} / {{exporter}}"
         }
       ],
       "fieldConfig": {
@@ -732,6 +814,163 @@
       }
     },
     {
+      "id": 112,
+      "title": "Circuit Breaker",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 58
+      },
+      "collapsed": false
+    },
+    {
+      "id": 113,
+      "title": "Circuit Breaker State",
+      "type": "state-timeline",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 59
+      },
+      "datasource": {
+        "uid": "ds-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "onec_log_circuit_breaker_state{job=~\"$job\", instance=~\"$instance\", exporter!=\"\"}",
+          "legendFormat": "{{destination}} / {{exporter}} ({{qualifier}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "CLOSED",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "OPEN",
+                  "color": "red",
+                  "index": 1
+                },
+                "2": {
+                  "text": "HALF_OPEN",
+                  "color": "orange",
+                  "index": 2
+                }
+              }
+            },
+            {
+              "type": "special",
+              "options": {
+                "match": "nan",
+                "result": {
+                  "text": "no session",
+                  "color": "transparent",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "fixed"
+          }
+        }
+      },
+      "options": {
+        "showValue": "never",
+        "mergeValues": true
+      }
+    },
+    {
+      "id": 114,
+      "title": "Circuit Breaker Calls (rate)",
+      "type": "timeseries",
+      "description": "Storage calls per exporter by outcome: success, failure (counts toward opening the breaker), rejected (not let through to the storage). OnecLogCircuitBreakerRejecting fires on rejected calls.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 59
+      },
+      "datasource": {
+        "uid": "ds-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(onec_log_circuit_breaker_calls_total{job=~\"$job\", instance=~\"$instance\", exporter!=\"\"}[5m])",
+          "legendFormat": "{{outcome}} {{destination}} / {{exporter}} ({{qualifier}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^success .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^failure .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^rejected .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": 106,
       "title": "Regression Observability",
       "type": "row",
@@ -739,7 +978,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 58
+        "y": 67
       },
       "collapsed": false
     },
@@ -751,7 +990,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 59
+        "y": 68
       },
       "datasource": {
         "uid": "ds-prometheus",
@@ -783,7 +1022,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 59
+        "y": 68
       },
       "datasource": {
         "uid": "ds-prometheus",
@@ -793,17 +1032,17 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by(destination, le)(rate(onec_log_spill_replay_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[5m])))",
+          "expr": "onec_log_spill_replay_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.5\"}",
           "legendFormat": "p50 {{destination}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by(destination, le)(rate(onec_log_spill_replay_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[5m])))",
+          "expr": "onec_log_spill_replay_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.95\"}",
           "legendFormat": "p95 {{destination}}"
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by(destination, le)(rate(onec_log_spill_replay_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\"}[5m])))",
+          "expr": "onec_log_spill_replay_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"0.99\"}",
           "legendFormat": "p99 {{destination}}"
         }
       ],
@@ -825,7 +1064,7 @@
         "h": 6,
         "w": 6,
         "x": 0,
-        "y": 67
+        "y": 76
       },
       "datasource": {
         "uid": "ds-prometheus",
@@ -878,7 +1117,7 @@
         "h": 6,
         "w": 18,
         "x": 6,
-        "y": 67
+        "y": 76
       },
       "datasource": {
         "uid": "ds-prometheus",

@@ -16,7 +16,12 @@ package com.onec.log.exporter.circuitbreaker;
 public interface CircuitBreakerAware {
 
     /**
-     * Returns the current state of the storage backend's circuit breaker.
+     * Returns the state of the storage backend's circuit breaker as a call made now would find it
+     * ({@link CircuitBreaker#getProbeState()}): OPEN whose wait has elapsed reads as HALF_OPEN.
+     *
+     * <p>Not the raw {@link CircuitBreaker#getState()}: the breaker leaves OPEN only on a call, and
+     * the spill replay decides whether to call by this state. With the raw state an idle exporter —
+     * no fresh writes to make that call — never replayed its buffer again (issue #112).
      *
      * @return the circuit breaker state, never null
      */

@@ -419,4 +419,23 @@ class StorageServiceTest {
                 () -> storageService.delete(storageId));
         assertTrue(ex.getMessage().contains("1 exporter(s) are bound to it"));
     }
+
+    @Test
+    void save_publishesStorageSavedEventAfterPersisting() {
+        var published = new java.util.ArrayList<Object>();
+        OnecLogProperties props = new OnecLogProperties();
+        props.getServer().setStoragesFile(tempDir.resolve("storages-events.json").toString());
+        var serviceWithPublisher = new StorageService(
+                props, new StorageConnectionTester(10), exporterRegistryService, published::add);
+
+        StorageDto saved = serviceWithPublisher.save(StorageDto.builder()
+                .id("s-evt")
+                .type("clickhouse")
+                .name("EventCH")
+                .url("jdbc:clickhouse://localhost:8123/default")
+                .build());
+
+        assertEquals(1, published.size());
+        assertEquals(new StorageSavedEvent(saved.getId()), published.getFirst());
+    }
 }

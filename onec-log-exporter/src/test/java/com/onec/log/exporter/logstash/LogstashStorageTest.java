@@ -16,18 +16,21 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.helpers.NOPLogger;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -159,6 +162,25 @@ class LogstashStorageTest {
         assertEquals(CircuitBreaker.State.CLOSED, storage.getCircuitBreakerState());
     }
 
+    /**
+     * A cursor flush that fails reaches the persister as a failed save, not as a cursor on disk: the
+     * flush used to log and return, and the save completed normally (#138). Pointing the cursor at a
+     * directory makes the write fail deterministically.
+     */
+    @Test
+    void saveEventLogPositionFailsWhenTheCursorFlushFails() throws IOException {
+        Path unwritable = tempDir.resolve("cursor-as-directory");
+        Files.createDirectory(unwritable);
+        storage = new LogstashStorage(settings,
+                new LogstashCursorStorage(unwritable, NOPLogger.NOP_LOGGER, null, 1, 1L, 3600),
+                null, metrics, createMockConnection(new ByteArrayOutputStream()));
+        EventLogPosition pos = new EventLogPosition("test.lgp", 100L, 10L, 1L);
+
+        var thrown = assertThrows(ExecutionException.class,
+                () -> storage.saveEventLogPositionAsync(pos).get(5, TimeUnit.SECONDS));
+        assertInstanceOf(LogstashStorageException.class, thrown.getCause());
+    }
+
     @Test
     void shouldReturnCursorStorage() {
         storage = createTestStorage();
@@ -245,8 +267,8 @@ class LogstashStorageTest {
     @Test
     @DisplayName("Retry exhaustion fails the batch without accounting it as lost")
     void retryExhaustionDoesNotRecordLostItems() {
-        // The storage must never own the outcome: the exception it throws is retriable, so
-        // FallbackEventLogWriter spills the batch and the replay delivers it. Counting here
+        // The storage must never own the outcome: whatever it throws, FallbackEventLogWriter
+        // spills the batch and the replay delivers it. Counting here
         // would produce a false events.lost in exactly the RPO-safe configuration.
         settings.setMaximumRetries(0); // no reconnect/backoff — fail on the first attempt
         storage = createTestStorageWithOutputStream(new FailingOutputStream());

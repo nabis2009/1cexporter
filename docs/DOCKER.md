@@ -42,17 +42,19 @@ docker compose up -d
 | Тег | Источник | Назначение |
 |---|---|---|
 | `latest` | ветка `main` | Последний стабильный релиз |
-| `<version>` | git-тег, напр. `2.6.0` | Конкретная версия — используйте в production |
-| `beta`, `develop` | ветка `develop` | Предрелизные сборки |
+| `<version>` | git-тег, напр. `2.8.0` | Конкретная версия — используйте в production |
+| `beta`, `develop` | ветка `develop` | Предрелизные сборки (включая `2.9.0-beta.*`) |
 
 Архитектура — только `linux/amd64`. На arm64-хостах (Apple Silicon) требуется явное указание
 платформы: `--platform linux/amd64` для `docker run` и `platform: linux/amd64` в compose
 (в `compose.hub.yaml` уже прописано).
 
-> **Публикация в Docker Hub выполняется вручную.** CI (`build-push-app-image`) пушит образ
-> только в Harbor; зеркалирование в `nabi911/onec-log-server` — отдельный ручной шаг.
-> Поэтому свежий релиз может появиться на Docker Hub не сразу после выпуска версии.
-> Автоматизация — задача **DEV75**.
+> **Публикация в Docker Hub автоматическая.** CI (`build-push-app-image`) пушит и подписывает
+> образ в Harbor, после чего внешняя репликация Harbor автоматически зеркалирует его в
+> `nabi911/onec-log-server` вместе с cosign-подписями (`sha256-<digest>.sig`) в течение 2–3 минут
+> после релизного коммита (подробнее — [RUNBOOKS.md, «Репликация образа Harbor → Docker Hub»](RUNBOOKS.md#репликация-образа-harbor--docker-hub)).
+> В списке тегов на Hub также видны служебные staging-теги `ci-<job id>` (из фазы до подписи)
+> и артефакты подписей `sha256-*.sig` — их для запуска использовать не нужно.
 
 ### Запуск
 
@@ -77,7 +79,12 @@ docker run -d --name 1cexporter \
   -e ONEC_LOG_SERVER_CONFIG_FILE=/config/config.json \
   -e ONEC_LOG_SERVER_EXPORTERS_FILE=/config/exporters.json \
   -e ONEC_LOG_SPILL_DIRECTORY=/config/spill \
-  nabi911/onec-log-server:2.6.0
+  -e ONEC_LOG_LOGSTASH_CURSOR_FILE_PATH=/config/cursors/logstash \
+  -e ONEC_LOG_LOKI_CURSOR_FILE_PATH=/config/cursors/loki \
+  -e ONEC_LOG_ALLOY_CURSOR_FILE_PATH=/config/cursors/alloy \
+  -e ONEC_LOG_VICTORIALOGS_CURSOR_FILE_PATH=/config/cursors/victorialogs \
+  -e ONEC_LOG_FILE_CURSOR_FILE_PATH=/config/cursors/file \
+  nabi911/onec-log-server:2.8.0
 ```
 
 > **Конфигурация без тома эфемерна.** `users.json`, `storages.json`, `exporters.json`,
@@ -96,9 +103,10 @@ docker run -d --name 1cexporter \
 > ```
 > (имя временного файла случайное — ищите по маске `users*.tmp`)
 > Обход — ровно тот, что показан выше: том на `/config` плюс переопределение `ONEC_LOG_*_FILE`.
-> Начиная с **2.6.0** (и в `latest`) это исправлено: `/app` и `/config` принадлежат
+> Начиная с **2.8.0** на Docker Hub (и в `latest`; в исходниках исправлено с 2.6.0, теги
+> `2.6.x`/`2.7.0` на Hub не публиковались) это исправлено: `/app` и `/config` принадлежат
 > пользователю `app`, контейнер стартует и без тома. Монтировать том всё равно нужно —
-> иначе конфигурация эфемерна (см. предупреждение выше).
+> иначе конфигурация, spill-буфер и файловые курсоры эфемерны.
 
 ### Отличия от образа из корневого `Dockerfile`
 
@@ -107,16 +115,17 @@ docker run -d --name 1cexporter \
 
 | | Корневой `Dockerfile` | Образ с Docker Hub |
 |---|---|---|
-| Тюнинг JVM | `JAVA_HEAP_OPTS`, `JAVA_OPTS`, `JAVA_EXTRA_OPTS` | Только `JAVA_TOOL_OPTIONS` — ENTRYPOINT в exec-форме, шелла нет |
+| Тюнинг JVM | `JAVA_HEAP_OPTS`, `JAVA_OPTS`, `JAVA_EXTRA_OPTS` | Только `JAVA_TOOL_OPTIONS` — ENTRYPOINT в exec-форме, шелла нет (на Java 25+ для `--add-modules` обязательна форма с `=`) |
+| JVM-флаги по умолчанию | `JAVA_HEAP_OPTS` (`-Xms256m -Xmx512m`) + `JAVA_OPTS` (`--add-modules=jdk.incubator.vector`, `-XX:+ExitOnOutOfMemoryError`, лимиты metaspace/direct/code cache, heap dump) | Только `--add-modules=jdk.incubator.vector` в `ENTRYPOINT` (чтобы пользовательский `JAVA_TOOL_OPTIONS` его не затирал; лимиты памяти и `ExitOnOutOfMemoryError` при необходимости задаются через `JAVA_TOOL_OPTIONS`) |
 | `HEALTHCHECK` в образе | Есть (через `curl`) | Нет; `curl` и `wget` не установлены |
 | Проверка здоровья | Готова из коробки | Задаётся в compose (в `compose.hub.yaml` — через `bash` и `/dev/tcp`, т.к. `/bin/sh` это `dash`) |
-| Каталоги `/app/logs`, `/app/spill` | Создаются | Отсутствуют |
+| Каталоги `/app/logs`, `/app/spill` | Создаются | Отсутствуют (создаётся `/config`) |
 | Пользователь | `onec` (uid 1001) | `app` (uid 1001) |
 
 Пример тюнинга памяти для Hub-образа:
 
 ```bash
-docker run -e JAVA_TOOL_OPTIONS="-Xms256m -Xmx512m" ... nabi911/onec-log-server:2.6.0
+docker run -e JAVA_TOOL_OPTIONS="-Xms256m -Xmx512m -XX:+ExitOnOutOfMemoryError" ... nabi911/onec-log-server:2.8.0
 ```
 
 ## Build args
@@ -145,6 +154,7 @@ docker build --build-arg MAVEN_REPO_URL=https://repo.example.com -t 1cexporter .
 | `ONEC_LOG_CLICKHOUSE_ENABLED` | Включить экспорт в ClickHouse | `true` |
 | `ONEC_LOG_CLICKHOUSE_URL` | JDBC URL ClickHouse | `jdbc:clickhouse://clickhouse:8123/logs` |
 | `ONEC_LOG_SPILL_DIRECTORY` | Каталог disk spill-буфера (по умолчанию — системный temp; для prod задавайте персистентный том) | `/app/spill` |
+| `ONEC_LOG_{LOGSTASH,LOKI,ALLOY,VICTORIALOGS,FILE}_CURSOR_FILE_PATH` | Каталоги файлов курсора для файловых бэкендов (по умолчанию — системный `/tmp`; для prod задавайте персистентный том) | `/config/cursors/loki` |
 | `ONEC_LOG_SECURITY_USERS_FILE` | Путь к файлу пользователей (по умолчанию `/app/users.json`) | `/config/users.json` |
 | `ONEC_LOG_SERVER_STORAGES_FILE` | Путь к `storages.json` (по умолчанию рабочий каталог `/app`) | `/config/storages.json` |
 | `ONEC_LOG_SERVER_CONFIG_FILE` | Путь к `config.json` | `/config/config.json` |
@@ -159,8 +169,10 @@ docker build --build-arg MAVEN_REPO_URL=https://repo.example.com -t 1cexporter .
 
 > **Относится только к образу из корневого `Dockerfile`.** Там ENTRYPOINT запускается через
 > `sh -c`, поэтому переменные разворачиваются шеллом. В образе с Docker Hub ENTRYPOINT задан
-> в exec-форме (`["java","-jar","app.jar"]`), шелла нет, и `JAVA_HEAP_OPTS` / `JAVA_OPTS` /
-> `JAVA_EXTRA_OPTS` **игнорируются** — используйте `JAVA_TOOL_OPTIONS`, которую читает сама JVM.
+> в exec-форме (`["java","--add-modules=jdk.incubator.vector","-jar","app.jar"]`), шелла нет, и
+> `JAVA_HEAP_OPTS` / `JAVA_OPTS` / `JAVA_EXTRA_OPTS` **игнорируются** — используйте
+> `JAVA_TOOL_OPTIONS`, которую читает сама JVM (при передаче `--add-modules` через
+> `JAVA_TOOL_OPTIONS` на Java 25+ обязательна форма с `=`, иначе JVM не стартует).
 > См. [Готовый образ из Docker Hub](#готовый-образ-из-docker-hub).
 
 ### Переменные JVM
@@ -177,7 +189,7 @@ docker build --build-arg MAVEN_REPO_URL=https://repo.example.com -t 1cexporter .
 
 | Флаг | Описание |
 |---|---|
-| `--add-modules jdk.incubator.vector` | Включение incubator Vector API (SIMD-ускорение парсинга) |
+| `--add-modules=jdk.incubator.vector` | Включение incubator Vector API (SIMD-ускорение парсинга) |
 | `-XX:MaxMetaspaceSize=192m` | Ограничение metaspace (защита от утечки classloader-ов) |
 | `-XX:MaxDirectMemorySize=128m` | Ограничение direct memory (NIO-буферы HTTP-клиентов) |
 | `-XX:ReservedCodeCacheSize=128m` | Размер code cache для JIT-компилятора |
@@ -215,16 +227,27 @@ docker run --memory 1.2g 1cexporter
 
 | Путь в контейнере | Назначение | Режим | Используется по умолчанию |
 |---|---|---|---|
-| `/app/logs` | Heap dumps, GC-логи (`-XX:HeapDumpPath=/app/logs/`) | `rw` | да (каталог создаётся в образе) |
+| `/app/logs` | Heap dumps, GC-логи (`-XX:HeapDumpPath=/app/logs/`) | `rw` | да (каталог создаётся в корневом образе) |
 | `/app/spill` | Disk spill buffer (см. ниже) | `rw` | **только если задан** `ONEC_LOG_SPILL_DIRECTORY=/app/spill` |
 | `/logs` | Журналы регистрации 1С (`.lgp`, `.lgf`) | `ro` | нет — конвенция; реальные пути задаются в конфигурации экспортёра |
 | `/config` | JSON-файлы сервера (`storages.json`, `config.json`, `exporters.json`) и `users.json` | `rw` | нет — по умолчанию пишутся в рабочий каталог `/app`; чтобы вынести их сюда, переопределите пути (см. ниже) |
+| `/config/cursors` | Файлы курсоров Logstash, Loki, Alloy, VictoriaLogs и File | `rw` | **только если заданы** `ONEC_LOG_<TYPE>_CURSOR_FILE_PATH` (иначе пишутся в `/tmp`, см. ниже) |
 
 > **Важно про spill.** Дисковый spill-буфер включён по умолчанию (`onec.log.spill.enabled=true`).
 > Если `ONEC_LOG_SPILL_DIRECTORY` **не задан**, буфер пишется в системный temp-каталог
 > (`java.io.tmpdir`, обычно `/tmp`). Это означает потерю данных при рестарте контейнера
 > (и тем более при `tmpfs: /tmp`). Для production **обязательно** задавайте
 > `ONEC_LOG_SPILL_DIRECTORY` на персистентный том.
+
+> **Важно про файловые курсоры.** ClickHouse, Elasticsearch и OpenSearch хранят курсор
+> в самом хранилище, а **Logstash, Loki, Alloy, VictoriaLogs и File** — на локальной ФС.
+> Если `ONEC_LOG_{LOGSTASH,LOKI,ALLOY,VICTORIALOGS,FILE}_CURSOR_FILE_PATH` не заданы,
+> курсоры пишутся в `/tmp` (`java.io.tmpdir`) и пропадают при `docker compose down`,
+> смене тега или `tmpfs: /tmp` — после перезапуска экспортёр читает журнал с начала
+> и отправляет уже выгруженное повторно (healthcheck курсоров при этом остаётся `UP`).
+> Задавайте отдельные подкаталоги на томе (`/config/cursors/<type>`). При переносе
+> существующих курсоров из `/tmp` учитывайте смену имени файла: `/tmp/<type>-cursor-<name>.json`
+> переносится в `/config/cursors/<type>/<name>-cursor.json`.
 
 > **Важно про конфиги.** По умолчанию `storages.json`, `config.json`, `exporters.json`
 > и `users.json` создаются/перезаписываются в рабочем каталоге `/app`. Чтобы вынести их
@@ -251,6 +274,12 @@ services:
       ONEC_LOG_CLICKHOUSE_URL: jdbc:clickhouse://clickhouse:8123/default
       # Персистентный spill-буфер (иначе пишется в /tmp и теряется при рестарте)
       ONEC_LOG_SPILL_DIRECTORY: /app/spill
+      # Персистентные курсоры файловых бэкендов (иначе пишутся в /tmp)
+      ONEC_LOG_LOGSTASH_CURSOR_FILE_PATH: /config/cursors/logstash
+      ONEC_LOG_LOKI_CURSOR_FILE_PATH: /config/cursors/loki
+      ONEC_LOG_ALLOY_CURSOR_FILE_PATH: /config/cursors/alloy
+      ONEC_LOG_VICTORIALOGS_CURSOR_FILE_PATH: /config/cursors/victorialogs
+      ONEC_LOG_FILE_CURSOR_FILE_PATH: /config/cursors/file
       # Вынести JSON-конфиги и пользователей на том /config (rw)
       ONEC_LOG_SERVER_STORAGES_FILE: /config/storages.json
       ONEC_LOG_SERVER_CONFIG_FILE: /config/config.json
@@ -266,15 +295,28 @@ services:
 
 ## Healthcheck
 
-В основном `Dockerfile` уже объявлен `HEALTHCHECK`, который вызывает
-`curl --fail http://localhost:8080/actuator/health` с интервалом 30 сек
-после 40-секундного `start-period`. Его можно переопределить на уровне compose:
+Способ проверки зависит от того, какой образ используется:
 
-```bash
-curl -sf http://localhost:8080/actuator/health
+### Для образа с Docker Hub (`nabi911/onec-log-server`)
+
+В Hub-образе **нет `curl` и `wget`** (и встроенного `HEALTHCHECK` в образе тоже нет),
+а `/bin/sh` — это `dash`, который не поддерживает `/dev/tcp`. Поэтому используйте форму `CMD`
+с явным вызовом `bash` (уже прописано в `compose.hub.yaml`):
+
+```yaml
+healthcheck:
+  test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /actuator/health HTTP/1.0\r\n\r\n' >&3; grep -q '\"status\":\"UP\"' <&3"]
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 40s
 ```
 
-В Docker Compose:
+### Для образа из корневого `Dockerfile`
+
+В корневом `Dockerfile` установлен `curl` и уже объявлен встроенный `HEALTHCHECK`
+(`curl --fail http://localhost:8080/actuator/health`, интервал 30 с, `start-period` 40 с).
+При необходимости его можно переопределить в compose:
 
 ```yaml
 healthcheck:
@@ -284,6 +326,9 @@ healthcheck:
   retries: 30
   start_period: 40s
 ```
+
+> **Не используйте `curl` в healthcheck с Hub-образом** — контейнер гарантированно получит статус
+> `unhealthy` (`exec: "curl": executable file not found`).
 
 ## Подпись образа
 
@@ -314,8 +359,12 @@ Rekor (`--tlog-upload=false`), потому что из закрытого ко�
 > плавающим тегом оказался неподписанный образ —
 > [RUNBOOKS.md, «Harbor: 412 при push образа»](RUNBOOKS.md).
 
-> Образы на Docker Hub подписи **не несут** — туда они попадают ручным
-> зеркалированием, а подпись живёт отдельным артефактом в Harbor.
+> Образы на Docker Hub реплицируются из Harbor **вместе с cosign-подписями**
+> (`sha256-<digest>.sig`) и проверяются тем же публичным ключом `cosign.pub`:
+> ```bash
+> cosign verify --key cosign.pub --insecure-ignore-tlog=true \
+>   nabi911/onec-log-server@sha256:<digest>
+> ```
 
 ## Security hardening (production)
 
@@ -329,7 +378,7 @@ services:
     image: 1cexporter:latest
     read_only: true             # корневая ФС read-only
     tmpfs:
-      - /tmp                    # JVM temp (NB: spill сюда НЕ направляем — tmpfs в RAM и стирается)
+      - /tmp                    # JVM temp (NB: spill и курсоры сюда НЕ направляем — tmpfs стирается при рестарте)
     cap_drop:
       - ALL                     # убрать все Linux capabilities
     security_opt:
@@ -338,10 +387,17 @@ services:
     volumes:
       - ./logs:/app/logs        # persistent heap dumps / GC-логи
       - ./spill:/app/spill      # persistent spill buffer
-      - ./config:/config        # storages.json / config.json / exporters.json / users.json
+      - ./config:/config        # storages.json / config.json / exporters.json / users.json / cursors/
     environment:
       # ОБЯЗАТЕЛЬНО: иначе spill пишется в /tmp (tmpfs) и теряется при рестарте
       ONEC_LOG_SPILL_DIRECTORY: /app/spill
+      # ОБЯЗАТЕЛЬНО для Logstash/Loki/Alloy/VictoriaLogs/File: иначе курсоры уходят в /tmp (tmpfs)
+      # и при каждом рестарте экспорт начинается с начала журнала
+      ONEC_LOG_LOGSTASH_CURSOR_FILE_PATH: /config/cursors/logstash
+      ONEC_LOG_LOKI_CURSOR_FILE_PATH: /config/cursors/loki
+      ONEC_LOG_ALLOY_CURSOR_FILE_PATH: /config/cursors/alloy
+      ONEC_LOG_VICTORIALOGS_CURSOR_FILE_PATH: /config/cursors/victorialogs
+      ONEC_LOG_FILE_CURSOR_FILE_PATH: /config/cursors/file
       # При read_only рабочий каталог /app недоступен на запись — выносим записываемые
       # JSON-файлы и users.json на том /config
       ONEC_LOG_SERVER_STORAGES_FILE: /config/storages.json
@@ -361,11 +417,14 @@ services:
    - `/app/spill` — disk spill-буфер, и **обязательно** указать на него
      `ONEC_LOG_SPILL_DIRECTORY` (по умолчанию spill идёт в `/tmp`, который смонтирован
      как `tmpfs` → данные теряются при рестарте);
-   - `/config` — для `storages.json`, `config.json`, `exporters.json` и `users.json`.
-2. Переопределить пути записываемых файлов на эти тома через `ONEC_LOG_SERVER_*_FILE`
-   и `ONEC_LOG_SECURITY_USERS_FILE`. Без этого сервер не сможет создать `users.json`
-   (по умолчанию `/app/users.json`, создаётся при первом старте) и сохранять конфигурацию
-   из web UI.
+   - `/config` — для `storages.json`, `config.json`, `exporters.json`, `users.json` и
+     подкаталогов `/config/cursors/<type>` для курсоров файловых бэкендов (без
+     `ONEC_LOG_*_CURSOR_FILE_PATH` курсоры тоже уходят в `/tmp` → `tmpfs` стирает их на
+     каждом рестарте, и экспорт начинается с начала журнала).
+2. Переопределить пути записываемых файлов на эти тома через `ONEC_LOG_SERVER_*_FILE`,
+   `ONEC_LOG_SECURITY_USERS_FILE` и `ONEC_LOG_*_CURSOR_FILE_PATH`. Без первых двух сервер
+   не сможет создать `users.json` (по умолчанию `/app/users.json`, создаётся при первом старте)
+   и сохранять конфигурацию из web UI.
 
 ## Native Image (CLI)
 

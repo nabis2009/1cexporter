@@ -7,6 +7,7 @@ import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.KeyStore;
 
@@ -75,7 +76,25 @@ class SslUtilsTest {
         Path nonExistent = Path.of("/nonexistent/truststore.jks");
 
         assertThatThrownBy(() -> SslUtils.createSslContext(nonExistent))
-                .isInstanceOf(java.io.IOException.class);
+                .isInstanceOf(NoSuchFileException.class)
+                .hasMessageContaining("Truststore file not found");
+    }
+
+    @Test
+    void createSslContextFromJksWithEmptyPasswordUsesDefault(@TempDir Path tempDir) throws Exception {
+        Path jksPath = createEmptyTruststore(tempDir, "JKS", "test.jks", "changeit");
+
+        assertThat(SslUtils.createSslContext(jksPath, new char[0])).isNotNull();
+        assertThat(SslUtils.createSslContext(jksPath.toString(), "")).isNotNull();
+        assertThat(SslUtils.createSslContext(jksPath.toString(), null)).isNotNull();
+    }
+
+    @Test
+    void createSslContextFromStringPathWithBlankPathThrows() {
+        assertThatThrownBy(() -> SslUtils.createSslContext((String) null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SslUtils.createSslContext("   ", "changeit"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

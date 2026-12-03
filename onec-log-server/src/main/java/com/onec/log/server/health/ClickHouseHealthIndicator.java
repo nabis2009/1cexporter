@@ -1,6 +1,7 @@
 package com.onec.log.server.health;
 
 import com.onec.log.exporter.clickhouse.ClickHouseClient;
+import com.onec.log.starter.ClickHouseStorageFactoryBean;
 import com.onec.log.starter.OnecLogProperties;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -103,15 +104,18 @@ public class ClickHouseHealthIndicator extends AbstractClientHealthIndicator<Hik
         return "ClickHouse";
     }
 
-    private String buildConnectionString() {
-        String connString = properties.getClickhouse().getUrl();
-        if (connString == null) connString = "";
-        if (!connString.endsWith(";") && !connString.isEmpty()) connString += ";";
-
-        if (properties.getClickhouse().getUsername() != null && !properties.getClickhouse().getUsername().isEmpty())
-            connString += "User=" + properties.getClickhouse().getUsername() + ";";
-        if (properties.getClickhouse().getPassword() != null && !properties.getClickhouse().getPassword().isEmpty())
-            connString += "Password=" + properties.getClickhouse().getPassword() + ";";
+    /**
+     * Собирает ту же строку подключения, что и экспортёр, тем же кодом.
+     *
+     * <p>Раньше {@code User=}/{@code Password=} склеивались здесь напрямую. После перехода на
+     * процентное кодирование это давало расхождение хуже прежней одинаковой поломки: экспорт с
+     * паролем {@code pass;word} работал бы, а health по тем же креденшелам уходил в DOWN.
+     *
+     * <p>Package-private, а не private, ради теста: это единственное место в классе, где решение
+     * «собрать строку тем же кодом, что и экспортёр» можно зафиксировать проверкой.
+     */
+    String buildConnectionString() {
+        String connString = ClickHouseStorageFactoryBean.buildBaseConnectionString(properties.getClickhouse());
 
         // Раньше здесь стояло сравнение extractDatabaseName(...) == null, а этот метод при
         // отсутствии базы в URL возвращает "default", а не null — ветка была мёртвой, и health

@@ -79,6 +79,20 @@ class TemplateRenderingTest {
     }
 
     /**
+     * Индикатор канала статуса приезжает в шапку через слот `extra` фрагмента `page-header`.
+     * Одного статуса 200 мало: неверно разрешённое фрагментное выражение подставляет пустоту,
+     * страница остаётся валидной, а индикатор молча пропадает — ровно то молчание, против
+     * которого он и заведён.
+     */
+    @Test
+    @WithMockUser(roles = "USER")
+    void dashboard_rendersChannelIndicator() throws Exception {
+        mockMvc.perform(get("/"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("id=\"channelBadge\"")));
+    }
+
+    /**
      * `/actuator/prometheus` требует роли ADMIN, поэтому обычному пользователю ссылка на него
      * вела бы в 403 — её не должно быть в разметке.
      */

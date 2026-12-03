@@ -1,8 +1,10 @@
 package com.onec.log.exporter.metrics;
 
+import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -10,6 +12,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -266,6 +269,22 @@ class ExportMetricsTest {
         Assertions.assertEquals(20.0, db2Counter.count());
     }
 
+    /**
+     * The 2.8 signatures stay as they were: code compiled against 2.8 links against these exact
+     * descriptors. A source-level call cannot tell — an {@code int} argument widens to a {@code long}
+     * parameter, so such a change compiles everywhere and fails only at run time, with
+     * {@code NoSuchMethodError}.
+     */
+    @Test
+    void testKeepsThe28SignaturesForBinaryCompatibility() {
+        Assertions.assertDoesNotThrow(() -> ExportMetrics.class.getMethod("recordLostItems",
+                String.class, int.class));
+        Assertions.assertDoesNotThrow(() -> ExportMetrics.class.getMethod("recordLostItems",
+                String.class, String.class, int.class));
+        Assertions.assertDoesNotThrow(() -> ExportMetrics.class.getMethod("recordDiscarded",
+                String.class, String.class, String.class, int.class));
+    }
+
     @Test
     void testNullRegistryThrowsNPE() {
         Assertions.assertThrows(NullPointerException.class, () -> new ExportMetrics(null));
@@ -448,6 +467,56 @@ class ExportMetricsTest {
         Assertions.assertEquals(0.0, discarded(registry, "clickhouse", "db1", "queue_full_on_cancel"));
     }
 
+    // --- #51: cursor.failures is pre-seeded so "0" and "no series" are distinguishable.
+
+    /**
+     * The key one: {@code EventLogExporter} calls only {@code initializeForExporter} whenever it
+     * knows the exporter name — always, in the server — so seeding in the destination path alone
+     * would never run there and the runbook's post-upgrade grep would stay empty.
+     */
+    @Test
+    void cursorFailureSeriesIsPreSeededOnTheExporterPath() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForExporter("clickhouse", "db1");
+
+        Counter counter = registry.find("onec.log.cursor.failures").tag("destination", "clickhouse").counter();
+        Assertions.assertNotNull(counter, "cursor.failures must exist before the first failure");
+        Assertions.assertEquals(0.0, counter.count());
+    }
+
+    @Test
+    void cursorFailureSeriesIsPreSeededForDestination() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForDestination("loki");
+
+        Counter counter = registry.find("onec.log.cursor.failures").tag("destination", "loki").counter();
+        Assertions.assertNotNull(counter);
+        Assertions.assertEquals(0.0, counter.count());
+    }
+
+    /**
+     * Guards against the tempting "simplification" of calling {@code initializeForDestination}
+     * from {@code initializeForExporter}: that would register {@code events.exported{destination}}
+     * next to {@code {destination,exporter}}. The Prometheus registry exposes both tag sets (see
+     * {@code ExportMetricsPrometheusContractTest}), so the seed would show up as a phantom zero series
+     * with an empty {@code exporter} beside the real ones.
+     */
+    @Test
+    void preSeedDoesNotCreateDestinationOnlyExportedCounterOnExporterPath() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.initializeForExporter("clickhouse", "db1");
+
+        var exported = registry.find("onec.log.events.exported").counters();
+        Assertions.assertEquals(1, exported.size(), "exactly one events.exported series");
+        Assertions.assertEquals("db1", exported.iterator().next().getId().getTag("exporter"));
+    }
+
     /**
      * Exporter names come from user configuration, so the discard key must not be a string built
      * from a separator a name could contain: with a concatenated key, {@code unregisterExporter}
@@ -482,5 +551,261 @@ class ExportMetricsTest {
                 "missing series destination=" + destination + " exporter=" + exporter
                         + " reason=" + reason);
         return counter.count();
+    }
+
+    // --- 2.9 (#53): спилловые gauge тегируются по экспортёру, а не только по бэкенду.
+
+    @Test
+    void spillGaugesForTwoExportersOnOneDestinationAreDistinct() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.registerSpillGauges("clickhouse", "db", "a1b2c3d4e5f60718", () -> 1, () -> 10);
+        metrics.registerSpillGauges("clickhouse", "db", "f0e9d8c7b6a51423", () -> 3, () -> 30);
+
+        Assertions.assertEquals(2, registry.find("onec.log.spill.pending.files").gauges().size(),
+                "одинаковый id заставил бы Micrometer молча оставить первую регистрацию");
+        Assertions.assertEquals(1.0, registry.get("onec.log.spill.pending.files")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", "a1b2c3d4e5f60718")
+                .gauge().value());
+        Assertions.assertEquals(3.0, registry.get("onec.log.spill.pending.files")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", "f0e9d8c7b6a51423")
+                .gauge().value());
+    }
+
+    /**
+     * Временные .tmp живут отдельной серией, а не слагаемым в pending.bytes: одно число — это
+     * восстановимые данные под потолком max-size-mb, другое — занятое ничем место. Вместе они
+     * сводят буфер с {@code du} (ADR-0005, #56).
+     */
+    @Test
+    void spillTempBytesIsItsOwnSeriesAlongsidePendingBytes() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.registerSpillGauges("clickhouse", "db", "a1b2c3d4e5f60718",
+                () -> 1, () -> 10, () -> 4096);
+
+        Assertions.assertEquals(10.0, registry.get("onec.log.spill.pending.bytes")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", "a1b2c3d4e5f60718")
+                .gauge().value(), "сироты не должны попадать в бюджетную серию");
+        Assertions.assertEquals(4096.0, registry.get("onec.log.spill.temp.bytes")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", "a1b2c3d4e5f60718")
+                .gauge().value());
+    }
+
+    /**
+     * Хранилище создаётся на каждую сессию экспортёра, а {@code Gauge.Builder.register} — first-wins:
+     * без снятия прошлой пары метров серия навсегда осталась бы привязана к закрытому writer'у первой
+     * сессии и замерла бы на устаревшем значении.
+     */
+    @Test
+    void reRegisteringSpillGaugesReplacesTheStaleSupplier() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.registerSpillGauges("clickhouse", "db", "a1b2c3d4e5f60718", () -> 1, () -> 10);
+        metrics.registerSpillGauges("clickhouse", "db", "a1b2c3d4e5f60718", () -> 5, () -> 50);
+
+        Assertions.assertEquals(1, registry.find("onec.log.spill.pending.bytes").gauges().size());
+        Assertions.assertEquals(50.0, registry.get("onec.log.spill.pending.bytes")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", "a1b2c3d4e5f60718")
+                .gauge().value());
+    }
+
+    // --- #57: unregisterExporter снимает спилловые gauge ровно своего буфера.
+
+    private static final String QA = "a1b2c3d4e5f60718";
+    private static final String QB = "f0e9d8c7b6a51423";
+
+    private static long spillGaugeCount(MeterRegistry registry, String qualifier) {
+        return registry.find("onec.log.spill.pending.files").tag("qualifier", qualifier).gauges().size()
+                + registry.find("onec.log.spill.pending.bytes").tag("qualifier", qualifier).gauges().size();
+    }
+
+    /**
+     * Красный на текущем коде (не снимается ни один) и красный на наивном фиксе «только по
+     * exporter» (снялись бы оба): одна ИБ, два квалификатора, снимается ровно один.
+     */
+    @Test
+    void unregisterExporterRemovesOnlyTheSpillGaugesOfThatQualifier() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 1, () -> 10);
+        metrics.registerSpillGauges("loki", "db", QB, () -> 3, () -> 30);
+
+        metrics.unregisterExporter("db", QA);
+
+        Assertions.assertEquals(0, spillGaugeCount(registry, QA), "own buffer's gauges must be gone");
+        Assertions.assertEquals(2, spillGaugeCount(registry, QB), "sibling's buffer must be untouched");
+    }
+
+    /**
+     * Beyond the buffer's gauges, the replay and quarantine counters and the cursor gauge are keyed by
+     * {@code {destination, exporter, qualifier}} too: they go with their exporter, and a namesake
+     * exporter's stay.
+     */
+    @Test
+    void unregisterExporterRemovesItsReplayQuarantineAndCursorMeters() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        for (String qualifier : new String[] {QA, QB}) {
+            metrics.registerSpillGauges("clickhouse", "db", qualifier, new ExportMetrics.SpillGaugeSources(
+                    () -> 0, () -> 0, () -> 0, () -> 0, () -> 0, () -> 0));
+            metrics.registerCursorPendingGauge("clickhouse", "db", qualifier, () -> 0);
+        }
+
+        metrics.unregisterExporter("db", QA);
+
+        for (String name : new String[] {"onec.log.spill.replay.failures", "onec.log.events.spill.quarantined",
+                "onec.log.cursor.pending.batches"}) {
+            Assertions.assertTrue(registry.find(name).tag("qualifier", QA).meters().isEmpty(),
+                    name + ": the stopped exporter's meter must be gone");
+            Assertions.assertEquals(1, registry.find(name).tag("qualifier", QB).meters().size(),
+                    name + ": the namesake's meter must stay");
+        }
+    }
+
+    @Test
+    void unregisterExporterRemovesSpillGaugesRegardlessOfDestination() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.registerSpillGauges("victorialogs", "db", QA, () -> 1, () -> 10);
+
+        // The manager does not know the destination; (exporter, qualifier) must be enough.
+        metrics.unregisterExporter("db", QA);
+
+        Assertions.assertEquals(0, spillGaugeCount(registry, QA));
+    }
+
+    /**
+     * Квалифицированный вызов не трогает {@code _none}: серия без квалификатора может принадлежать
+     * другому экспортёру той же ИБ (ключ включает destination, поэтому {@code (clickhouse, db,
+     * _none)} и {@code (loki, db, _none)} сосуществуют). Снятие «заодно» было бы ровно порчей
+     * соседа — тем, от чего этот метод и защищает.
+     */
+    @Test
+    void unregisterExporterWithQualifierKeepsTheUnqualifiedSentinelGauges() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.registerSpillGauges("clickhouse", "db", null, () -> 1, () -> 10);
+        metrics.registerSpillGauges("loki", "db", null, () -> 2, () -> 20);
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 3, () -> 30);
+
+        metrics.unregisterExporter("db", QA);
+
+        Assertions.assertEquals(0, spillGaugeCount(registry, QA), "own buffer's gauges must be gone");
+        Assertions.assertEquals(2, registry.find("onec.log.spill.pending.files")
+                .tags("exporter", "db", "qualifier", "_none").gauges().size(),
+                "unqualified series belong to somebody else's buffer — leave them alone");
+    }
+
+    /** Обратная сторона: вызов без квалификатора снимает именно {@code _none} своего имени. */
+    @Test
+    void unregisterExporterWithoutQualifierRemovesOnlyItsOwnSentinelGauges() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.registerSpillGauges("clickhouse", "db", null, () -> 1, () -> 10);
+        metrics.registerSpillGauges("clickhouse", "other", null, () -> 2, () -> 20);
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 3, () -> 30);
+
+        metrics.unregisterExporter("db");
+
+        Assertions.assertEquals(0, registry.find("onec.log.spill.pending.files")
+                .tags("exporter", "db", "qualifier", "_none").gauges().size());
+        Assertions.assertEquals(1, registry.find("onec.log.spill.pending.files")
+                .tags("exporter", "other", "qualifier", "_none").gauges().size(),
+                "the sentinel of another exporter is not ours");
+        Assertions.assertEquals(2, spillGaugeCount(registry, QA),
+                "a qualified buffer needs the two-argument overload");
+    }
+
+    /** Карта не течёт: вместе с метрами уходит и запись с сильной ссылкой на supplier writer'а. */
+    @Test
+    void unregisterExporterDropsSpillGaugeCacheEntries() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 1, () -> 10);
+        metrics.unregisterExporter("db", QA);
+
+        // A re-registration after removal must not find a stale entry to "replace": if the map
+        // still held the old pair, compute() would try to remove already-removed meters and the
+        // fresh registration would be the only one — indistinguishable here. So check the meter
+        // count both after removal and after re-registration.
+        Assertions.assertEquals(0, spillGaugeCount(registry, QA));
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 5, () -> 50);
+        Assertions.assertEquals(2, spillGaugeCount(registry, QA));
+        Assertions.assertEquals(50.0, registry.get("onec.log.spill.pending.bytes")
+                .tags("destination", "clickhouse", "exporter", "db", "qualifier", QA).gauge().value());
+    }
+
+    /**
+     * Снятие не зависит от того, числится ли имя в {@code trackedExporters}: пока снятие
+     * охранялось этим именем, второй вызов уходил ранним выходом и оставлял спилловые gauge
+     * зарегистрированными на весь процесс.
+     */
+    @Test
+    void unregisterExporterIsIdempotentForSpillGauges() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+        metrics.initializeForExporter("clickhouse", "db");
+        metrics.unregisterExporter("db"); // имя больше не отслеживается
+        metrics.registerSpillGauges("clickhouse", "db", QA, () -> 1, () -> 10);
+
+        metrics.unregisterExporter("db", QA);
+
+        Assertions.assertEquals(0, spillGaugeCount(registry, QA),
+                "spill gauges must be removed even when the exporter is no longer tracked");
+        Assertions.assertDoesNotThrow(() -> metrics.unregisterExporter("db", QA));
+    }
+
+    /**
+     * Совместимая перегрузка обязана давать ТОТ ЖЕ набор меток: Prometheus не принимает одно имя
+     * метрики с разными наборами меток.
+     */
+    @Test
+    @SuppressWarnings("removal")
+    void deprecatedOverloadRegistersWithSentinelTagsAndKeepsTheTagSetUniform() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.registerSpillGauges("clickhouse", () -> 7, () -> 70);
+
+        Gauge gauge = registry.get("onec.log.spill.pending.files")
+                .tags("destination", "clickhouse", "exporter", "_unknown", "qualifier", "_none")
+                .gauge();
+        Assertions.assertEquals(7.0, gauge.value());
+        Assertions.assertEquals(3, gauge.getId().getTags().size());
+    }
+
+    /**
+     * GitLab #115: метры circuit breaker хранилища ключуются экспортёром, а их метка {@code name} — имя
+     * circuit breaker. Если у новой сессии circuit breaker назван иначе, чем у прежней (своё хранилище с
+     * именем из конфигурации), метры регистрируются под новым именем, а прежние снимаются: иначе серии
+     * экспортёра остались бы под чужим именем.
+     */
+    @Test
+    void bindingABreakerOfAnotherNameReplacesTheBreakerMeters() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.bindCircuitBreaker("custom", "db", QA, CircuitBreaker.builder("a-storage").build());
+        metrics.bindCircuitBreaker("custom", "db", QA, CircuitBreaker.builder("b-storage").build());
+
+        Assertions.assertEquals(List.of(), breakerMetersNamed(registry, "a-storage"),
+                "the meters of the previous name are removed");
+        Assertions.assertEquals(9, breakerMetersNamed(registry, "b-storage").size(),
+                "state, failures, three call outcomes and four transitions under the new name");
+        Assertions.assertEquals(0.0, registry.get("onec.log.circuit.breaker.state")
+                .tags("name", "b-storage", "exporter", "db", "qualifier", QA).gauge().value(),
+                "the gauge reads the new session's breaker, CLOSED");
+    }
+
+    private static List<Meter.Id> breakerMetersNamed(MeterRegistry registry, String name) {
+        return registry.getMeters().stream()
+                .map(Meter::getId)
+                .filter(id -> id.getName().startsWith("onec.log.circuit.breaker."))
+                .filter(id -> name.equals(id.getTag("name")))
+                .toList();
     }
 }

@@ -67,7 +67,7 @@ ENV ONEC_LOG_SECURITY_USERS_FILE=/app/users.json
 ENV JAVA_HEAP_OPTS="-Xms256m -Xmx512m"
 
 ENV JAVA_OPTS="\
-  --add-modules jdk.incubator.vector \
+  --add-modules=jdk.incubator.vector \
   -XX:MaxMetaspaceSize=192m \
   -XX:MaxDirectMemorySize=128m \
   -XX:ReservedCodeCacheSize=128m \

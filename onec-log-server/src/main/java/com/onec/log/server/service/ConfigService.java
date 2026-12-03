@@ -11,11 +11,13 @@ import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
 import com.onec.log.server.dto.ConfigDto;
 import com.onec.log.starter.OnecLogProperties;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.logging.LogLevel;
 import org.springframework.boot.logging.LoggingSystem;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -64,22 +66,30 @@ public class ConfigService {
     private final Configuration configuration;
     private final LoggingSystem loggingSystem;
     private final Optional<ExportersManager> exportersManager;
+    private final @Nullable ApplicationEventPublisher eventPublisher;
     private final OnecLogSpillProperties spillConfig;
     private final Path configFile;
     private final JsonMapper objectMapper;
     private final ReadWriteLock fileLock = new ReentrantReadWriteLock();
 
     public ConfigService(OnecLogProperties properties, Configuration configuration, LoggingSystem loggingSystem) {
-        this(properties, configuration, loggingSystem, Optional.empty());
+        this(properties, configuration, loggingSystem, Optional.empty(), null);
+    }
+
+    public ConfigService(OnecLogProperties properties, Configuration configuration,
+                         LoggingSystem loggingSystem, Optional<ExportersManager> exportersManager) {
+        this(properties, configuration, loggingSystem, exportersManager, null);
     }
 
     @Autowired
     public ConfigService(OnecLogProperties properties, Configuration configuration,
-                          LoggingSystem loggingSystem, Optional<ExportersManager> exportersManager) {
+                         LoggingSystem loggingSystem, Optional<ExportersManager> exportersManager,
+                         @Nullable ApplicationEventPublisher eventPublisher) {
         Objects.requireNonNull(properties, "properties must not be null");
         this.configuration = Objects.requireNonNull(configuration, "configuration must not be null");
         this.loggingSystem = Objects.requireNonNull(loggingSystem, "loggingSystem must not be null");
         this.exportersManager = Objects.requireNonNull(exportersManager, "exportersManager must not be null");
+        this.eventPublisher = eventPublisher;
         this.spillConfig = properties.getSpill();
 
         String configFilePath = properties.getServer() != null
@@ -165,6 +175,13 @@ public class ConfigService {
                 log.error("Failed to apply configuration changes to exporters manager", e);
             }
         });
+        if (eventPublisher != null) {
+            try {
+                eventPublisher.publishEvent(new ConfigSavedEvent(configuration.isEnabled()));
+            } catch (Exception e) {
+                log.error("Failed to notify listeners after saving configuration", e);
+            }
+        }
     }
 
     private void applyToConfiguration(ConfigDto dto) {

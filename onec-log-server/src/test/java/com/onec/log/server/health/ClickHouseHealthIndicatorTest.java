@@ -56,6 +56,25 @@ class ClickHouseHealthIndicatorTest {
         }
     }
 
+    @Test
+    @DisplayName("строка подключения кодируется так же, как у экспортёра")
+    void connectionStringIsEncodedLikeTheExporters() {
+        // Индикатор собирал строку собственным кодом, без кодирования. После перехода экспортёра на
+        // процентное кодирование это дало бы расхождение: экспорт с таким паролем работает, а health
+        // по тем же креденшелам уходит в DOWN — хуже, чем прежняя одинаковая поломка у обоих.
+        OnecLogClickHouseProperties clickHouse = new OnecLogClickHouseProperties();
+        clickHouse.setEnabled(true);
+        clickHouse.setUrl("jdbc:clickhouse://host:8123");
+        clickHouse.setUsername("user");
+        clickHouse.setPassword("pass;word");
+        properties.setClickhouse(clickHouse);
+
+        String connectionString = new ClickHouseHealthIndicator(properties).buildConnectionString();
+
+        assertThat(connectionString).isEqualTo(
+                "jdbc:clickhouse://host:8123;User=user;Password=pass%3Bword;Database=system;");
+    }
+
     @Nested
     @DisplayName("Pool isolation")
     class PoolIsolation {

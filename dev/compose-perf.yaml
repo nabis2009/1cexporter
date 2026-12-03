@@ -1,10 +1,16 @@
 services:
   prometheus:
-    image: prom/prometheus:latest
+    # Тот же тег, что и PROMETHEUS_IMAGE в .gitlab-ci.yml: правила проверяются promtool'ом
+    # именно этой версии, и локальный стек не должен расходиться с CI.
+    image: prom/prometheus:v3.5.0
     ports:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # prometheus.yml объявляет оба файла в rule_files (пути относительно каталога конфига);
+      # без этих томов Prometheus не стартует: "error loading rule files".
+      - ./prometheus/rules-onec-log.yml:/etc/prometheus/rules-onec-log.yml:ro
+      - ./prometheus/recording-onec-log.yml:/etc/prometheus/recording-onec-log.yml:ro
       # Пароль пользователя, под которым идёт скрейп. Создайте перед запуском:
       #   printf 'admin' > dev/prometheus/scrape_password
       - ./prometheus/scrape_password:/etc/prometheus/scrape_password:ro

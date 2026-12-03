@@ -35,6 +35,10 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
             return null;
         }
 
+        // Бюджет делится на ноды: раньше каждой доставался весь бюджет цикла, поэтому первая же
+        // нода, упавшая по таймауту, не оставляла времени остальным.
+        int perNodeTimeoutMs = Math.toIntExact(attemptBudget(nodes.size()).toMillis());
+
         for (ElasticSearchNode node : nodes) {
             RestClient newClient = null;
             try {
@@ -44,7 +48,7 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
                 // Без явных таймаутов зависший узел держал бы поток проверки до таймаута сокета ОС,
                 // а бюджет цикла соблюдается пропуском, а не прерыванием: задача, которую нечем
                 // остановить, блокировала бы обновление health на минуты.
-                builder.setRequestConfigCallback(this::applyTimeouts);
+                builder.setRequestConfigCallback(cfg -> applyTimeouts(cfg, perNodeTimeoutMs));
                 newClient = builder.build();
 
                 int statusCode = newClient.performRequest(
@@ -53,10 +57,10 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
                     log.info("Elasticsearch health indicator initialized with node: {}", node.getHost());
                     return new ClientHolder(newClient, node.getHost());
                 }
-                closeRestClient(newClient);
+                closeRestClientAsync(newClient);
             } catch (Exception e) {
                 log.warn("Failed to connect to Elasticsearch node {}: {}", node.getHost(), e.getMessage());
-                closeRestClient(newClient);
+                closeRestClientAsync(newClient);
             }
         }
         return null;
@@ -83,12 +87,7 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
     }
 
     private org.apache.http.client.config.RequestConfig.Builder applyTimeouts(
-            org.apache.http.client.config.RequestConfig.Builder builder) {
-        // Умножение в long, сужение — через toIntExact: приёмник у HttpClient 4 int'овый, а
-        // произведение в int переполнялось бы на конфиге больше ~24 суток и давало отрицательный
-        // таймаут. Диапазон гарантирует @Max на healthCheckTimeoutSec; toIntExact оставлен как
-        // явная проверка того, что эти два места не разъедутся.
-        int timeoutMs = Math.toIntExact(properties.getServer().getHealthCheckTimeoutSec() * 1000L);
+            org.apache.http.client.config.RequestConfig.Builder builder, int timeoutMs) {
         return builder
                 .setConnectTimeout(timeoutMs)
                 .setSocketTimeout(timeoutMs)
@@ -116,14 +115,29 @@ public class ElasticSearchHealthIndicator extends AbstractClientHealthIndicator<
         return nodes;
     }
 
-    private void closeRestClient(RestClient restClient) {
-        if (restClient != null) {
+    /**
+     * Закрывает забракованный клиент вне критического пути проверки.
+     *
+     * <p>{@code RestClient.close()} гасит {@code CloseableHttpAsyncClient} и дожидается остановки
+     * I/O-реактора — операция ничем не ограничена по времени. Стоя внутри цикла, она съедала бюджет
+     * уже <em>после</em> того, как все ноды отказали: в логах CI это выглядело как две мгновенные
+     * ошибки подключения и «exceeded 5s budget» пятью секундами позже, то есть health публиковал
+     * {@code timeout} вместо честной причины.
+     *
+     * <p>Виртуальный поток на забракованный клиент, а не общий executor: их не больше числа нод за
+     * цикл, они короткоживущие, и очередь общего worker'а задержала бы следующую проверку.
+     */
+    private void closeRestClientAsync(RestClient restClient) {
+        if (restClient == null) {
+            return;
+        }
+        Thread.ofVirtual().name("elasticsearch-health-close").start(() -> {
             try {
                 restClient.close();
             } catch (IOException e) {
                 log.debug("Error closing Elasticsearch RestClient during node probe: {}", e.getMessage());
             }
-        }
+        });
     }
 
     record ClientHolder(RestClient client, String host) {}

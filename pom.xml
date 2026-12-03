@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.onec.log</groupId>
   <artifactId>onec-log</artifactId>
-  <version>2.8.0</version>
+  <version>2.9.0</version>
   <packaging>pom</packaging>
   <name>onec-log</name>
   <description>1C:Enterprise Event Log Exporter</description>
@@ -34,9 +34,24 @@
     <maven-failsafe-plugin.version>3.5.4</maven-failsafe-plugin.version>
     <maven-release-plugin.version>3.3.1</maven-release-plugin.version>
     <sonar-maven-plugin.version>5.5.0.6356</sonar-maven-plugin.version>
-    <!-- Test control properties -->
-    <skipUTs>false</skipUTs>
-    <skipITs>false</skipITs>
+    <!--
+      Test control properties.
+
+      skipUTs/skipITs дают раздельное управление, а surefire/failsafe ниже привязаны к ним через
+      <skipTests>/<skip>. Побочный эффект такой привязки: явный элемент конфигурации перебивает
+      одноимённое пользовательское свойство, поэтому СТАНДАРТНЫЙ -DskipTests переставал действовать
+      и молча игнорировался. Он при этом стоял в пяти рабочих местах — Dockerfile, Dockerfile.native-linux,
+      обе native-сборки в CI и `mvn deploy` в релизной джобе — и во всех тесты прогонялись заново
+      (в native-сборке это минуты на каждый образ). Плюс он же документирован в README и AGENTS.md
+      как способ собрать без тестов.
+
+      Поэтому skipUTs/skipITs по умолчанию наследуют skipTests: -DskipTests снова означает то, что
+      означает везде, и при этом раздельное управление сохраняется — -DskipUTs=true / -DskipITs=true
+      переопределяют его каждое по отдельности.
+    -->
+    <skipTests>false</skipTests>
+    <skipUTs>${skipTests}</skipUTs>
+    <skipITs>${skipTests}</skipITs>
     <surefire.excludedGroups>perf</surefire.excludedGroups>
     <!--
       Аргументы тестовой JVM живут здесь, а не в <argLine> самих surefire/failsafe.
@@ -116,19 +131,12 @@
         <artifactId>tomcat-embed-websocket</artifactId>
         <version>${tomcat.version}</version>
       </dependency>
-      <!-- Spring Boot BOM -->
+      <!-- Spring Boot BOM (также управляет org.testcontainers:testcontainers-bom:2.0.5;
+           отдельный импорт testcontainers-bom нужен только выше этого BOM при явном override) -->
       <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-dependencies</artifactId>
         <version>${spring-boot.version}</version>
-        <type>pom</type>
-        <scope>import</scope>
-      </dependency>
-      <!-- Testcontainers BOM -->
-      <dependency>
-        <groupId>org.testcontainers</groupId>
-        <artifactId>testcontainers-bom</artifactId>
-        <version>2.0.3</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
@@ -185,7 +193,7 @@
       <dependency>
         <groupId>com.clickhouse</groupId>
         <artifactId>clickhouse-jdbc</artifactId>
-        <version>0.9.6</version>
+        <version>0.10.0</version>
       </dependency>
       <dependency>
         <groupId>co.elastic.clients</groupId>
@@ -236,6 +244,13 @@
         <artifactId>snappy-java</artifactId>
         <version>1.1.10.8</version>
       </dependency>
+      <!-- Converges com.google.errorprone:error_prone_annotations across Caffeine 3.2.4 (2.49.0)
+           and clickhouse-jdbc 0.10.0 (2.36.0) onto the newer backwards-compatible release (#55). -->
+      <dependency>
+        <groupId>com.google.errorprone</groupId>
+        <artifactId>error_prone_annotations</artifactId>
+        <version>2.49.0</version>
+      </dependency>
       <!-- OpenTelemetry Protocol Buffers for OTLP export -->
       <dependency>
         <groupId>io.opentelemetry.proto</groupId>
@@ -249,16 +264,33 @@
       <plugins>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-resources-plugin</artifactId>
+          <version>3.3.1</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-compiler-plugin</artifactId>
           <version>${maven-compiler-plugin.version}</version>
           <configuration>
             <source>${java.version}</source>
             <target>${java.version}</target>
             <parameters>true</parameters>
+            <!-- showWarnings=true (#89): javac не получает -nowarn, поэтому предупреждения [removal]
+                 видны на каждой сборке до апгрейда зависимостей. -Werror не включаем: модуль
+                 jdk.incubator.vector неизбежно печатает предупреждение [incubating] при каждом запуске javac. -->
+            <showWarnings>true</showWarnings>
             <!-- JDK 23+ no longer runs annotation processors implicitly; force full processing
                  so Lombok and spring-boot-configuration-processor execute on JDK 25. -->
             <proc>full</proc>
             <compilerArgs>
+              <!-- Проверка javadoc силами javac (#54): битая {@link}/@see/@param или сломанный HTML -
+                   ошибка компиляции во всех модулях, в main и в test. Именно javac, а не
+                   maven-javadoc-plugin: он видит Lombok-геттеры и пакетные члены и не требует
+                   регистрации @apiNote. Группа missing выключена: javadoc на каждый публичный
+                   элемент не требуется. Литерал без свойства-выключателя - намеренно.
+                   Модуль, переопределяющий compilerArgs, обязан ставить combine.children="append",
+                   иначе проверка в нём молча исчезает (см. onec-log-cli/pom.xml). -->
+              <arg>-Xdoclint:all,-missing</arg>
               <arg>--add-modules</arg>
               <arg>jdk.incubator.vector</arg>
             </compilerArgs>
@@ -275,6 +307,51 @@
               </path>
             </annotationProcessorPaths>
           </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-enforcer-plugin</artifactId>
+          <version>3.5.0</version>
+          <executions>
+            <execution>
+              <id>enforce-build-environment</id>
+              <goals>
+                <goal>enforce</goal>
+              </goals>
+              <configuration>
+                <rules>
+                  <requireMavenVersion>
+                    <version>[3.9.11,)</version>
+                  </requireMavenVersion>
+                  <requireJavaVersion>
+                    <version>[25,)</version>
+                  </requireJavaVersion>
+                  <!--
+                    A second declaration of the same artifact would make which version wins depend on
+                    declaration order, and the CVE overrides above already depend on it.
+
+                    Note what this does NOT cover: moving spring-framework-bom below the Spring Boot
+                    BOM is not a duplicate declaration, so nothing here would notice. A version pin
+                    (bannedDependencies with includes org.springframework:*:${spring-framework.version})
+                    is the rule for that, but every configuration of it tried here passed even when the
+                    intended and the resolved version were made to differ, so it is not enforced rather
+                    than enforced for show. Measured 2026-08-24: spring-boot-dependencies 4.1.0 already
+                    resolves spring-framework to 7.0.8, so today removing the override or moving it
+                    below Spring Boot changes no version at all — the ordering matters only once the
+                    two diverge again.
+                  -->
+                  <banDuplicatePomDependencyVersions/>
+                  <!-- Ловит расхождение транзитивных версий одного артефакта между модулями (#55).
+                       Две линии Jackson (tools.jackson 3.x и com.fasterxml.jackson 2.x, нужная
+                       onec-log-exporter для elasticsearch-java / opensearch-java) имеют разные
+                       groupId и не конфликтуют, поэтому <excludes> не требуются. При добавлении
+                       исключений обязательно указывать причину комментарием. -->
+                  <dependencyConvergence/>
+                </rules>
+                <fail>true</fail>
+              </configuration>
+            </execution>
+          </executions>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
@@ -384,6 +461,12 @@
           <tagNameFormat>v@{project.version}</tagNameFormat>
           <autoVersionSubmodules>true</autoVersionSubmodules>
         </configuration>
+      </plugin>
+      <!-- Конфигурация целиком в <pluginManagement>; здесь плагин только активируется:
+           объявления в <pluginManagement> сами по себе не выполняются ни в одной фазе. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
       </plugin>
     </plugins>
   </build>

@@ -1,5 +1,6 @@
 package com.onec.log.server.service;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogQueryService;
 import com.onec.log.core.exception.StorageException;
 import com.onec.log.core.exception.StorageTimeoutException;
@@ -107,16 +108,32 @@ public class EventLogSearchService {
      * converting each page to DTOs and passing to the consumer before requesting
      * the next page. This keeps memory usage bounded regardless of total result count.
      *
+     * <p><b>Отмена кооперативная и срабатывает на границе пакета.</b> Токен проверяется перед
+     * каждым запросом к хранилищу, поэтому в худшем случае вызывающий ждёт столько, сколько идёт
+     * один уже начатый {@code searchEvents(...).join()}. Длительность этого запроса ничем не
+     * ограничена: {@code CompletableFuture.join()} не прерывается, и отменить уже ушедший запрос
+     * к хранилищу отсюда нечем. Общий бюджет на выгрузку — отдельная задача (issue #77), здесь
+     * его нет намеренно.
+     *
+     * <p>Прекращение выражается исключением, а не тихим выходом: вызывающий обязан отличить
+     * оборванную выгрузку от завершённой, иначе допишет терминатор и отдаст неполное тело как
+     * полное.
+     *
      * @param level    severity filter; may be null
      * @param module   metadata filter; may be null
      * @param event    event type filter; may be null
      * @param from     start date in ISO-8601 format; may be null
      * @param to       end date in ISO-8601 format; may be null
+     * @param cancellationToken проверяется перед каждым запросом к хранилищу;
+     *                 {@link CancellationToken#NONE} — выгрузка без отмены
      * @param batchConsumer receives each batch of DTOs for streaming output
+     * @throws ExportCancelledException если отмена запрошена до того, как выборка исчерпана
      */
     public void exportBatched(String level, String module, String event,
                               String from, String to,
+                              CancellationToken cancellationToken,
                               Consumer<List<EventLogEntryDto>> batchConsumer) {
+        Objects.requireNonNull(cancellationToken, "cancellationToken must not be null");
         Objects.requireNonNull(batchConsumer, "batchConsumer must not be null");
 
         if (queryService.isEmpty()) {
@@ -129,6 +146,14 @@ public class EventLogSearchService {
         boolean hasMore = true;
 
         while (hasMore) {
+            if (cancellationToken.isCancellationRequested()) {
+                // Без «тело осталось неполным»: чем это обернётся для клиента, знает только
+                // контроллер — до коммита заголовков ответ заменяется на 503, а не обрезается.
+                log.info("Export cancelled after {} record(s)", totalExported);
+                throw new ExportCancelledException(
+                        "Export cancelled after " + totalExported + " record(s)");
+            }
+
             int remaining = maxExportRecords > 0 ? maxExportRecords - totalExported : MAX_EXPORT_LIMIT;
             if (remaining <= 0) {
                 log.info("Export limit reached: maxExportRecords={}, totalExported={}", maxExportRecords, totalExported);

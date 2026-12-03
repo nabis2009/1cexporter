@@ -1,7 +1,9 @@
 package com.onec.log.server.controller;
 
+import java.util.Locale;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.SequenceWriter;
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.exception.StorageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,12 +12,16 @@ import com.onec.log.core.exception.StorageUnavailableException;
 import com.onec.log.server.dto.EventLogEntryDto;
 import com.onec.log.server.dto.EventLogPageDto;
 import com.onec.log.server.service.EventLogSearchService;
+import com.onec.log.server.service.ExportCancelledException;
+import com.onec.log.server.service.ExportCapacityExceededException;
+import com.onec.log.server.service.ExportConcurrencyLimiter;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -40,12 +46,50 @@ public class EventLogController {
     private static final Set<String> SUPPORTED_FORMATS = Set.of("json", "csv");
     private static final String CSV_FORMULA_PREFIXES = "=+-@\t\r";
 
+    /**
+     * Подсказка клиенту в {@code Retry-After}, когда выгрузка отбита остановкой приложения.
+     *
+     * <p>Число намеренно грубое: сколько займёт перезапуск, приложение не знает и знать не может —
+     * это решает тот, кто его останавливал. Обещать точность здесь нечем, а не прислать заголовок
+     * вовсе означало бы оставить клиента без единственной подсказки, что запрос имеет смысл
+     * повторить.
+     */
+    private static final String SHUTDOWN_RETRY_AFTER_SECONDS = "30";
+
+    /**
+     * Подсказка клиенту в {@code Retry-After}, когда выгрузка отбита занятостью всех слотов.
+     *
+     * <p>Меньше, чем при остановке: там ждать перезапуска, здесь — завершения чужой выгрузки,
+     * которая уже идёт. Точного числа снова нет и быть не может — сколько осталось идти чужой
+     * выборке, приложение не знает, — но порядок величины другой, и отдавать те же 30 секунд
+     * значило бы держать клиента дольше, чем нужно.
+     */
+    private static final String CAPACITY_RETRY_AFTER_SECONDS = "10";
+
+    /**
+     * Текст отказа по занятости слотов — фиксированный и принадлежит контроллеру, как у соседних
+     * случаев в {@link #mapToResponseStatus}.
+     *
+     * <p>Сообщение исключения сюда не отдаётся сознательно: оно называет настроенное число слотов
+     * и полезно в логе, но в теле ответа это подробность устройства сервера, которую клиент ни на
+     * что употребить не может, а документация начала бы цитировать значение конфигурации как
+     * контракт.
+     */
+    private static final String CAPACITY_REFUSAL_REASON =
+            "Too many concurrent exports are in progress; retry later";
+
     private final JsonMapper objectMapper;
     private final EventLogSearchService searchService;
+    private final CancellationToken shutdownToken;
+    private final ExportConcurrencyLimiter exportLimiter;
 
-    public EventLogController(JsonMapper objectMapper, EventLogSearchService searchService) {
+    public EventLogController(JsonMapper objectMapper, EventLogSearchService searchService,
+                              CancellationToken shutdownToken,
+                              ExportConcurrencyLimiter exportLimiter) {
         this.objectMapper = Objects.requireNonNull(objectMapper);
         this.searchService = Objects.requireNonNull(searchService);
+        this.shutdownToken = Objects.requireNonNull(shutdownToken);
+        this.exportLimiter = Objects.requireNonNull(exportLimiter);
     }
 
     @Operation(summary = "Search event log entries")
@@ -81,18 +125,24 @@ public class EventLogController {
             @RequestParam(name = "from", required = false) String from,
             @RequestParam(name = "to", required = false) String to,
             HttpServletResponse response) throws IOException {
-        if (!SUPPORTED_FORMATS.contains(format.toLowerCase())) {
+        if (!SUPPORTED_FORMATS.contains(format.toLowerCase(Locale.ROOT))) {
             throw new ResponseStatusException(BAD_REQUEST,
                     "Unsupported format: '%s'. Supported formats: %s".formatted(format, SUPPORTED_FORMATS));
         }
 
         try {
-            if ("csv".equalsIgnoreCase(format)) {
-                streamCsv(level, module, event, from, to, response);
-            } else {
-                streamJson(level, module, event, from, to, response);
-            }
-        } catch (DateTimeParseException | IllegalArgumentException | StorageException e) {
+            // Лимитер обнимает всю выгрузку, а не только её начало: слот занят ровно столько,
+            // сколько запрос держит поток Tomcat, — иначе ограничивалась бы частота запусков,
+            // а не число одновременно занятых потоков, то есть не тот ресурс.
+            exportLimiter.run(() -> {
+                if ("csv".equalsIgnoreCase(format)) {
+                    streamCsv(level, module, event, from, to, response);
+                } else {
+                    streamJson(level, module, event, from, to, response);
+                }
+            });
+        } catch (DateTimeParseException | IllegalArgumentException | StorageException
+                 | ExportCancelledException | ExportCapacityExceededException e) {
             throw abortOrMapToStatus(e, response);
         }
     }
@@ -125,13 +175,48 @@ public class EventLogController {
      */
     private ResponseStatusException abortOrMapToStatus(Exception e, HttpServletResponse response)
             throws IOException {
+        boolean cancelled = e instanceof ExportCancelledException;
         if (!response.isCommitted()) {
+            // Заголовки ещё не ушли — отвечаем статусом. reset() снимает буфер и выставленные
+            // потоковой веткой Content-Type/Content-Disposition: без него клиент сохранил бы тело
+            // ошибки под именем events.json / events.csv, а в CSV к нему прилипла бы ещё и
+            // строка заголовков. Делается для любого отказа, а не только для отмены: раньше
+            // CSV до этой ветки не доходил вовсе — сентинел с его flush() коммитил ответ
+            // раньше, — и разбираться, чем «чужие» заголовки в ответе об ошибке лучше здесь,
+            // чем в отменённой выгрузке, не на чем.
+            response.reset();
+            String retryAfter = retryAfterSecondsFor(e);
+            if (retryAfter != null) {
+                response.setHeader(HttpHeaders.RETRY_AFTER, retryAfter);
+            }
             return mapToResponseStatus(e);
         }
-        log.error("Export failed after the response was committed — the body is left incomplete "
-                + "(unterminated JSON array or #ERROR line in CSV) so the client can tell "
-                + "it is not a full export", e);
+        if (cancelled) {
+            log.info("Export cancelled after the response was committed — the body is left "
+                    + "incomplete (unterminated JSON array or #ERROR line in CSV) so the client "
+                    + "can tell it is not a full export");
+        } else {
+            log.error("Export failed after the response was committed — the body is left incomplete "
+                    + "(unterminated JSON array or #ERROR line in CSV) so the client can tell "
+                    + "it is not a full export", e);
+        }
         throw new IOException("Export aborted after response commit", e);
+    }
+
+    /**
+     * Через сколько секунд повторять — или {@code null}, если повторять незачем.
+     *
+     * <p>Отдельный {@code switch} рядом с {@link #mapToResponseStatus}, а не проверка типа по
+     * месту: подсказка о повторе — свойство отказа, такое же как его статус, и держать её в
+     * ветвлении внутри {@code abortOrMapToStatus} значило бы разносить по разным местам два ответа
+     * на один и тот же вопрос «что это за отказ».
+     */
+    private static String retryAfterSecondsFor(Exception e) {
+        return switch (e) {
+            case ExportCancelledException _ -> SHUTDOWN_RETRY_AFTER_SECONDS;
+            case ExportCapacityExceededException _ -> CAPACITY_RETRY_AFTER_SECONDS;
+            default -> null;
+        };
     }
 
     private static ResponseStatusException mapToResponseStatus(Exception e) {
@@ -144,6 +229,10 @@ public class EventLogController {
                     "Storage backend is temporarily unavailable", ex);
             case StorageException ex -> new ResponseStatusException(INTERNAL_SERVER_ERROR,
                     "Failed to query events from storage", ex);
+            case ExportCancelledException ex -> new ResponseStatusException(SERVICE_UNAVAILABLE,
+                    "Server is shutting down; the export was aborted before any data was sent", ex);
+            case ExportCapacityExceededException ex -> new ResponseStatusException(SERVICE_UNAVAILABLE,
+                    CAPACITY_REFUSAL_REASON, ex);
             default -> new ResponseStatusException(INTERNAL_SERVER_ERROR, e.getMessage(), e);
         };
     }
@@ -159,7 +248,7 @@ public class EventLogController {
                 .writeValuesAsArray(response.getOutputStream());
         boolean completed = false;
         try {
-            searchService.exportBatched(level, module, event, from, to,
+            searchService.exportBatched(level, module, event, from, to, shutdownToken,
                     batch -> {
                         try {
                             seqWriter.writeAll(batch);
@@ -192,13 +281,26 @@ public class EventLogController {
     }
 
     /**
-     * Дописывает признак обрыва в CSV.
+     * Дописывает признак обрыва в CSV — но только тогда, когда сказать правду статусом уже нельзя.
+     *
+     * <p>Проверка коммита здесь не оптимизация, а условие работы {@code 503} на незакоммиченном
+     * ответе: {@code flush()} ниже сам коммитит ответ, и безусловный сентинел лишал бы CSV честного
+     * статуса в единственном случае, когда тот ещё доступен. JSON такой проблемы не имеет —
+     * он в буфер только пишет, — и без этой проверки два формата вели бы себя по-разному на одном
+     * и том же отказе.
+     *
+     * <p>Незакоммиченное тело всё равно снимается {@code response.reset()} в
+     * {@link #abortOrMapToStatus}, так что дописывать в него нечего.
      *
      * <p>{@link PrintWriter} глотает {@link IOException}, поэтому запись на уже сломанном
      * соединении безопасна и молча ничего не сделает — проверять {@code checkError()} тут нечего:
      * если сентинел не дошёл, клиент и так увидит оборванный поток.
      */
-    private static void writeCsvAbortSentinel(PrintWriter writer) {
+    private static void writeCsvAbortSentinelIfCommitted(HttpServletResponse response,
+                                                         PrintWriter writer) {
+        if (!response.isCommitted()) {
+            return;
+        }
         writer.println("#ERROR: export aborted before completion");
         writer.flush();
     }
@@ -214,7 +316,7 @@ public class EventLogController {
         writer.println("dateTime,level,event,module,user,status,comment");
 
         try {
-            searchService.exportBatched(level, module, event, from, to,
+            searchService.exportBatched(level, module, event, from, to, shutdownToken,
                     batch -> {
                         for (EventLogEntryDto e : batch) {
                             writer.println(
@@ -231,12 +333,12 @@ public class EventLogController {
                         }
                     });
         } catch (StreamingExportException e) {
-            writeCsvAbortSentinel(writer);
+            writeCsvAbortSentinelIfCommitted(response, writer);
             throw new IOException("CSV streaming export failed: " + e.getMessage(), e.getCause());
         } catch (RuntimeException e) {
             // У CSV нет структурного терминатора, поэтому незавершённость выразить нечем:
             // обрезанный файл выглядит как валидный. Признак обрыва приходится писать в тело.
-            writeCsvAbortSentinel(writer);
+            writeCsvAbortSentinelIfCommitted(response, writer);
             throw e;
         }
 

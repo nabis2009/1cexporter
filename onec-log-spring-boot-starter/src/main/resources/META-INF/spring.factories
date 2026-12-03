@@ -1,2 +1,6 @@
 org.springframework.boot.EnvironmentPostProcessor=\
-  com.onec.log.starter.SchedulerParallelismEnvironmentPostProcessor
+  com.onec.log.starter.SchedulerParallelismEnvironmentPostProcessor,\
+  com.onec.log.starter.LifecycleTimeoutEnvironmentPostProcessor
+
+org.springframework.boot.diagnostics.FailureAnalyzer=\
+  com.onec.log.starter.SchedulerParallelismFailureAnalyzer

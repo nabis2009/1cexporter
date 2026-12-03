@@ -10,7 +10,8 @@
     <div th:replace="~{fragments/page-header :: page-header(
         title=${pageTitle},
         subtitle=${pageSubtitle},
-        actionText=null, actionHref=null)}">
+        actionText=null, actionHref=null,
+        extra=~{dashboard :: #channelBadgeSlot})}">
     </div>
 
     <!-- KPI cards -->
@@ -49,6 +50,12 @@
             <div class="metric-card__header">
                 <span class="metric-card__label">Всего</span>
                 <span class="metric-card__value font-mono" id="kpiTotal">0</span>
+            </div>
+        </div>
+        <div class="card metric-card">
+            <div class="metric-card__header">
+                <span class="metric-card__label">В отказе</span>
+                <span class="metric-card__value font-mono" id="kpiFailing">0</span>
             </div>
         </div>
     </div>
@@ -94,6 +101,19 @@
     </div>
 
 </section>
+
+<!--
+  Состояние канала статуса (GLOSSARY.md). Живёт вне #content: сюда его подставляет
+  page-header через слот extra, а второй раз рисовать его не нужно.
+-->
+<th:block id="channelBadgeSlot">
+    <div class="page-header__actions">
+        <span class="badge badge-muted channel-badge" id="channelBadge">
+            <span class="channel-badge__dot"></span>
+            <span id="channelBadgeText">Подключение</span>
+        </span>
+    </div>
+</th:block>
 
 <th:block id="page-scripts">
     <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>

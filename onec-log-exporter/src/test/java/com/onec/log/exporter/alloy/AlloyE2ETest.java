@@ -5,6 +5,7 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.testkit.TestContainerImages;
 import com.onec.log.testkit.TestDataGenerator;
+import io.opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +18,10 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,6 +88,55 @@ class AlloyE2ETest {
         int port = alloyContainer.getMappedPort(OTLP_HTTP_PORT);
         alloyUrl = "http://" + host + ":" + port;
         logger.info("Alloy available at: {}", alloyUrl);
+    }
+
+    /**
+     * Pins what a real OTLP collector actually answers on the success path (issue #32).
+     *
+     * <p>{@code AlloyStorage} decides whether to parse the body as protobuf from the response's
+     * {@code Content-Type}, allow-by-default: parse unless the header is present and explicitly says
+     * something else. That default was chosen because collectors are known to answer 200 with no
+     * {@code Content-Type} at all, and a deny-by-default gate would have turned partial_success
+     * handling into a silent no-op. This test replaces the assumption with a fact — if a future Alloy
+     * version starts answering {@code application/json} here, the gate stops parsing and this test is
+     * the one that says so.
+     */
+    @Test
+    void collectorResponseIsEitherProtobufOrUnlabelled() throws Exception {
+        byte[] payload = OtlpPayloadBuilder.buildPayload(
+                List.of(TestDataGenerator.builder()
+                        .id(1L)
+                        .dateTime(LocalDateTime.now())
+                        .fileName("test.lgp")
+                        .endPosition(100L)
+                        .lgfEndPosition(200L)
+                        .build()),
+                "test-eventlog", Map.of());
+
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            HttpResponse<byte[]> response = client.send(
+                    HttpRequest.newBuilder()
+                            .uri(URI.create(alloyUrl + "/v1/logs"))
+                            .header("Content-Type", "application/x-protobuf")
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+
+            assertEquals(200, response.statusCode());
+
+            String contentType = response.headers().firstValue("Content-Type").orElse(null);
+            logger.info("Alloy answered 200 with Content-Type={} and a {}-byte body",
+                    contentType, response.body() == null ? 0 : response.body().length);
+
+            assertTrue(contentType == null || contentType.toLowerCase().contains("protobuf"),
+                    "AlloyStorage only parses partial_success when the Content-Type is absent or "
+                            + "protobuf; the collector answered: " + contentType);
+
+            // Whatever the collector sent must be readable by the same parser the storage uses.
+            if (response.body() != null && response.body().length > 0) {
+                assertDoesNotThrow(() -> ExportLogsServiceResponse.parseFrom(response.body()));
+            }
+        }
     }
 
     @Test

@@ -146,7 +146,7 @@ class ElasticSearchStorageTest {
     }
 
     @Test
-    void writeEventLogDataAsync_whenBulkHasErrors_withEmptyItems_shouldSucceed() {
+    void writeEventLogDataAsync_whenBulkHasErrors_withEmptyItems_shouldFailForSpill() {
         // Arrange
         initStorage();
         var items = List.of(createItem(1, "2023-01-10T10:00:00"));
@@ -157,13 +157,16 @@ class ElasticSearchStorageTest {
 
         when(mockClient.bulk(any(BulkRequest.class))).thenReturn(CompletableFuture.completedFuture(errorResponse));
 
-        // Act - with empty items list and errors()=true, extractFailedItems returns empty,
-        // so this is treated as "all succeeded after partial retry" (graceful degradation)
+        // Act - errors()=true with no per-item detail: the response contradicts itself and cannot be
+        // used to decide what was persisted.
         CompletableFuture<Void> future = storage.writeEventLogDataAsync(items);
 
-        // Assert - should complete without exception
-        assertDoesNotThrow(future::join);
-        verify(mockClient, times(1)).bulk(any(BulkRequest.class));
+        // Assert - the batch must fail so FallbackEventLogWriter spills it and the cursor holds.
+        // Previously this asserted success, which advanced the cursor past rejected data.
+        assertThrows(CompletionException.class, future::join);
+        // One retry only, not maximumRetries: nothing was attributed, so retrying the whole batch
+        // blindly would just multiply duplicates.
+        verify(mockClient, times(2)).bulk(any(BulkRequest.class));
     }
 
     @Test

@@ -9,7 +9,7 @@ import jakarta.validation.ConstraintValidatorContext;
  * Реализация {@link ValidStorageUrl} для {@link StorageDto}.
  *
  * <p>Пустой {@code url} пропускается: обязательность поля обеспечивается ниже, в
- * {@code StorageService.validateStorageFields}, и дублировать её здесь значило бы выдавать две
+ * {@code StorageService.validateRequiredFields}, и дублировать её здесь значило бы выдавать две
  * ошибки на одну причину. Неизвестный или отсутствующий {@code type} тоже пропускается — за него
  * отвечает {@code @Pattern} на самом поле.
  */

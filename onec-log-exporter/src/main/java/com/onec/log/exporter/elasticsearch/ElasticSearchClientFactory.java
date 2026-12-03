@@ -5,9 +5,13 @@ import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.rest_client.RestClientTransport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.onec.log.core.util.CredentialMasker;
 import com.onec.log.core.util.ReleasableResource;
 import com.onec.log.core.util.SslUtils;
 import com.onec.log.exporter.auth.AuthenticationType;
+import com.onec.log.exporter.connection.ConnectionManager;
+import com.onec.log.exporter.util.ExceptionUtils;
+import com.onec.log.exporter.util.StorageSslUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpHost;
 import org.apache.http.auth.AuthScope;
@@ -34,8 +38,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Factory for creating and managing Elasticsearch client connections.
  *
  * <p>Encapsulates the connection logic (round-robin node selection, authentication,
- * ping verification, exponential backoff) used by {@link ElasticSearchStorage}
- * and {@link ElasticSearchEventLogQueryService}.
+ * ping verification) used by {@link ElasticSearchStorage} and {@link ElasticSearchEventLogQueryService}:
+ * one connection attempt, a single pass over the nodes; retrying it is up to the caller (GitLab #122).
  *
  * <p>Also provides shared utility methods like {@link #fixIndexName(String)} for index name
  * sanitization across all Elasticsearch components.
@@ -43,10 +47,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ElasticSearchClientFactory {
 
     private static final Logger log = LoggerFactory.getLogger(ElasticSearchClientFactory.class);
-    private static final int MIN_CONNECTION_ATTEMPTS = 10;
-    private static final int NODE_RETRY_MULTIPLIER = 3;
-    private static final long DEFAULT_MAX_RETRY_TIMEOUT_MS = 30_000L;
-    private static final long BASE_DELAY_MS = 1000;
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .findAndRegisterModules()
@@ -56,23 +56,22 @@ public final class ElasticSearchClientFactory {
     }
 
     /**
-     * Attempts to connect to one of the provided Elasticsearch nodes using round-robin selection.
+     * Makes one connection attempt: a single pass over the nodes, each node once, starting from the one
+     * after the node tried last, with no pauses (GitLab #122). Retrying a failed attempt is up to the caller:
+     * a storage's write, the spill replay, the exporters manager, the next query.
      *
      * @param nodes           list of nodes to connect to
-     * @param maxRetryTimeout maximum timeout for connection attempts
+     * @param maxRetryTimeout how long the ping of one node may take
      * @param nodeCounter     shared atomic counter for round-robin node selection
      * @param logPrefix       prefix for log messages to distinguish callers
      * @return a connected {@link ConnectedClient} containing both the async client and low-level client
-     * @throws ElasticSearchStorageException if connection to all nodes fails
+     * @throws ElasticSearchStorageException if no node answers
      */
     public static ConnectedClient connect(List<ElasticSearchNode> nodes,
                                           Duration maxRetryTimeout,
                                           AtomicInteger nodeCounter,
                                           String logPrefix) {
-        int attempts = 0;
-        int maxAttempts = Math.max(MIN_CONNECTION_ATTEMPTS, nodes.size() * NODE_RETRY_MULTIPLIER);
-
-        while (attempts < maxAttempts) {
+        for (int tried = 0; tried < nodes.size(); tried++) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new ElasticSearchStorageException(logPrefix + ": connection interrupted");
             }
@@ -80,11 +79,6 @@ public final class ElasticSearchClientFactory {
             ConnectedClient result = tryConnectToNode(nodes, maxRetryTimeout, nodeCounter, logPrefix);
             if (result != null) {
                 return result;
-            }
-
-            attempts++;
-            if (attempts < maxAttempts) {
-                sleepWithBackoff(attempts - 1, maxRetryTimeout);
             }
         }
 
@@ -100,7 +94,8 @@ public final class ElasticSearchClientFactory {
         ElasticSearchNode candidateNode = nodes.get(index);
 
         String hostUrl = candidateNode.getHost();
-        log.info("{} trying to connect to {}", logPrefix, hostUrl);
+        String loggedHost = CredentialMasker.mask(hostUrl);
+        log.info("{} trying to connect to {}", logPrefix, loggedHost);
 
         HttpHost httpHost = HttpHost.create(hostUrl);
         RestClientBuilder builder = RestClient.builder(httpHost);
@@ -118,16 +113,16 @@ public final class ElasticSearchClientFactory {
                     .value();
 
             if (isAlive) {
-                log.info("{} successfully connected to {}", logPrefix, hostUrl);
+                log.info("{} successfully connected to {}", logPrefix, loggedHost);
                 return new ConnectedClient(localClient, clientHolder.release());
             } else {
-                log.warn("Ping failed for {}", hostUrl);
+                log.warn("Ping failed for {}", loggedHost);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("Connection interrupted for {}: {}", hostUrl, e.getMessage());
+            ConnectionManager.logFailedConnectAttempt(log, loggedHost, e);
         } catch (Exception e) {
-            log.warn("Failed to connect to {}: {}", hostUrl, e.getMessage());
+            ConnectionManager.logFailedConnectAttempt(log, loggedHost, e);
         }
 
         return null;
@@ -158,7 +153,7 @@ public final class ElasticSearchClientFactory {
             configureApiKeyAuth(builder, node);
         }
 
-        boolean hasTruststore = node.getTruststorePath() != null && !node.getTruststorePath().isBlank();
+        boolean hasTruststore = StorageSslUtils.hasTruststore(node);
         if (credentialsProvider != null || disableSslVerification || hasTruststore) {
             final BasicCredentialsProvider finalCredentials = credentialsProvider;
             builder.setHttpClientConfigCallback(httpClientBuilder -> {
@@ -194,32 +189,8 @@ public final class ElasticSearchClientFactory {
             } catch (Exception e) {
                 throw new IllegalStateException("Failed to configure insecure SSL context", e);
             }
-        } else if (node.getTruststorePath() != null && !node.getTruststorePath().isBlank()) {
-            try {
-                java.nio.file.Path path = java.nio.file.Path.of(node.getTruststorePath());
-                char[] password = node.getTruststorePassword() != null
-                        && !node.getTruststorePassword().isEmpty()
-                        ? node.getTruststorePassword().toCharArray()
-                        : null;
-                SSLContext sslContext = SslUtils.createSslContext(path, password);
-                httpClientBuilder.setSSLContext(sslContext);
-            } catch (Exception e) {
-                throw new IllegalStateException("Failed to load truststore: " + node.getTruststorePath(), e);
-            }
-        }
-    }
-
-    private static void sleepWithBackoff(int attempt, Duration maxRetryTimeout) {
-        long maxDelay = maxRetryTimeout != null
-                ? maxRetryTimeout.toMillis()
-                : DEFAULT_MAX_RETRY_TIMEOUT_MS;
-
-        long delay = (long) Math.min(maxDelay, BASE_DELAY_MS * Math.pow(2, attempt));
-
-        try {
-            Thread.sleep(delay);
-        } catch (InterruptedException _) {
-            Thread.currentThread().interrupt();
+        } else if (StorageSslUtils.hasTruststore(node)) {
+            httpClientBuilder.setSSLContext(StorageSslUtils.loadTruststore(node));
         }
     }
 
@@ -241,27 +212,13 @@ public final class ElasticSearchClientFactory {
     /**
      * Checks whether the given exception (or any exception in its cause chain) is a connection error.
      *
-     * <p>Uses iterative traversal with depth limit to avoid {@link StackOverflowError}
-     * in case of cyclic cause chains.
+     * <p>Walks the chain through {@link ExceptionUtils#causeChain}, which ends on a cyclic chain.
      *
      * @param ex the exception to check
      * @return true if a connection-related IOException is found in the cause chain
      */
     public static boolean isConnectionError(Throwable ex) {
-        Throwable current = ex;
-        int depth = 0;
-        while (current != null && depth < 10) {
-            if (current instanceof IOException) {
-                return true;
-            }
-            Throwable cause = current.getCause();
-            if (cause == current) {
-                break;
-            }
-            current = cause;
-            depth++;
-        }
-        return false;
+        return ExceptionUtils.findCause(ex, IOException.class) != null;
     }
 
     /**

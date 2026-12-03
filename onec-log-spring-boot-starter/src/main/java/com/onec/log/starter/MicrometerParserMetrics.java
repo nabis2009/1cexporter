@@ -3,6 +3,7 @@ package com.onec.log.starter;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.onec.log.model.ObjectType;
 import com.onec.log.parser.reader.ParserMetrics;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -12,6 +13,7 @@ import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +31,8 @@ import java.util.function.Supplier;
  *   <li>{@code onec.log.parser.cache.hit.rate} - gauge for LGF cache hit rate (tag: lgf_path)</li>
  *   <li>{@code onec.log.parser.cache.size} - gauge for LGF cache size (tag: lgf_path)</li>
  *   <li>{@code onec.log.parser.cache.evictions} - gauge for LGF cache eviction count (tag: lgf_path)</li>
+ *   <li>{@code onec.log.parser.references.missing} - counter of reference lookups the LGF had nothing for
+ *       (tags: file, type)</li>
  * </ul>
  *
  * <p>Per-file meters (parsed, skipped, duration) are bounded by a Caffeine cache with
@@ -45,6 +49,7 @@ class MicrometerParserMetrics implements ParserMetrics {
     private static final String TAG_FILE = "file";
     private static final String TAG_LGF_PATH = "lgf_path";
     private static final String TAG_REASON = "reason";
+    private static final String TAG_TYPE = "type";
 
     private static final String METRIC_PARSED = "onec.log.parser.events.parsed";
     private static final String METRIC_SKIPPED = "onec.log.parser.events.skipped";
@@ -52,6 +57,8 @@ class MicrometerParserMetrics implements ParserMetrics {
     private static final String METRIC_LOCK_WAIT = "onec.log.reader.lock.wait";
     private static final String METRIC_PARSE_ERRORS = "onec.log.parser.errors";
     private static final String METRIC_ROTATION_FORCED = "onec.log.reader.rotation.forced";
+    private static final String METRIC_DATA_DROPPED = "onec.log.parser.data.dropped";
+    private static final String METRIC_REFERENCES_MISSING = "onec.log.parser.references.missing";
 
     private final MeterRegistry registry;
 
@@ -62,6 +69,10 @@ class MicrometerParserMetrics implements ParserMetrics {
     private final Cache<String, Counter> errorCountersCache;
     /** Bounded cache of forced-rotation counters keyed by file name to cap meter cardinality. */
     private final Cache<String, Counter> rotationCountersCache;
+    /** Bounded cache of dropped-data counters keyed by file name to cap meter cardinality. */
+    private final Cache<String, Counter> droppedCountersCache;
+    /** Bounded cache of missing-reference counters keyed by {@code "lgfPath|type"} to cap meter cardinality. */
+    private final Cache<String, Counter> missingCountersCache;
 
     MicrometerParserMetrics(MeterRegistry registry) {
         this(registry, DEFAULT_MAX_FILES);
@@ -89,31 +100,31 @@ class MicrometerParserMetrics implements ParserMetrics {
         }
         this.fileMetersCache = builder.build();
 
-        var errorBuilder = Caffeine.newBuilder()
-                .maximumSize(maxFiles)
-                .removalListener((String key, Counter counter, RemovalCause cause) -> {
-                    if (counter != null) {
-                        removeMeter(counter.getId());
-                        log.debug("Evicted parser error counter for: {} (cause: {})", key, cause);
-                    }
-                });
-        if (executor != null) {
-            errorBuilder.executor(executor);
-        }
-        this.errorCountersCache = errorBuilder.build();
+        this.errorCountersCache = counterCache(maxFiles, executor, "parser error counter for");
+        this.rotationCountersCache = counterCache(maxFiles, executor, "forced-rotation counter for file");
+        this.droppedCountersCache = counterCache(maxFiles, executor, "dropped-data counter for file");
+        this.missingCountersCache = counterCache(maxFiles, executor, "missing-reference counter for");
+    }
 
-        var rotationBuilder = Caffeine.newBuilder()
+    /**
+     * A bounded cache of counters: an evicted counter is removed from the registry, so the meter cardinality
+     * stays capped.
+     *
+     * @param evicted what the DEBUG line on eviction calls the counter, before its key
+     */
+    private Cache<String, Counter> counterCache(int maxFiles, Executor executor, String evicted) {
+        var builder = Caffeine.newBuilder()
                 .maximumSize(maxFiles)
                 .removalListener((String key, Counter counter, RemovalCause cause) -> {
                     if (counter != null) {
                         removeMeter(counter.getId());
-                        log.debug("Evicted forced-rotation counter for file: {} (cause: {})", key, cause);
+                        log.debug("Evicted {}: {} (cause: {})", evicted, key, cause);
                     }
                 });
         if (executor != null) {
-            rotationBuilder.executor(executor);
+            builder.executor(executor);
         }
-        this.rotationCountersCache = rotationBuilder.build();
+        return builder.build();
     }
 
     private void removeMeter(Meter.Id meterId) {
@@ -137,6 +148,7 @@ class MicrometerParserMetrics implements ParserMetrics {
                 Timer.builder(METRIC_LOCK_WAIT)
                         .description("Time spent waiting for LGP reader lock")
                         .tag(TAG_FILE, f)
+                        .publishPercentiles(0.5, 0.95, 0.99)
                         .register(registry)
         ));
     }
@@ -168,6 +180,32 @@ class MicrometerParserMetrics implements ParserMetrics {
                         .description("Total parse errors (LogParseException) while reading LGP/LGF files")
                         .tag(TAG_FILE, fileName)
                         .tag(TAG_REASON, safeReason)
+                        .register(registry));
+        counter.increment();
+    }
+
+    @Override
+    public void recordDataDropped(String fileName, long droppedChars) {
+        Counter counter = droppedCountersCache.get(fileName, key ->
+                Counter.builder(METRIC_DATA_DROPPED)
+                        .description("Log characters discarded without being parsed: a single node "
+                                + "outgrew the pending-data limit and its buffer was dropped to "
+                                + "prevent OOM")
+                        .baseUnit("characters")
+                        .tag(TAG_FILE, key)
+                        .register(registry));
+        counter.increment(droppedChars);
+    }
+
+    @Override
+    public void recordReferenceMissing(String lgfPath, ObjectType type) {
+        String typeTag = type.name().toLowerCase(Locale.ROOT);
+        Counter counter = missingCountersCache.get(lgfPath + '|' + typeTag, key ->
+                Counter.builder(METRIC_REFERENCES_MISSING)
+                        .description("Reference lookups the LGF file had nothing for, even after a full "
+                                + "read: the event is written with an empty value for that reference")
+                        .tag(TAG_FILE, lgfPath)
+                        .tag(TAG_TYPE, typeTag)
                         .register(registry));
         counter.increment();
     }

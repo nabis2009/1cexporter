@@ -205,7 +205,7 @@ class ClickHouseStorageFactoryBeanTest {
             String result = factory.buildConnectionString("mydb");
 
             assertThat(result)
-                    .contains("Password=pass\\;word;")
+                    .contains("Password=pass%3Bword;")
                     .contains("User=admin;");
         }
     }
@@ -222,7 +222,7 @@ class ClickHouseStorageFactoryBeanTest {
             String result = factory.buildConnectionString("mydb");
 
             assertThat(result)
-                    .contains("Password=pass\\=word;");
+                    .contains("Password=pass%3Dword;");
         }
     }
 
@@ -238,43 +238,21 @@ class ClickHouseStorageFactoryBeanTest {
             String result = factory.buildConnectionString("mydb");
 
             assertThat(result)
-                    .contains("User=user\\;name\\=test;");
+                    .contains("User=user%3Bname%3Dtest;");
         }
     }
 
+    /**
+     * The encoder itself is covered exhaustively in {@code ClickHouseClientTest} — allow-list, UTF-8
+     * reversibility, every character that breaks either parser. What belongs here is only that this
+     * class actually routes its values through it; the per-character cases were duplicated and have
+     * been dropped rather than kept in two places that can disagree.
+     */
     @Test
-    void escapeConnectionStringValueNoSpecialChars() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("simple"))
-                .isEqualTo("simple");
-    }
-
-    @Test
-    void escapeConnectionStringValueWithSemicolon() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("a;b"))
-                .isEqualTo("a\\;b");
-    }
-
-    @Test
-    void escapeConnectionStringValueWithEquals() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("a=b"))
-                .isEqualTo("a\\=b");
-    }
-
-    @Test
-    void escapeConnectionStringValueWithBoth() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("a;b=c"))
-                .isEqualTo("a\\;b\\=c");
-    }
-
-    @Test
-    void escapeConnectionStringValueWithBackslash() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("a\\b"))
-                .isEqualTo("a\\\\b");
-    }
-
-    @Test
-    void escapeConnectionStringValueWithBackslashAndSemicolon() {
-        assertThat(ClickHouseStorageFactoryBean.escapeConnectionStringValue("a\\;b"))
-                .isEqualTo("a\\\\\\;b");
+    void connectionStringValuesGoThroughTheSharedEncoder() {
+        assertThat(ClickHouseStorageFactoryBean.buildBaseConnectionString(
+                "jdbc:clickhouse://host:8123", "user", "p;a=s#w+d пароль"))
+                .isEqualTo("jdbc:clickhouse://host:8123;User=user;"
+                        + "Password=p%3Ba%3Ds%23w%2Bd%20%D0%BF%D0%B0%D1%80%D0%BE%D0%BB%D1%8C;");
     }
 }

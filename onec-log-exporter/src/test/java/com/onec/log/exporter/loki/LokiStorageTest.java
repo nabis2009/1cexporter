@@ -1,15 +1,22 @@
 package com.onec.log.exporter.loki;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import com.onec.log.core.ExportContext;
+import com.onec.log.core.StorageType;
 import com.onec.log.core.exception.StorageException;
+import com.onec.log.exporter.MdcContextManager;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.logstash.LogstashCursorStorage;
+import com.onec.log.exporter.logstash.LogstashStorageException;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
+import com.onec.log.testkit.CapturedLog;
 import com.onec.log.testkit.TestDataGenerator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,12 +28,14 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.helpers.NOPLogger;
 
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -34,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -224,6 +234,25 @@ class LokiStorageTest {
 
         assertThrows(ExecutionException.class, () -> storage.saveEventLogPositionAsync(pos).get());
         verify(cursorStorage, never()).flush();
+    }
+
+    /**
+     * A cursor flush that fails reaches the persister as a failed save, not as a cursor on disk: the
+     * flush used to log and return, and the save completed normally (#138). Pointing the cursor at a
+     * directory makes the write fail deterministically.
+     */
+    @Test
+    void saveEventLogPositionFailsWhenTheCursorFlushFails() throws IOException {
+        Path unwritable = tempDir.resolve("cursor-as-directory");
+        Files.createDirectory(unwritable);
+        storage = new LokiStorage(settings,
+                new LogstashCursorStorage(unwritable, NOPLogger.NOP_LOGGER, null, 1, 1L, 3600),
+                null, metrics, httpClient, node);
+        EventLogPosition pos = new EventLogPosition("test.lgp", 100L, 10L, 1L);
+
+        var thrown = assertThrows(ExecutionException.class,
+                () -> storage.saveEventLogPositionAsync(pos).get(5, TimeUnit.SECONDS));
+        assertInstanceOf(LogstashStorageException.class, thrown.getCause());
     }
 
     @Test
@@ -843,6 +872,43 @@ class LokiStorageTest {
             assertEquals("POST", capturedRequest.method());
         }
 
+        /**
+         * Red without the fix in {@code LokiStorage} push-URL construction: the host was concatenated
+         * with the API path verbatim, so a trailing slash produced
+         * {@code http://localhost:3100//loki/api/v1/push}. Servers usually tolerate the double slash;
+         * a reverse proxy matching an exact route answers 404, which is retried until the node dies.
+         */
+        @Test
+        @SuppressWarnings("unchecked")
+        @DisplayName("Should not emit a double slash when the host ends with one")
+        void shouldNormalizeHostWithTrailingSlash() throws Exception {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(200);
+            when(cursorStorage.savePositionAsync(any(EventLogPosition.class)))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+
+            LokiNode slashed = LokiNode.builder()
+                    .host("http://localhost:3100//")
+                    .authenticationType(AuthenticationType.NONE)
+                    .build();
+            LokiStorageSettings slashedSettings = new LokiStorageSettings();
+            slashedSettings.setNodes(List.of(slashed));
+            slashedSettings.setMaximumRetries(2);
+            slashedSettings.setMaxRetryTimeout(Duration.ofSeconds(5));
+            slashedSettings.setBatchTimeout(Duration.ofSeconds(30));
+            slashedSettings.setCompressionType(CompressionType.NONE);
+
+            storage = new LokiStorage(slashedSettings, cursorStorage, null, metrics, httpClient, slashed);
+            storage.writeEventLogDataAsync(List.of(createTestEvent(1L))).get();
+
+            ArgumentCaptor<HttpRequest> requestCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+            verify(httpClient).sendAsync(requestCaptor.capture(), any(HttpResponse.BodyHandler.class));
+
+            assertEquals("http://localhost:3100/loki/api/v1/push",
+                    requestCaptor.getValue().uri().toString());
+        }
+
         @Test
         @SuppressWarnings("unchecked")
         @DisplayName("Should accept HTTP 204 No Content from Loki")
@@ -893,6 +959,52 @@ class LokiStorageTest {
             HttpClient createHttpClient(LokiNode node) {
                 return mockHttpClient;
             }
+        }
+
+        /**
+         * Red without the masking in {@code AbstractHttpStorage.tryConnectToNextNode}: the node host
+         * was logged verbatim, so basic-auth credentials embedded in the URL — a supported and
+         * documented way to configure Loki/VictoriaLogs — landed in the log in clear text.
+         */
+        @Test
+        @SuppressWarnings("unchecked")
+        @DisplayName("Should not log credentials embedded in the node URL")
+        void shouldMaskCredentialsInConnectionLogs() throws Exception {
+            when(reconnectClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(healthCheckResponse);
+            when(healthCheckResponse.statusCode()).thenReturn(500);
+
+            LokiNode credentialNode = LokiNode.builder()
+                    .host("https://admin:topsecret@localhost:3100")
+                    .authenticationType(AuthenticationType.NONE)
+                    .build();
+            LokiStorageSettings credentialSettings = new LokiStorageSettings();
+            credentialSettings.setNodes(List.of(credentialNode));
+            credentialSettings.setMaximumRetries(0);
+            credentialSettings.setMaxRetryTimeout(Duration.ofMillis(100));
+            credentialSettings.setBatchTimeout(Duration.ofSeconds(5));
+            credentialSettings.setCompressionType(CompressionType.NONE);
+
+            // AbstractHttpStorage falls back to LoggerFactory.getLogger(getClass()), and getClass()
+            // here is the test subclass — not LokiStorage.
+            ch.qos.logback.classic.Logger storageLogger = (ch.qos.logback.classic.Logger)
+                    org.slf4j.LoggerFactory.getLogger(HealthCheckTestStorage.class);
+            ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                    new ch.qos.logback.core.read.ListAppender<>();
+            appender.start();
+            storageLogger.addAppender(appender);
+            try (var testStorage = new HealthCheckTestStorage(credentialSettings, reconnectClient, metrics)) {
+                assertThrows(ExecutionException.class,
+                        () -> testStorage.writeEventLogDataAsync(List.of(createTestEvent(1L))).get());
+            } finally {
+                storageLogger.detachAppender(appender);
+            }
+
+            String logged = appender.list.stream()
+                    .map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                    .reduce("", (a, b) -> a + "\n" + b);
+            assertFalse(logged.contains("topsecret"), "пароль из URL попал в лог: " + logged);
+            assertTrue(logged.contains("admin:***@localhost:3100"), "URL должен быть замаскирован: " + logged);
         }
 
         @Test
@@ -951,6 +1063,47 @@ class LokiStorageTest {
 
     private LokiStorage createTestStorage() {
         return new LokiStorage(settings, cursorStorage, null, metrics, httpClient, node);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void asyncResponseAndRetriesOnForeignThreadCarrySessionMdc() {
+        when(httpResponse.statusCode()).thenReturn(503);
+        when(httpResponse.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k, v) -> true));
+
+        try (var foreignPool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenAnswer(_ -> CompletableFuture.supplyAsync(() -> httpResponse, foreignPool));
+
+            LokiStorageSettings retrySettings = new LokiStorageSettings();
+            retrySettings.setNodes(List.of(node));
+            retrySettings.setMaximumRetries(1);
+            retrySettings.setRetryBaseDelayMs(10);
+            retrySettings.setMaxRetryTimeout(Duration.ofMillis(50));
+            retrySettings.setCompressionType(CompressionType.NONE);
+            storage = new LokiStorage(retrySettings, cursorStorage, null, metrics, httpClient, node);
+            var ctx = new ExportContext("exp-loki", "db_loki", null, StorageType.LOKI);
+
+            try (CapturedLog log = CapturedLog.of(LokiStorage.class)) {
+                MdcContextManager.runWithContext(ctx, () -> {
+                    CompletableFuture<Void> result = storage.writeEventLogDataAsync(List.of(createTestEvent(1L)));
+                    assertTrue(result.isCompletedExceptionally());
+                });
+
+                List<ILoggingEvent> rateLimited = log.events(Level.WARN, "Rate limited");
+                assertEquals(2, rateLimited.size(), "initial attempt + 1 retry");
+                for (ILoggingEvent event : rateLimited) {
+                    assertEquals("exp-loki", event.getMDCPropertyMap().get(MdcContextManager.KEY_EXPORTER_ID));
+                    assertEquals("db_loki", event.getMDCPropertyMap().get(MdcContextManager.KEY_DATABASE_NAME));
+                    assertEquals("loki", event.getMDCPropertyMap().get(MdcContextManager.KEY_STORAGE_TYPE));
+                }
+
+                List<ILoggingEvent> undelivered = log.events(Level.ERROR, "1 items undelivered after 1 retry attempts");
+                assertEquals(1, undelivered.size());
+                assertEquals("exp-loki", undelivered.getFirst().getMDCPropertyMap().get(MdcContextManager.KEY_EXPORTER_ID));
+                assertEquals("db_loki", undelivered.getFirst().getMDCPropertyMap().get(MdcContextManager.KEY_DATABASE_NAME));
+            }
+        }
     }
 
     private LokiStorage createTestStorageWithZeroRetries() {

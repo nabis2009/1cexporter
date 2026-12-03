@@ -135,6 +135,28 @@ class ExporterRegistryServiceTest {
     }
 
     @Test
+    void updateStatus_withUnchangedStatus_shouldNotRewriteExportersFile() throws IOException {
+        var service = new ExporterRegistryService(properties);
+        ExporterRegistrationDto saved = service.save(ExporterRegistrationDto.builder()
+                .type("direct")
+                .path("/path")
+                .name("DB")
+                .status("RUNNING")
+                .build());
+
+        Path file = Path.of(properties.getServer().getExportersFile());
+        var epoch = java.nio.file.attribute.FileTime.from(Instant.EPOCH);
+        Files.setLastModifiedTime(file, epoch);
+
+        ExporterRegistrationDto returned = service.updateStatus(saved.getId(), "RUNNING");
+
+        assertNotNull(returned);
+        assertEquals("RUNNING", returned.getStatus());
+        assertEquals(epoch, Files.getLastModifiedTime(file),
+                "exporters.json must not be rewritten when status did not change (#96)");
+    }
+
+    @Test
     void save_shouldUpdateExistingById() {
         var service = new ExporterRegistryService(properties);
         ExporterRegistrationDto saved = service.save(ExporterRegistrationDto.builder()

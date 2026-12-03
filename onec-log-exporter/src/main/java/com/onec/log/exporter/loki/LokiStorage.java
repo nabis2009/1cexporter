@@ -1,9 +1,11 @@
 package com.onec.log.exporter.loki;
 
+import com.onec.log.core.util.UrlUtils;
 import com.onec.log.exporter.auth.AbstractHttpStorage;
 import com.onec.log.exporter.logstash.LogstashCursorStorage;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.model.EventLogItem;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -199,14 +201,13 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
     }
 
     private CompletableFuture<Void> sendPayloadAsync(List<EventLogItem> entities, int attempt) {
-        return sendPayload(entities)
-                .handle((response, ex) -> handleResponse(response, ex, entities, attempt))
-                .thenCompose(f -> f);
+        LokiConnection connection = connectionManager.getClient();
+        return handleResponseWithMdc(sendPayload(connection, entities),
+                (response, ex) -> handleResponse(response, ex, entities, attempt, connection));
     }
 
-    private CompletableFuture<HttpResponse<String>> sendPayload(List<EventLogItem> entities) {
-        LokiConnection connection = connectionManager.getClient();
-
+    private CompletableFuture<HttpResponse<String>> sendPayload(@Nullable LokiConnection connection,
+                                                                List<EventLogItem> entities) {
         if (connection == null) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("HTTP client is not connected"));
@@ -231,11 +232,11 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
                 };
             }
 
-            String pushUrl = connection.node().getHost() + PUSH_API_PATH;
+            String pushUrl = UrlUtils.join(connection.node().getHost(), PUSH_API_PATH);
 
             HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(pushUrl))
-                    .timeout(batchTimeout)
+                    .timeout(effectiveRequestTimeout(connection.node().getResponseTimeout()))
                     .header("Content-Type", contentType)
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body));
 
@@ -253,11 +254,12 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
     }
 
     private CompletableFuture<Void> handleResponse(HttpResponse<String> response, Throwable ex,
-                                                     List<EventLogItem> entities, int attempt) {
+                                                     List<EventLogItem> entities, int attempt,
+                                                     @Nullable LokiConnection connection) {
         if (ex != null) {
             logger.error("Failed to send payload to Loki (Attempt {}/{}): {}",
                     attempt + 1, maximumRetries + 1, ex.getMessage());
-            return retryWithStrategy(entities, attempt, ex, true);
+            return retryWithStrategy(entities, attempt, ex, connection);
         }
 
         int statusCode = response.statusCode();
@@ -287,6 +289,6 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
                     statusCode, response.body());
         }
         return retryWithStrategy(entities, attempt,
-                new LokiStorageException("Unexpected HTTP status: " + statusCode), true);
+                new LokiStorageException("Unexpected HTTP status: " + statusCode), connection);
     }
 }

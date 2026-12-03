@@ -2,9 +2,13 @@ package com.onec.log.exporter.opensearch;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.onec.log.core.util.CredentialMasker;
 import com.onec.log.core.util.ReleasableResource;
 import com.onec.log.exporter.auth.AuthenticationType;
+import com.onec.log.exporter.connection.ConnectionManager;
 import com.onec.log.core.util.SslUtils;
+import com.onec.log.exporter.util.ExceptionUtils;
+import com.onec.log.exporter.util.StorageSslUtils;
 import org.apache.hc.client5.http.auth.AuthScope;
 import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
 import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
@@ -12,8 +16,10 @@ import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
+import org.apache.hc.core5.function.Callback;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.message.BasicHeader;
+import org.jetbrains.annotations.Nullable;
 import org.opensearch.client.json.jackson.JacksonJsonpMapper;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.opensearch.OpenSearchClient;
@@ -24,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
+import java.nio.channels.ClosedSelectorException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
@@ -34,8 +41,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Factory for creating and managing OpenSearch client connections.
  *
  * <p>Encapsulates the connection logic (round-robin node selection, authentication,
- * ping verification, exponential backoff) used by {@link OpenSearchStorage}
- * and {@link OpenSearchEventLogQueryService}.
+ * ping verification) used by {@link OpenSearchStorage} and {@link OpenSearchEventLogQueryService}:
+ * one connection attempt, a single pass over the nodes; retrying it is up to the caller (GitLab #122).
  *
  * <p>Also provides shared utility methods like {@link #fixIndexName(String)} for index name
  * sanitization across all OpenSearch components.
@@ -43,10 +50,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class OpenSearchClientFactory {
 
     private static final Logger log = LoggerFactory.getLogger(OpenSearchClientFactory.class);
-    private static final int MIN_CONNECTION_ATTEMPTS = 10;
-    private static final int NODE_RETRY_MULTIPLIER = 3;
-    private static final long DEFAULT_MAX_RETRY_TIMEOUT_MS = 30_000L;
-    private static final long BASE_DELAY_MS = 1000;
+    /** The logger the HTTP client's default IO reactor exception callback writes to. */
+    private static final Logger REACTOR_LOG = LoggerFactory.getLogger("org.apache.hc.client5.http.impl.async");
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .findAndRegisterModules()
@@ -56,23 +61,20 @@ public final class OpenSearchClientFactory {
     }
 
     /**
-     * Attempts to connect to one of the provided OpenSearch nodes using round-robin selection.
+     * Makes one connection attempt: a single pass over the nodes, each node once, starting from the one
+     * after the node tried last, with no pauses (GitLab #122). Retrying a failed attempt is up to the caller:
+     * a storage's write, the spill replay, the exporters manager, the next query.
      *
-     * @param nodes           list of nodes to connect to
-     * @param maxRetryTimeout maximum timeout for connection attempts
-     * @param nodeCounter     shared atomic counter for round-robin node selection
-     * @param logPrefix       prefix for log messages to distinguish callers
+     * @param nodes       list of nodes to connect to
+     * @param nodeCounter shared atomic counter for round-robin node selection
+     * @param logPrefix   prefix for log messages to distinguish callers
      * @return a connected {@link ConnectedClient} containing async client and transport
-     * @throws OpenSearchStorageException if connection to all nodes fails
+     * @throws OpenSearchStorageException if no node answers
      */
     public static ConnectedClient connect(List<OpenSearchNode> nodes,
-                                          Duration maxRetryTimeout,
                                           AtomicInteger nodeCounter,
                                           String logPrefix) {
-        int attempts = 0;
-        int maxAttempts = Math.max(MIN_CONNECTION_ATTEMPTS, nodes.size() * NODE_RETRY_MULTIPLIER);
-
-        while (attempts < maxAttempts) {
+        for (int tried = 0; tried < nodes.size(); tried++) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new OpenSearchStorageException(logPrefix + ": connection interrupted");
             }
@@ -81,15 +83,25 @@ public final class OpenSearchClientFactory {
             if (result != null) {
                 return result;
             }
-
-            attempts++;
-            if (attempts < maxAttempts) {
-                sleepWithBackoff(attempts - 1, maxRetryTimeout);
-            }
         }
 
         throw new OpenSearchStorageException(
                 "Failed to connect to any of " + nodes.size() + " OpenSearch nodes (" + logPrefix + ")");
+    }
+
+    /**
+     * Makes one connection attempt, like {@link #connect(List, AtomicInteger, String)}.
+     *
+     * @param maxRetryTimeout ignored
+     * @deprecated since 2.9.0, scheduled for removal in 3.0. {@code maxRetryTimeout} only paced the
+     * connection loop, which is gone (GitLab #122). Use {@link #connect(List, AtomicInteger, String)}.
+     */
+    @Deprecated(since = "2.9.0", forRemoval = true)
+    public static ConnectedClient connect(List<OpenSearchNode> nodes,
+                                          Duration maxRetryTimeout,
+                                          AtomicInteger nodeCounter,
+                                          String logPrefix) {
+        return connect(nodes, nodeCounter, logPrefix);
     }
 
     private static ConnectedClient tryConnectToNode(List<OpenSearchNode> nodes,
@@ -99,7 +111,8 @@ public final class OpenSearchClientFactory {
         OpenSearchNode candidateNode = nodes.get(index);
 
         String hostUrl = candidateNode.getHost();
-        log.info("{} trying to connect to {}", logPrefix, hostUrl);
+        String loggedHost = CredentialMasker.mask(hostUrl);
+        log.info("{} trying to connect to {}", logPrefix, loggedHost);
 
         try {
             HttpHost httpHost = HttpHost.create(hostUrl);
@@ -107,40 +120,88 @@ public final class OpenSearchClientFactory {
                     .builder(httpHost)
                     .setMapper(new JacksonJsonpMapper(MAPPER));
 
-            configureAuthentication(builder, candidateNode);
+            configureHttpClient(builder, candidateNode, OpenSearchClientFactory::logReactorException);
 
             try (var transportHolder = new ReleasableResource<>(builder.build())) {
                 OpenSearchTransport localTransport = transportHolder.get();
                 OpenSearchClient localSyncClient = new OpenSearchClient(localTransport);
                 OpenSearchAsyncClient localAsyncClient = new OpenSearchAsyncClient(localTransport);
 
-                boolean isAlive = localSyncClient.ping().value();
+                boolean isAlive = ping(localSyncClient);
                 if (isAlive) {
-                    log.info("{} successfully connected to {}", logPrefix, hostUrl);
+                    log.info("{} successfully connected to {}", logPrefix, loggedHost);
                     return new ConnectedClient(localAsyncClient, localSyncClient, transportHolder.release());
                 } else {
-                    log.warn("Ping failed for {}", hostUrl);
+                    log.warn("Ping failed for {}", loggedHost);
                 }
             }
         } catch (Exception e) {
-            if (e.getCause() instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            log.warn("Failed to connect to {}: {}", hostUrl, e.getMessage());
+            ConnectionManager.logFailedConnectAttempt(log, loggedHost, e);
         }
 
         return null;
     }
 
+    /**
+     * Pings the node, restoring the interrupt status before the transport is closed.
+     *
+     * <p>The sync ping waits on a future, and an interrupt ends that wait with an {@code InterruptedException},
+     * which clears the status; the transport rethrows it wrapped in a {@code RuntimeException}. Restoring the
+     * status in the {@code catch} of {@link #tryConnectToNode} would be too late: by then try-with-resources
+     * has already closed the transport, and its graceful IO reactor shutdown waits for the request still in
+     * flight — against a node that accepts connections but does not answer, longer than closing the storage
+     * may wait for the connection attempt (GitLab #114). With the status restored first, the transport skips
+     * that wait and closes the IO reactor at once (see {@link #logReactorException}).
+     */
+    private static boolean ping(OpenSearchClient client) throws IOException {
+        try {
+            return client.ping().value();
+        } catch (RuntimeException e) {
+            if (e.getCause() instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * IO reactor exception callback of the clients this factory creates: logs like the client's default
+     * callback, except a closed selector.
+     *
+     * <p>A connection attempt that closing the storage cut short (GitLab #114) closes its transport from an
+     * interrupted thread. The client then skips the graceful shutdown and closes the IO reactor at once,
+     * selector included, while the reactor's own thread is still running. That thread fails to walk the
+     * selector's channels with {@link ClosedSelectorException}, which the default callback logs at ERROR
+     * with a stack trace. Nothing is left open: the immediate shutdown has already closed every channel.
+     * A connected client whose graceful shutdown runs out of time ends the same way.
+     */
+    private static void logReactorException(Exception e) {
+        if (e instanceof ClosedSelectorException) {
+            log.debug("I/O reactor stopped after an immediate shutdown: {}", e.toString());
+        } else {
+            REACTOR_LOG.error(e.getMessage(), e);
+        }
+    }
+
     public static void configureAuthentication(ApacheHttpClient5TransportBuilder builder, OpenSearchNode node) {
+        configureHttpClient(builder, node, null);
+    }
+
+    private static void configureHttpClient(ApacheHttpClient5TransportBuilder builder,
+                                            OpenSearchNode node,
+                                            @Nullable Callback<Exception> reactorExceptionCallback) {
         PoolingAsyncClientConnectionManager connectionManager = buildSslConnectionManager(node);
         try {
             BasicCredentialsProvider credentialsProvider = buildCredentialsProvider(node);
             List<BasicHeader> defaultHeaders = buildApiKeyHeaders(node);
 
-            if (connectionManager != null || credentialsProvider != null || !defaultHeaders.isEmpty()) {
+            if (connectionManager != null || credentialsProvider != null || !defaultHeaders.isEmpty()
+                    || reactorExceptionCallback != null) {
                 builder.setHttpClientConfigCallback(httpClientBuilder -> {
                     applyHttpClientConfig(httpClientBuilder, connectionManager, credentialsProvider, defaultHeaders);
+                    if (reactorExceptionCallback != null) {
+                        httpClientBuilder.setIoReactorExceptionCallback(reactorExceptionCallback);
+                    }
                     return httpClientBuilder;
                 });
             }
@@ -213,41 +274,16 @@ public final class OpenSearchClientFactory {
             }
         }
 
-        if (node.getTruststorePath() != null && !node.getTruststorePath().isBlank()) {
-            try {
-                java.nio.file.Path path = java.nio.file.Path.of(node.getTruststorePath());
-                char[] password = node.getTruststorePassword() != null
-                        && !node.getTruststorePassword().isEmpty()
-                        ? node.getTruststorePassword().toCharArray()
-                        : null;
-                SSLContext sslContext = SslUtils.createSslContext(path, password);
-                return PoolingAsyncClientConnectionManagerBuilder.create()
-                        .setTlsStrategy(ClientTlsStrategyBuilder.create()
-                                .setSslContext(sslContext)
-                                .build())
-                        .build();
-            } catch (Exception e) {
-                throw new IllegalStateException("Failed to load truststore: " + node.getTruststorePath(), e);
-            }
+        if (StorageSslUtils.hasTruststore(node)) {
+            SSLContext sslContext = StorageSslUtils.loadTruststore(node);
+            return PoolingAsyncClientConnectionManagerBuilder.create()
+                    .setTlsStrategy(ClientTlsStrategyBuilder.create()
+                            .setSslContext(sslContext)
+                            .build())
+                    .build();
         }
 
         return null;
-    }
-
-    static long calculateDelay(int attempt, Duration maxRetryTimeout) {
-        long maxDelay = maxRetryTimeout != null
-                ? maxRetryTimeout.toMillis()
-                : DEFAULT_MAX_RETRY_TIMEOUT_MS;
-        return (long) Math.min(maxDelay, BASE_DELAY_MS * Math.pow(2, attempt));
-    }
-
-    static void sleepWithBackoff(int attempt, Duration maxRetryTimeout) {
-        long delay = calculateDelay(attempt, maxRetryTimeout);
-        try {
-            Thread.sleep(delay);
-        } catch (InterruptedException _) {
-            Thread.currentThread().interrupt();
-        }
     }
 
     /**
@@ -268,27 +304,13 @@ public final class OpenSearchClientFactory {
     /**
      * Checks whether the given exception (or any exception in its cause chain) is a connection error.
      *
-     * <p>Uses iterative traversal with depth limit to avoid {@link StackOverflowError}
-     * in case of cyclic cause chains.
+     * <p>Walks the chain through {@link ExceptionUtils#causeChain}, which ends on a cyclic chain.
      *
      * @param ex the exception to check
      * @return true if a connection-related IOException is found in the cause chain
      */
     public static boolean isConnectionError(Throwable ex) {
-        Throwable current = ex;
-        int depth = 0;
-        while (current != null && depth < 10) {
-            if (current instanceof IOException) {
-                return true;
-            }
-            Throwable cause = current.getCause();
-            if (cause == current) {
-                break;
-            }
-            current = cause;
-            depth++;
-        }
-        return false;
+        return ExceptionUtils.findCause(ex, IOException.class) != null;
     }
 
     /**

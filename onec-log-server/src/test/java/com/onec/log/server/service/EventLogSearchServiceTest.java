@@ -1,5 +1,6 @@
 package com.onec.log.server.service;
 
+import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogQueryService;
 import com.onec.log.core.exception.StorageException;
 import com.onec.log.core.exception.StorageTimeoutException;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -95,7 +97,7 @@ class EventLogSearchServiceTest {
         when(queryService.searchEvents(any())).thenReturn(CompletableFuture.completedFuture(result));
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        searchService.exportBatched("Error", null, null, null, null, collected::addAll);
+        searchService.exportBatched("Error", null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertEquals(1, collected.size());
         assertEquals("Ошибка", collected.getFirst().getLevel());
@@ -112,7 +114,7 @@ class EventLogSearchServiceTest {
                 .thenReturn(CompletableFuture.completedFuture(page2));
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        searchService.exportBatched(null, null, null, null, null, collected::addAll);
+        searchService.exportBatched(null, null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertEquals(2, collected.size());
         verify(queryService, times(2)).searchEvents(any());
@@ -123,7 +125,7 @@ class EventLogSearchServiceTest {
         var serviceWithoutQuery = new EventLogSearchService(Optional.empty(), properties);
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        serviceWithoutQuery.exportBatched(null, null, null, null, null, collected::addAll);
+        serviceWithoutQuery.exportBatched(null, null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertTrue(collected.isEmpty());
     }
@@ -141,7 +143,7 @@ class EventLogSearchServiceTest {
                 .thenReturn(CompletableFuture.completedFuture(page2));
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        limitedService.exportBatched(null, null, null, null, null, collected::addAll);
+        limitedService.exportBatched(null, null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertEquals(2, collected.size());
         verify(queryService, times(1)).searchEvents(any());
@@ -160,7 +162,7 @@ class EventLogSearchServiceTest {
                 .thenReturn(CompletableFuture.completedFuture(page2));
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        unlimitedService.exportBatched(null, null, null, null, null, collected::addAll);
+        unlimitedService.exportBatched(null, null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertEquals(4, collected.size());
         verify(queryService, times(2)).searchEvents(any());
@@ -179,7 +181,7 @@ class EventLogSearchServiceTest {
                 .thenReturn(CompletableFuture.completedFuture(page2));
 
         List<EventLogEntryDto> collected = new ArrayList<>();
-        limitedService.exportBatched(null, null, null, null, null, collected::addAll);
+        limitedService.exportBatched(null, null, null, null, null, CancellationToken.NONE, collected::addAll);
 
         assertEquals(4, collected.size());
         verify(queryService, times(2)).searchEvents(any());
@@ -277,10 +279,48 @@ class EventLogSearchServiceTest {
                 .thenReturn(CompletableFuture.failedFuture(cause));
 
         StorageTimeoutException thrown = assertThrows(StorageTimeoutException.class,
-                () -> searchService.exportBatched(null, null, null, null, null, batch -> {}));
+                () -> searchService.exportBatched(null, null, null, null, null, CancellationToken.NONE, batch -> {}));
 
         assertEquals("Storage query timed out", thrown.getMessage());
         assertSame(cause, thrown.getCause());
+    }
+
+    /**
+     * Отмена на границе пакета. Второго запроса к хранилищу быть не должно, а вызывающий обязан
+     * узнать о прекращении: без этого он допишет закрывающую скобку и оборванная выгрузка станет
+     * неотличима от полной — ровно та ошибка, ради которой отмена и заводится.
+     */
+    @Test
+    void exportBatched_shouldStopFetching_whenCancelledBetweenBatches() {
+        var page1 = new EventLogSearchResult(List.of(createTestItem()), 5, 0, 1000);
+        when(queryService.searchEvents(any()))
+                .thenReturn(CompletableFuture.completedFuture(page1));
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<EventLogEntryDto> collected = new ArrayList<>();
+
+        assertThrows(ExportCancelledException.class,
+                () -> searchService.exportBatched(null, null, null, null, null, cancelled::get,
+                        batch -> {
+                            collected.addAll(batch);
+                            cancelled.set(true);
+                        }));
+
+        assertEquals(1, collected.size(), "уже отданный пакет обязан дойти до клиента целиком");
+        verify(queryService, times(1)).searchEvents(any());
+    }
+
+    /** Остановка застала выгрузку до первого запроса — к хранилищу не идём вовсе. */
+    @Test
+    void exportBatched_shouldNotQueryStorage_whenCancelledBeforeStart() {
+        List<EventLogEntryDto> collected = new ArrayList<>();
+
+        assertThrows(ExportCancelledException.class,
+                () -> searchService.exportBatched(null, null, null, null, null, () -> true,
+                        collected::addAll));
+
+        assertTrue(collected.isEmpty());
+        verify(queryService, never()).searchEvents(any());
     }
 
     @Test

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -20,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@SuppressWarnings("removal") // drives the deprecated-for-removal 2.8 confirm(seq, position) (removed in the 3.0 sweep)
 class CursorWatermarkTrackerTest {
 
     private static EventLogPosition pos(long id) {
@@ -243,5 +245,93 @@ class CursorWatermarkTrackerTest {
             len++;
         }
         return len;
+    }
+
+    // --- losses ride the confirmation (GitLab #126, ADR-0012) ------------------------------------
+
+    @Test
+    void lossIsReportedOnlyWhenTheWatermarkMovesPastIt() {
+        var tracker = new CursorWatermarkTracker(null);
+
+        var held = tracker.confirm(1, pos(2), 5);
+        assertNull(held.watermark());
+        assertEquals(0L, held.passedLoss(), "seq 0 still holds the cursor: not lost yet");
+
+        var passed = tracker.confirm(0, pos(1), 0);
+        assertEquals(2L, passed.watermark().getId());
+        assertEquals(5L, passed.passedLoss(), "the watermark moved past seq 1: now it is lost");
+        assertEquals(0L, passed.heldLoss());
+    }
+
+    @Test
+    void sealReturnsTheLossTheWatermarkNeverReachedOnce() {
+        var tracker = new CursorWatermarkTracker(null);
+        tracker.confirm(1, pos(2), 5);
+        tracker.confirm(2, pos(3), 3);
+
+        assertEquals(8L, tracker.seal());
+        assertEquals(0L, tracker.seal(), "idempotent: each lost event is reported once");
+
+        var late = tracker.confirm(0, pos(1), 0);
+        assertEquals(3L, late.watermark().getId(), "the watermark still advances, for diagnostics");
+        assertEquals(0L, late.passedLoss(), "already reported by seal()");
+    }
+
+    @Test
+    void lossConfirmedAfterSealIsHeldEvenWhenTheWatermarkMoves() {
+        var tracker = new CursorWatermarkTracker(null);
+        tracker.seal();
+
+        var advance = tracker.confirm(0, pos(1), 4);
+
+        assertEquals(1L, advance.watermark().getId());
+        assertEquals(0L, advance.passedLoss());
+        assertEquals(4L, advance.heldLoss(), "nothing moves the cursor after seal()");
+    }
+
+    @Test
+    void lateDuplicateLossIsReportedAsPassed() {
+        var tracker = new CursorWatermarkTracker(null);
+        tracker.confirm(0, pos(1), 0);
+
+        var late = tracker.confirm(0, pos(1), 2);
+
+        assertNull(late.watermark());
+        assertEquals(2L, late.passedLoss(), "the watermark is already past it");
+    }
+
+    /**
+     * Exactly once, whatever the order: every lost event comes back either as passed or as held —
+     * through a confirmation or through {@code seal()} — never twice and never not at all.
+     */
+    @Test
+    void everyLostEventIsReportedExactlyOnceForRandomOrdersAndSeals() {
+        Random random = new Random(126);
+        for (int round = 0; round < 500; round++) {
+            int n = 1 + random.nextInt(30);
+            List<Long> order = new ArrayList<>();
+            for (long seq = 0; seq < n; seq++) {
+                order.add(seq);
+            }
+            Collections.shuffle(order, random);
+            int sealAt = random.nextInt(n + 1);
+
+            var tracker = new CursorWatermarkTracker(null);
+            long expected = 0;
+            long reported = 0;
+            for (int i = 0; i < n; i++) {
+                if (i == sealAt) {
+                    reported += tracker.seal();
+                }
+                long seq = order.get(i);
+                int lost = random.nextInt(3) == 0 ? 1 + random.nextInt(9) : 0;
+                expected += lost;
+                var advance = tracker.confirm(seq, pos(seq + 1), lost);
+                reported += advance.passedLoss() + advance.heldLoss();
+            }
+            reported += tracker.seal();
+
+            assertEquals(expected, reported, "round " + round + ", order " + order + ", seal at " + sealAt);
+        }
     }
 }

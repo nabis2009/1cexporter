@@ -10,13 +10,17 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.onec.log.exporter.circuitbreaker.CircuitBreakerTestSupport.failCalls;
 import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("CircuitBreaker")
@@ -61,13 +65,6 @@ class CircuitBreakerTest {
 
             assertEquals("success", result);
             assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
-        }
-
-        @Test
-        @DisplayName("isCallPermitted должен возвращать true в состоянии CLOSED")
-        void isCallPermittedShouldReturnTrueWhenClosed() {
-            CircuitBreaker cb = CircuitBreaker.builder("test").build();
-            assertTrue(cb.isCallPermitted());
         }
 
         @Test
@@ -133,20 +130,6 @@ class CircuitBreakerTest {
         }
 
         @Test
-        @DisplayName("isCallPermitted должен возвращать false в состоянии OPEN")
-        void isCallPermittedShouldReturnFalseWhenOpen() {
-            CircuitBreaker cb = CircuitBreaker.builder("test")
-                    .failureThreshold(1)
-                    .waitDurationInOpenState(Duration.ofSeconds(60))
-                    .build();
-
-            cb.recordFailure();
-
-            assertEquals(CircuitBreaker.State.OPEN, cb.getState());
-            assertFalse(cb.isCallPermitted());
-        }
-
-        @Test
         @DisplayName("Должен переходить в HALF_OPEN после истечения времени ожидания")
         void shouldTransitionToHalfOpenAfterWaitDuration() throws Exception {
             CircuitBreaker cb = CircuitBreaker.builder("test")
@@ -164,8 +147,49 @@ class CircuitBreakerTest {
 
             Thread.sleep(100); // NOSONAR - testing time-based transition
 
-            assertTrue(cb.isCallPermitted());
-            assertEquals(CircuitBreaker.State.HALF_OPEN, cb.getState());
+            assertEquals(CircuitBreaker.State.HALF_OPEN, cb.execute(cb::getState), "the call is the trial");
+        }
+
+        @Test
+        @DisplayName("getProbeState: OPEN до истечения ожидания, HALF_OPEN после — без перехода и без траты пропуска")
+        void probeStateReportsHalfOpenOnceWaitElapsedWithoutSideEffects() throws Exception {
+            CircuitBreaker cb = CircuitBreaker.builder("test")
+                    .failureThreshold(1)
+                    .waitDurationInOpenState(Duration.ofMillis(50))
+                    .permittedCallsInHalfOpen(1)
+                    .build();
+            failCalls(cb, 1);
+
+            assertEquals(CircuitBreaker.State.OPEN, cb.getProbeState(), "wait not elapsed yet");
+
+            Thread.sleep(100); // NOSONAR - testing time-based transition
+
+            assertEquals(CircuitBreaker.State.HALF_OPEN, cb.getProbeState());
+            assertEquals(CircuitBreaker.State.OPEN, cb.getState(), "asking must not transition the breaker");
+            // The single half-open permit is still there: asking did not take it.
+            assertEquals("probe", cb.execute(() -> "probe"));
+            assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
+        }
+
+        /**
+         * The storages report their breaker through {@link CircuitBreakerOwner}; the probe state, not
+         * the raw one, is what keeps an idle exporter's buffer replayed (issue #112). That none of them
+         * goes around it is checked by {@code StorageCircuitBreakerStateTest}.
+         */
+        @Test
+        @DisplayName("CircuitBreakerOwner отдаёт пробное состояние, а не сырое")
+        void ownerReportsProbeState() throws Exception {
+            CircuitBreaker cb = CircuitBreaker.builder("test")
+                    .failureThreshold(1)
+                    .waitDurationInOpenState(Duration.ofMillis(50))
+                    .build();
+            CircuitBreakerOwner owner = () -> cb;
+            failCalls(cb, 1);
+
+            Thread.sleep(100); // NOSONAR - testing time-based transition
+
+            assertEquals(CircuitBreaker.State.OPEN, cb.getState(), "precondition: still OPEN until a call");
+            assertEquals(CircuitBreaker.State.HALF_OPEN, owner.getCircuitBreakerState());
         }
     }
 
@@ -238,62 +262,13 @@ class CircuitBreakerTest {
 
             Thread.sleep(50); // NOSONAR - testing time-based transition
 
-            // isCallPermitted acquires a permit; use it with recordSuccess (not execute)
-            assertTrue(cb.isCallPermitted());  // 1st permit (also transitions OPEN → HALF_OPEN)
-            assertTrue(cb.isCallPermitted());  // 2nd permit
-            assertFalse(cb.isCallPermitted()); // 3rd call rejected — limit reached
+            HeldCall first = HeldCall.start(cb);  // 1st trial (also transitions OPEN → HALF_OPEN)
+            HeldCall second = HeldCall.start(cb); // 2nd trial
+            assertThrows(CircuitBreakerOpenException.class, () -> cb.execute(() -> "third")); // limit reached
 
-            cb.recordSuccess();
-            cb.recordSuccess();
+            first.succeed();
+            second.succeed();
             assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
-        }
-    }
-
-    @Nested
-    @DisplayName("Методы recordSuccess/recordFailure")
-    class RecordMethods {
-
-        @Test
-        @DisplayName("recordFailure должен увеличивать счётчик ошибок")
-        void recordFailureShouldIncrementFailureCount() {
-            CircuitBreaker cb = CircuitBreaker.builder("test")
-                    .failureThreshold(3)
-                    .build();
-
-            cb.recordFailure();
-            assertEquals(1, cb.getFailureCount());
-
-            cb.recordFailure();
-            assertEquals(2, cb.getFailureCount());
-        }
-
-        @Test
-        @DisplayName("recordFailure должен открывать circuit при достижении порога")
-        void recordFailureShouldOpenCircuitAtThreshold() {
-            CircuitBreaker cb = CircuitBreaker.builder("test")
-                    .failureThreshold(2)
-                    .build();
-
-            cb.recordFailure();
-            assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
-
-            cb.recordFailure();
-            assertEquals(CircuitBreaker.State.OPEN, cb.getState());
-        }
-
-        @Test
-        @DisplayName("recordSuccess должен сбрасывать счётчик ошибок")
-        void recordSuccessShouldResetFailureCount() {
-            CircuitBreaker cb = CircuitBreaker.builder("test")
-                    .failureThreshold(3)
-                    .build();
-
-            cb.recordFailure();
-            cb.recordFailure();
-            assertEquals(2, cb.getFailureCount());
-
-            cb.recordSuccess();
-            assertEquals(0, cb.getFailureCount());
         }
     }
 
@@ -323,6 +298,82 @@ class CircuitBreakerTest {
         }
     }
 
+    /**
+     * Ручной API публичен до 3.0 (#125). Исход, записанный руками, не привязан ни к какому вызову и идёт в счёт
+     * того состояния, которое circuit breaker видит сейчас: в HALF_OPEN — текущего эпизода.
+     */
+    @Nested
+    @DisplayName("Ручной API (deprecated до 3.0)")
+    @SuppressWarnings("removal")
+    class DeprecatedManualApi {
+
+        @Test
+        @DisplayName("isCallPermitted: true в CLOSED, false в OPEN")
+        void isCallPermittedFollowsState() {
+            CircuitBreaker cb = CircuitBreaker.builder("test")
+                    .failureThreshold(1)
+                    .waitDurationInOpenState(Duration.ofSeconds(60))
+                    .build();
+            assertTrue(cb.isCallPermitted());
+
+            cb.recordFailure();
+
+            assertEquals(CircuitBreaker.State.OPEN, cb.getState());
+            assertFalse(cb.isCallPermitted());
+        }
+
+        @Test
+        @DisplayName("В CLOSED recordFailure идёт в порог, recordSuccess сбрасывает счётчик неудач")
+        void recordedOutcomesInClosed() {
+            CircuitBreaker cb = CircuitBreaker.builder("test").failureThreshold(3).build();
+
+            cb.recordFailure();
+            cb.recordFailure();
+            assertEquals(2, cb.getFailureCount());
+
+            cb.recordSuccess();
+            assertEquals(0, cb.getFailureCount());
+        }
+
+        @Test
+        @DisplayName("В HALF_OPEN ручные удачи идут в счёт текущего эпизода и закрывают circuit breaker")
+        void recordedSuccessesCloseHalfOpen() throws Exception {
+            CircuitBreaker cb = openWithElapsedWait();
+
+            assertTrue(cb.isCallPermitted()); // also transitions OPEN → HALF_OPEN
+            assertTrue(cb.isCallPermitted());
+            assertFalse(cb.isCallPermitted(), "both trial calls are taken");
+
+            cb.recordSuccess();
+            assertEquals(CircuitBreaker.State.HALF_OPEN, cb.getState());
+            cb.recordSuccess();
+            assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
+        }
+
+        @Test
+        @DisplayName("В HALF_OPEN ручная неудача снова размыкает circuit breaker")
+        void recordedFailureReopensHalfOpen() throws Exception {
+            CircuitBreaker cb = openWithElapsedWait();
+            assertTrue(cb.isCallPermitted());
+
+            cb.recordFailure();
+
+            assertEquals(CircuitBreaker.State.OPEN, cb.getState());
+        }
+
+        /** Разомкнут, ожидание истекло, проб — две. */
+        private static CircuitBreaker openWithElapsedWait() throws InterruptedException {
+            CircuitBreaker cb = CircuitBreaker.builder("test")
+                    .failureThreshold(1)
+                    .waitDurationInOpenState(Duration.ofMillis(50))
+                    .permittedCallsInHalfOpen(2)
+                    .build();
+            failCalls(cb, 1);
+            Thread.sleep(100); // NOSONAR - testing time-based transition
+            return cb;
+        }
+    }
+
     @Nested
     @DisplayName("Потокобезопасность")
     class ThreadSafety {
@@ -337,42 +388,16 @@ class CircuitBreakerTest {
                         .permittedCallsInHalfOpen(2)
                         .build();
 
-                cb.recordFailure();
+                failCalls(cb, 1);
                 assertEquals(CircuitBreaker.State.OPEN, cb.getState());
 
                 Thread.sleep(5); // NOSONAR - testing time-based transition
 
-                assertTrue(cb.isCallPermitted());
-                assertTrue(cb.isCallPermitted());
+                HeldCall success = HeldCall.start(cb);
+                HeldCall failure = HeldCall.start(cb);
                 assertEquals(CircuitBreaker.State.HALF_OPEN, cb.getState());
 
-                CountDownLatch startLatch = new CountDownLatch(1);
-                CountDownLatch doneLatch = new CountDownLatch(2);
-
-                Thread.ofVirtual().start(() -> {
-                    try {
-                        startLatch.await();
-                        cb.recordSuccess();
-                    } catch (InterruptedException _) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-
-                Thread.ofVirtual().start(() -> {
-                    try {
-                        startLatch.await();
-                        cb.recordFailure();
-                    } catch (InterruptedException _) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-
-                startLatch.countDown();
-                assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+                endTogether(success::succeed, failure::fail);
 
                 CircuitBreaker.State finalState = cb.getState();
                 assertTrue(finalState == CircuitBreaker.State.OPEN || finalState == CircuitBreaker.State.CLOSED,
@@ -389,37 +414,14 @@ class CircuitBreakerTest {
                         .waitDurationInOpenState(Duration.ofSeconds(60))
                         .build();
 
-                cb.recordFailure();
+                failCalls(cb, 1);
                 assertEquals(1, cb.getFailureCount());
                 assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
 
-                CountDownLatch startLatch = new CountDownLatch(1);
-                CountDownLatch doneLatch = new CountDownLatch(2);
+                HeldCall success = HeldCall.start(cb);
+                HeldCall failure = HeldCall.start(cb);
 
-                Thread.ofVirtual().start(() -> {
-                    try {
-                        startLatch.await();
-                        cb.recordSuccess();
-                    } catch (InterruptedException _) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-
-                Thread.ofVirtual().start(() -> {
-                    try {
-                        startLatch.await();
-                        cb.recordFailure();
-                    } catch (InterruptedException _) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-
-                startLatch.countDown();
-                assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+                endTogether(success::succeed, failure::fail);
 
                 CircuitBreaker.State finalState = cb.getState();
                 if (finalState == CircuitBreaker.State.OPEN) {
@@ -472,6 +474,100 @@ class CircuitBreakerTest {
             assertEquals(threads * callsPerThread, successCount.get());
             assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
         }
+
+        @Test
+        @DisplayName("Размыкание из CLOSED не позволяет параллельному вызову пропустить ожидание OPEN (#127)")
+        void openingFromClosedNeverSkipsOpenWait() throws Exception {
+            for (int iteration = 0; iteration < 500; iteration++) {
+                AtomicInteger halfOpenTransitions = new AtomicInteger(0);
+                CircuitBreaker cb = CircuitBreaker.builder("open-wait-race-" + iteration)
+                        .failureThreshold(1)
+                        .waitDurationInOpenState(Duration.ofSeconds(60))
+                        .build();
+                cb.setMetricsListener(new CircuitBreaker.MetricsListener() {
+                    @Override
+                    public void onCall(CircuitBreaker.CallOutcome outcome) {
+                        // not asserted
+                    }
+
+                    @Override
+                    public void onTransition(CircuitBreaker.State from, CircuitBreaker.State to) {
+                        if (to == CircuitBreaker.State.HALF_OPEN) {
+                            halfOpenTransitions.incrementAndGet();
+                        }
+                    }
+                });
+
+                CountDownLatch start = new CountDownLatch(1);
+                AtomicInteger probeSawHalfOpen = new AtomicInteger(0);
+                Thread tripper = Thread.ofVirtual().start(() -> {
+                    try {
+                        start.await();
+                        failCalls(cb, 1);
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                Thread caller = Thread.ofVirtual().start(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 20; i++) {
+                            if (cb.getProbeState() == CircuitBreaker.State.HALF_OPEN) {
+                                probeSawHalfOpen.incrementAndGet();
+                            }
+                            try {
+                                cb.execute(() -> {
+                                    throw new IllegalStateException("neutral");
+                                }, _ -> false);
+                            } catch (CircuitBreakerOpenException _) {
+                                // expected while OPEN
+                            } catch (Exception _) {
+                                // neutral outcome in CLOSED — does not reset failureCount
+                            }
+                        }
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                start.countDown();
+                assertTrue(tripper.join(Duration.ofSeconds(5)));
+                assertTrue(caller.join(Duration.ofSeconds(5)));
+
+                assertEquals(0, halfOpenTransitions.get(),
+                        "waitDurationInOpenState=60s must never transition to HALF_OPEN immediately");
+                assertEquals(0, probeSawHalfOpen.get(),
+                        "getProbeState() must never observe OPEN before openedAt is stamped");
+                assertEquals(CircuitBreaker.State.OPEN, cb.getState());
+            }
+        }
+    }
+
+    /** Ends two held calls from two threads at once, so that their outcomes race. */
+    private static void endTogether(HeldCallEnd first, HeldCallEnd second) throws Exception {
+        CountDownLatch startLatch = new CountDownLatch(1);
+        List<Exception> errors = new CopyOnWriteArrayList<>();
+        List<Thread> threads = new ArrayList<>();
+        for (HeldCallEnd end : List.of(first, second)) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                try {
+                    startLatch.await();
+                    end.run();
+                } catch (Exception e) {
+                    errors.add(e);
+                }
+            }));
+        }
+        startLatch.countDown();
+        for (Thread thread : threads) {
+            assertTrue(thread.join(Duration.ofSeconds(5)));
+        }
+        assertTrue(errors.isEmpty(), errors::toString);
+    }
+
+    @FunctionalInterface
+    private interface HeldCallEnd {
+        void run() throws Exception;
     }
 
     @Nested
@@ -747,12 +843,12 @@ class CircuitBreakerTest {
                     .meterRegistry(registry)
                     .build();
 
-            cb.recordFailure();
+            failCalls(cb, 1);
             assertEquals(CircuitBreaker.State.OPEN, cb.getState());
 
-            assertFalse(cb.isCallPermitted());
-            assertFalse(cb.isCallPermitted());
-            assertFalse(cb.isCallPermitted());
+            for (int i = 0; i < 3; i++) {
+                assertThrows(CircuitBreakerOpenException.class, () -> cb.execute(() -> "rejected"));
+            }
 
             Counter rejectedCounter = registry.get("onec.log.circuit.breaker.calls")
                     .tag("name", "test-rejected")
@@ -770,7 +866,7 @@ class CircuitBreakerTest {
                     .meterRegistry(registry)
                     .build();
 
-            cb.recordFailure();
+            failCalls(cb, 1);
 
             try {
                 cb.execute(() -> "should not run");
@@ -788,20 +884,18 @@ class CircuitBreakerTest {
         @DisplayName("Два CB с разными именами имеют независимые метрики")
         void shouldHaveIndependentMetricsForDifferentCircuitBreakers() {
             CircuitBreaker cb1 = CircuitBreaker.builder("cb-alpha")
-                    .failureThreshold(2)
+                    .failureThreshold(3)
                     .meterRegistry(registry)
                     .build();
 
             CircuitBreaker cb2 = CircuitBreaker.builder("cb-beta")
-                    .failureThreshold(2)
+                    .failureThreshold(3)
                     .meterRegistry(registry)
                     .build();
 
-            cb1.recordFailure();
-            cb1.recordFailure();
-            cb1.recordFailure();
+            failCalls(cb1, 3);
 
-            cb2.recordFailure();
+            failCalls(cb2, 1);
 
             Counter failures1 = registry.get("onec.log.circuit.breaker.failures")
                     .tag("name", "cb-alpha")
@@ -848,17 +942,17 @@ class CircuitBreakerTest {
         }
 
         @Test
-        @DisplayName("recordSuccess и recordFailure корректно обновляют метрики")
-        void shouldTrackManualRecordMethods() {
+        @DisplayName("Удачи и неудачи execute обновляют метрики")
+        void shouldTrackMixedOutcomes() throws Exception {
             CircuitBreaker cb = CircuitBreaker.builder("test-manual")
                     .failureThreshold(5)
                     .meterRegistry(registry)
                     .build();
 
-            cb.recordSuccess();
-            cb.recordSuccess();
-            cb.recordFailure();
-            cb.recordSuccess();
+            cb.execute(() -> "result1");
+            cb.execute(() -> "result2");
+            failCalls(cb, 1);
+            cb.execute(() -> "result3");
 
             Counter callsSuccess = registry.get("onec.log.circuit.breaker.calls")
                     .tag("name", "test-manual")
@@ -886,7 +980,7 @@ class CircuitBreakerTest {
                     .meterRegistry(registry)
                     .build();
 
-            cb.recordFailure(); // CLOSED -> OPEN
+            failCalls(cb, 1); // CLOSED -> OPEN
             assertEquals(CircuitBreaker.State.OPEN, cb.getState());
 
             cb.reset(); // administrative reset, no transition metric

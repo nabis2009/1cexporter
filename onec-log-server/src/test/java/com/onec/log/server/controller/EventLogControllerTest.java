@@ -1,5 +1,8 @@
 package com.onec.log.server.controller;
 
+import com.onec.log.core.CancellationToken;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 import tools.jackson.databind.json.JsonMapper;
 import com.onec.log.core.exception.StorageException;
 import com.onec.log.core.exception.StorageTimeoutException;
@@ -7,6 +10,10 @@ import com.onec.log.core.exception.StorageUnavailableException;
 import com.onec.log.server.dto.EventLogEntryDto;
 import com.onec.log.server.dto.EventLogPageDto;
 import com.onec.log.server.service.EventLogSearchService;
+import com.onec.log.server.service.ExportConcurrencyLimiter;
+import com.onec.log.starter.OnecLogProperties;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import com.onec.log.server.service.ExportCancelledException;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,11 +48,17 @@ class EventLogControllerTest {
 
     private final JsonMapper objectMapper = JsonMapper.builder().build();
 
+    /** Флаг остановки под контролем теста: по умолчанию опущен, поднимается только там, где нужен. */
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+
     private EventLogController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new EventLogController(objectMapper, searchService);
+        // Лимит по умолчанию: юнит-тесты идут по одной выгрузке за раз, отбить их нечем, и
+        // подменять лимитер здесь нечего — проверяется поведение контроллера, а не лимита.
+        controller = new EventLogController(objectMapper, searchService, shuttingDown::get,
+                new ExportConcurrencyLimiter(new OnecLogProperties(), new SimpleMeterRegistry()));
     }
 
     @Test
@@ -131,7 +144,8 @@ class EventLogControllerTest {
         when(response.isCommitted()).thenReturn(false);
         doThrow(new StorageException("backend exploded"))
                 .when(searchService).exportBatched(
-                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
 
         ResponseStatusException exception = assertThrows(ResponseStatusException.class,
                 () -> controller.export("json", null, null, null, null, null, response));
@@ -156,7 +170,8 @@ class EventLogControllerTest {
         when(response.isCommitted()).thenReturn(true);
         doThrow(new StorageException("backend exploded mid-stream"))
                 .when(searchService).exportBatched(
-                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
 
         IOException thrown = assertThrows(IOException.class,
                 () -> controller.export("json", null, null, null, null, null, response));
@@ -175,7 +190,8 @@ class EventLogControllerTest {
         when(response.isCommitted()).thenReturn(true);
         doThrow(new StorageException("backend exploded mid-stream"))
                 .when(searchService).exportBatched(
-                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
 
         assertThrows(IOException.class,
                 () -> controller.export("csv", null, null, null, null, null, response));
@@ -187,7 +203,8 @@ class EventLogControllerTest {
         when(response.getOutputStream()).thenReturn(outputStream);
         doThrow(new StorageTimeoutException("Query timed out"))
                 .when(searchService).exportBatched(
-                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
 
         ResponseStatusException exception = assertThrows(ResponseStatusException.class,
                 () -> controller.export("json", null, null, null, null, null, response));
@@ -233,11 +250,12 @@ class EventLogControllerTest {
                 .level("Ошибка")
                 .build();
         doAnswer(invocation -> {
-            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(5);
+            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(6);
             consumer.accept(List.of(entry));
             return null;
         }).when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
         when(response.getOutputStream()).thenReturn(outputStream);
 
         controller.export("json", null, null, null, null, null, response);
@@ -259,11 +277,12 @@ class EventLogControllerTest {
                 .comment("Test")
                 .build();
         doAnswer(invocation -> {
-            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(5);
+            Consumer<List<EventLogEntryDto>> consumer = invocation.getArgument(6);
             consumer.accept(List.of(entry));
             return null;
         }).when(searchService).exportBatched(
-                isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                isNull(), isNull(), isNull(), isNull(), isNull(),
+                any(CancellationToken.class), any(Consumer.class));
 
         StringWriter stringWriter = new StringWriter();
         when(response.getWriter()).thenReturn(new PrintWriter(stringWriter));
@@ -283,10 +302,102 @@ class EventLogControllerTest {
         when(response.getOutputStream()).thenReturn(outputStream);
         doThrow(new StorageUnavailableException("Unavailable"))
                 .when(searchService).exportBatched(
-                        isNull(), isNull(), isNull(), isNull(), isNull(), any(Consumer.class));
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
 
         assertThrows(ResponseStatusException.class,
                 () -> controller.export("json", null, null, null, null, null, response));
+    }
+
+    /**
+     * Остановка застала выгрузку до коммита заголовков — единственный момент, когда клиенту ещё
+     * можно сказать правду статусом, а не оборванным телом.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void export_shouldReturn503WithRetryAfter_whenCancelledBeforeCommit() throws IOException {
+        when(response.getOutputStream()).thenReturn(outputStream);
+        when(response.isCommitted()).thenReturn(false);
+        doThrow(new ExportCancelledException("Export cancelled after 0 record(s)"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+                () -> controller.export("json", null, null, null, null, null, response));
+
+        assertEquals(503, exception.getStatusCode().value());
+        verify(response).reset();
+        verify(response).setHeader("Retry-After", "30");
+    }
+
+    /** После коммита статус уже ушёл — остаётся признак неполноты в теле, как и при отказе. */
+    @SuppressWarnings("unchecked")
+    @Test
+    void exportCsv_shouldLeaveBodyIncomplete_whenCancelledAfterCommit() throws IOException {
+        StringWriter body = new StringWriter();
+        when(response.getWriter()).thenReturn(new PrintWriter(body));
+        when(response.isCommitted()).thenReturn(true);
+        doThrow(new ExportCancelledException("Export cancelled after 1000 record(s)"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
+
+        assertThrows(IOException.class,
+                () -> controller.export("csv", null, null, null, null, null, response));
+
+        assertTrue(body.toString().contains("#ERROR: export aborted before completion"),
+                "клиент обязан увидеть, что выгрузка неполная");
+    }
+
+    /**
+     * Тот же размен для отказа хранилища, а не только для отмены. До условного сентинела CSV
+     * отдавал здесь {@code 200} с {@code #ERROR}-строкой — {@code flush()} коммитил ответ раньше,
+     * чем ветка статуса успевала сработать, — то есть расходился и с JSON, и с контрактом в
+     * {@code docs/API.md} («Прерывание до первого байта отдаётся обычным статусом»).
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void exportCsv_shouldReturnStatus_whenStorageFailsBeforeCommit() throws IOException {
+        StringWriter body = new StringWriter();
+        when(response.getWriter()).thenReturn(new PrintWriter(body));
+        when(response.isCommitted()).thenReturn(false);
+        doThrow(new StorageException("backend exploded"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+                () -> controller.export("csv", null, null, null, null, null, response));
+
+        assertEquals(500, exception.getStatusCode().value());
+        assertFalse(body.toString().contains("#ERROR"),
+                "до коммита признак неполноты не нужен — статус говорит точнее");
+        verify(response).reset();
+    }
+
+    /**
+     * CSV не должен разменивать честный статус на сентинел: {@code flush()} при записи сентинела
+     * коммитит ответ, и безусловная запись отняла бы у незакоммиченного CSV тот самый 503,
+     * который JSON в этой же ситуации получает.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void exportCsv_shouldPreferStatusOverSentinel_whenNotYetCommitted() throws IOException {
+        StringWriter body = new StringWriter();
+        when(response.getWriter()).thenReturn(new PrintWriter(body));
+        when(response.isCommitted()).thenReturn(false);
+        doThrow(new ExportCancelledException("Export cancelled after 0 record(s)"))
+                .when(searchService).exportBatched(
+                        isNull(), isNull(), isNull(), isNull(), isNull(),
+                        any(CancellationToken.class), any(Consumer.class));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+                () -> controller.export("csv", null, null, null, null, null, response));
+
+        assertEquals(503, exception.getStatusCode().value());
+        assertFalse(body.toString().contains("#ERROR"),
+                "сентинел закоммитил бы ответ и отнял возможность ответить статусом");
     }
 
     @Test

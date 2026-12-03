@@ -41,7 +41,8 @@ public class BracketsListReader implements AutoCloseable {
         }
         VECTOR_API_AVAILABLE = available;
         if (!available) {
-            logger.info("Vector API (jdk.incubator.vector) is not available, using scalar fallback");
+            logger.warn("Vector API (jdk.incubator.vector) is not available, using scalar fallback; "
+                    + "start JVM with --add-modules=jdk.incubator.vector for SIMD acceleration");
         }
     }
 
@@ -181,6 +182,16 @@ public class BracketsListReader implements AutoCloseable {
                 incompleteNode = buffered;
                 yield null;
             }
+            case ParseResult.Oversized(var droppedChars) -> {
+                // The buffer is gone either way — the guard exists to prevent OOM. What changes is
+                // that the caller learns about it now, with the amount, instead of seeing an EOF and
+                // an unrelated I/O error on the following call.
+                ioErrorOccurred = true;
+                throw new OversizedNodeException(
+                        "Pending data exceeded max size (" + maxPendingDataSize
+                                + "), discarded " + droppedChars + " buffered characters to prevent OOM",
+                        droppedChars);
+            }
             case ParseResult.Empty _ -> null;
         };
     }
@@ -196,6 +207,9 @@ public class BracketsListReader implements AutoCloseable {
         record CompleteNode(StringBuilder content) implements ParseResult {}
         record IncompleteNode(StringBuilder buffered) implements ParseResult {}
         record Empty() implements ParseResult {}
+
+        /** A single node outgrew the pending-data limit; its buffer was discarded. */
+        record Oversized(long droppedChars) implements ParseResult {}
     }
 
     /**
@@ -452,10 +466,9 @@ public class BracketsListReader implements AutoCloseable {
                 return new ParseResult.Empty();
             }
             if (nodeBuffer.length() > maxPendingDataSize) {
-                logger.warn("Pending data exceeded max size ({}), clearing buffer to prevent OOM",
-                        maxPendingDataSize);
-                ioErrorOccurred = true;
-                return new ParseResult.Empty();
+                // Reported as its own result, not as Empty: Empty maps to null, and null is how the
+                // reader signals end of file, so a discarded chunk used to read as a clean EOF.
+                return new ParseResult.Oversized(nodeBuffer.length());
             }
             return new ParseResult.IncompleteNode(nodeBuffer);
         }

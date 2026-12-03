@@ -234,6 +234,11 @@ class ElasticSearchE2ETest extends AbstractElasticsearchE2ETest {
                 false
         ));
         settings.setIndex(testIndex);
+        // Own cursor document per test: the class-wide default (.event-log-cursors/current_position)
+        // was shared by every test, and the ones saving id 2 after another saved id 10 only passed
+        // while the cursor could roll backwards (GitLab #50). Production isolates the same way, by
+        // the per-exporter storageQualifier.
+        settings.setCursorIndex(".cursor-" + UUID.randomUUID().toString().substring(0, 8));
         settings.setSeparation("M");
         settings.setMaximumRetries(2);
         settings.setMaxRetryTimeout(Duration.ofSeconds(10));

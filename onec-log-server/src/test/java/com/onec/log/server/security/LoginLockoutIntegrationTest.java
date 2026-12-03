@@ -8,8 +8,6 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 
 import java.io.IOException;
 import java.net.URI;
@@ -17,8 +15,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
 
@@ -50,14 +46,6 @@ class LoginLockoutIntegrationTest {
 
     @LocalServerPort
     private int port;
-
-    @DynamicPropertySource
-    static void usersFile(DynamicPropertyRegistry registry) throws IOException {
-        Path directory = Files.createTempDirectory("lockout-it");
-        directory.toFile().deleteOnExit();
-        registry.add("onec.log.security.users-file",
-                () -> directory.resolve("users.json").toString());
-    }
 
     @TestConfiguration
     static class TestConfig {

@@ -7,12 +7,8 @@ import org.slf4j.LoggerFactory;
 import com.onec.log.exporter.auth.AbstractStorageNode;
 
 import javax.net.ssl.SSLContext;
-import java.io.IOException;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.GeneralSecurityException;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -120,25 +116,11 @@ public final class HttpClientFactory {
             return;
         }
 
-        if (node.getTruststorePath() == null || node.getTruststorePath().isBlank()) {
+        if (!StorageSslUtils.hasTruststore(node)) {
             return;
         }
 
-        Path path = Path.of(node.getTruststorePath());
-        if (!Files.exists(path)) {
-            throw new IllegalStateException("Truststore file not found: " + node.getTruststorePath());
-        }
-        try {
-            char[] password = node.getTruststorePassword() != null
-                    && !node.getTruststorePassword().isEmpty()
-                    ? node.getTruststorePassword().toCharArray()
-                    : null;
-            SSLContext sslContext = SslUtils.createSslContext(path, password);
-            builder.sslContext(sslContext);
-        } catch (GeneralSecurityException | IOException e) {
-            throw new IllegalStateException(
-                    "Failed to load truststore '" + node.getTruststorePath() + "': " + e.getMessage(), e);
-        }
+        builder.sslContext(StorageSslUtils.loadTruststore(node));
     }
 
     /**

@@ -15,6 +15,9 @@ public interface ConverterMetrics {
     /**
      * Records the duration of a conversion attempt, regardless of outcome.
      *
+     * <p>Not called for a node too short to be an event: it is rejected before conversion starts,
+     * and only {@link #recordConversionFailure} sees it.
+     *
      * @param fileName   the name of the LGP file being converted
      * @param durationMs time spent converting this event in milliseconds
      */
@@ -28,7 +31,14 @@ public interface ConverterMetrics {
     void recordReferenceTimeout(String fileName);
 
     /**
-     * Records a failed conversion (any exception except timeout).
+     * Records a failed conversion: an event the converter could not turn into an item and skipped,
+     * so the cursor moves past it and the event is lost. That is a node too short to be an event, a
+     * missing or malformed event date, a field parse error, or an unexpected exception.
+     *
+     * <p>Not called for a reference resolution timeout ({@link #recordReferenceTimeout}: the event is
+     * re-read), an interrupt or a cancellation (nothing about the event failed), a failure of the reference
+     * resolution or an {@link Error} (the session fails and the next one re-reads the event, ADR-0016,
+     * ADR-0017), or a poison skip ({@link #recordPoisonSkipped}).
      *
      * @param fileName the name of the LGP file being converted
      */

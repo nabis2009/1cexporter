@@ -27,6 +27,8 @@ class EventLogExporterSettingsTest {
         assertThat(settings.getShutdownForceTimeoutSec()).isEqualTo(5);
         assertThat(settings.getIdlePauseMs()).isEqualTo(500);
         assertThat(settings.getReferenceResolutionTimeoutSec()).isEqualTo(5);
+        assertThat(settings.getLgfCacheMaxSize()).isEqualTo(10_000);
+        assertThat(settings.getLgfCacheTtlSec()).isEqualTo(3_600);
     }
 
     @ParameterizedTest
@@ -142,5 +144,35 @@ class EventLogExporterSettingsTest {
         var settings = new EventLogExporterSettings();
         assertThatThrownBy(() -> settings.setReferenceResolutionTimeoutSec(value))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1, -100})
+    void lgfCacheMaxSizeRejectsInvalidValues(int value) {
+        var settings = new EventLogExporterSettings();
+        assertThatThrownBy(() -> settings.setLgfCacheMaxSize(value))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void lgfCacheMaxSizeAcceptsPositiveValue() {
+        var settings = new EventLogExporterSettings();
+        settings.setLgfCacheMaxSize(50_000);
+        assertThat(settings.getLgfCacheMaxSize()).isEqualTo(50_000);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1, -60})
+    void lgfCacheTtlSecRejectsInvalidValues(long value) {
+        var settings = new EventLogExporterSettings();
+        assertThatThrownBy(() -> settings.setLgfCacheTtlSec(value))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void lgfCacheTtlSecAcceptsPositiveValue() {
+        var settings = new EventLogExporterSettings();
+        settings.setLgfCacheTtlSec(7_200);
+        assertThat(settings.getLgfCacheTtlSec()).isEqualTo(7_200);
     }
 }

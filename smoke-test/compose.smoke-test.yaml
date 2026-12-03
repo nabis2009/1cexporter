@@ -5,6 +5,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${CI_HARBOR_DOCKERHUB:-docker.io}/library/eclipse-temurin:25-jre
     environment:
       ONEC_LOG_PORTION: 1000
       ONEC_LOG_LOAD_ARCHIVE: "true"
@@ -30,7 +32,7 @@ services:
       victorialogs:
         condition: service_started
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
       interval: 5s
       timeout: 5s
       retries: 30

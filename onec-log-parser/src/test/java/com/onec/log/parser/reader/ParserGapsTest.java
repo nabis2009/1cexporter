@@ -2,10 +2,12 @@ package com.onec.log.parser.reader;
 
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.exception.LogFileNotFoundException;
+import com.onec.log.core.exception.LogParseException;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.ObjectType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -19,11 +21,49 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 class ParserGapsTest {
 
     @TempDir
     Path tempDir;
+
+    /**
+     * A node that outgrows the pending-data limit must be reported as data loss, with the amount, and
+     * must not look like end of file.
+     *
+     * <p>Red without the change: {@code BracketsListReader} discarded the buffer and returned
+     * {@code null}, which is exactly how {@code LgpReader} signals EOF — the caller stopped reading
+     * the file, recorded nothing, and the real error only surfaced on the next call as a generic
+     * {@code reason="read"} parse error.
+     */
+    @Test
+    void oversizedNodeIsReportedAsLossNotEndOfFile() throws IOException {
+        Path lgfFile = tempDir.resolve("1Cv8.lgf");
+        Files.writeString(lgfFile, "{}");
+
+        // A node that never closes: the buffer grows past the limit and gets discarded.
+        Path lgpFile = tempDir.resolve("oversized.lgp");
+        Files.writeString(lgpFile, "{" + "A".repeat(12 * 1024 * 1024));
+
+        ParserMetrics metrics = mock(ParserMetrics.class);
+        try (LgfReader lgfReader = new LgfReader(lgfFile.toString());
+             LgpReader reader = new LgpReader(new LgpReaderConfig(
+                     lgpFile.toString(), ZoneId.systemDefault(), lgfReader, LocalDateTime.MIN,
+                     5, metrics, null, null))) {
+
+            assertThatThrownBy(() -> reader.readNextEventLogItem(() -> false))
+                    .as("отброшенные данные не должны выглядеть как конец файла")
+                    .isInstanceOf(LogParseException.class);
+
+            ArgumentCaptor<Long> dropped = ArgumentCaptor.forClass(Long.class);
+            verify(metrics).recordDataDropped(eq("oversized.lgp"), dropped.capture());
+            assertThat(dropped.getValue()).isGreaterThan(10L * 1024 * 1024);
+            verify(metrics).recordParseError("oversized.lgp", "oversized");
+        }
+    }
 
     @Test
     void testLgpReaderCancellation() throws IOException {

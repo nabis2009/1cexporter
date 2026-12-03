@@ -4,11 +4,14 @@ import com.onec.log.exporter.auth.AbstractBulkStorage;
 import com.onec.log.exporter.auth.AbstractStorageSettings;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.util.IndexGroupingUtils.IndexBatch;
+import com.onec.log.exporter.util.StorageUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.opensearch.OpenSearchClient;
+import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch._types.Refresh;
+import org.opensearch.client.opensearch._types.VersionType;
 import org.opensearch.client.opensearch.core.BulkRequest;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.GetRequest;
@@ -18,6 +21,7 @@ import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
 import org.opensearch.client.opensearch.indices.ExistsIndexTemplateRequest;
 import org.opensearch.client.opensearch.indices.PutIndexTemplateRequest;
 import org.opensearch.client.transport.OpenSearchTransport;
+import org.opensearch.client.transport.httpclient5.ResponseException;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -99,7 +103,7 @@ public class OpenSearchStorage
                                                                       Duration maxRetryTimeout,
                                                                       AtomicInteger nodeIndex,
                                                                       String indexName) {
-        return OpenSearchClientFactory.connect(nodes, maxRetryTimeout, nodeIndex, indexName);
+        return OpenSearchClientFactory.connect(nodes, nodeIndex, indexName);
     }
 
     @Override
@@ -163,8 +167,9 @@ public class OpenSearchStorage
                 .id(cursorId)
                 .build();
 
+        CompletableFuture<EventLogPosition> read;
         try {
-            return client.get(request, CursorDoc.class)
+            read = client.get(request, CursorDoc.class)
                     .thenApply(response -> {
                         if (response.found()) {
                             CursorDoc doc = response.source();
@@ -173,15 +178,13 @@ public class OpenSearchStorage
                             }
                         }
                         return null;
-                    })
-                    .exceptionally(ex -> {
-                        logger.warn("Failed to read event log position from OpenSearch: {}", ex.getMessage());
-                        return null;
                     });
         } catch (IOException e) {
-            logger.warn("Failed to read event log position from OpenSearch: {}", e.getMessage());
-            return CompletableFuture.completedFuture(null);
+            // The request never left this process; classified alongside the async failures so that a
+            // transport error is not mistaken for "there is no cursor" (GitLab #74).
+            read = CompletableFuture.failedFuture(e);
         }
+        return completeCursorRead(read);
     }
 
     /**
@@ -191,32 +194,67 @@ public class OpenSearchStorage
      * is unnecessary and was the dominant cost of cursor persistence (~12.5 ms per save in benchmarks).
      * Durability is preserved by the default {@code index.translog.durability=request}, which fsyncs
      * the translog before the index call returns.
+     *
+     * <p>The write is conditioned on the position id as the external document version, so OpenSearch
+     * itself refuses one that would move the cursor backwards — see the contract on
+     * {@code AbstractBulkStorage#doSavePosition} and {@code externalCursorVersion} for why the condition
+     * has to be applied by the cluster and not by a local guard (GitLab #50).
      */
     @Override
     protected CompletableFuture<Void> doSavePosition(OpenSearchClientFactory.ConnectedClient connected,
                                                       String cursorIdx, String cursorId, CursorDoc doc) {
         OpenSearchAsyncClient client = connected.asyncClient();
 
-        IndexRequest<CursorDoc> request = new IndexRequest.Builder<CursorDoc>()
+        IndexRequest.Builder<CursorDoc> builder = new IndexRequest.Builder<CursorDoc>()
                 .index(cursorIdx)
                 .id(cursorId)
                 .document(doc)
-                .refresh(Refresh.False)
-                .build();
-
-        try {
-            return client.index(request)
-                    .orTimeout(getMaxRetryTimeoutMs(), TimeUnit.MILLISECONDS)
-                    .handle((_, ex) -> {
-                        if (ex != null) {
-                            logger.warn("Failed to save event log position to OpenSearch: {}", ex.getMessage());
-                        }
-                        return null;
-                    });
-        } catch (IOException e) {
-            logger.warn("Failed to save event log position to OpenSearch: {}", e.getMessage());
-            return CompletableFuture.completedFuture(null);
+                .refresh(Refresh.False);
+        Long version = externalCursorVersion(doc);
+        if (version != null) {
+            builder.versionType(VersionType.External).version(version);
         }
+        IndexRequest<CursorDoc> request = builder.build();
+
+        CompletableFuture<?> save;
+        try {
+            save = client.index(request).orTimeout(getMaxRetryTimeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (IOException e) {
+            // The request never left this process; classified alongside the async failures so it is not
+            // reported to the persister as a written cursor (GitLab #75), mirroring doReadPosition.
+            save = CompletableFuture.failedFuture(e);
+        }
+        return completeCursorSave(save, doc);
+    }
+
+    /**
+     * The status is read from both shapes the client produces, because they are not
+     * interchangeable and each covers one of the two cursor operations.
+     *
+     * <p>A cursor read that the cluster answers with an error comes back decoded, as an
+     * {@link OpenSearchException}. A cursor <em>write</em> refused by the monotonic guard does not:
+     * the 409 arrives undecoded, as the transport's {@link ResponseException}, which carries only the
+     * raw status. Reading only the first shape left every refused write classified as an unknown
+     * failure — harmless while {@code completeCursorSave} reported both outcomes as success, and a
+     * spurious cursor failure the moment it stopped (GitLab #75).
+     */
+    @Override
+    protected int httpStatusOf(Throwable cause) {
+        if (cause instanceof OpenSearchException ose) {
+            return ose.status();
+        }
+        if (cause instanceof ResponseException re) {
+            return re.status();
+        }
+        return NO_HTTP_STATUS;
+    }
+
+    @Override
+    protected String errorTypeOf(Throwable cause) {
+        if (cause instanceof OpenSearchException ose && ose.error() != null) {
+            return ose.error().type();
+        }
+        return null;
     }
 
     @Override
@@ -259,10 +297,14 @@ public class OpenSearchStorage
 
     private BulkItemResult toBulkItemResult(BulkResponseItem item) {
         var error = item.error();
+        // Status is consulted alongside the error object: a 429/503 rejection can arrive without one,
+        // and treating that as a success let rejected documents slip past silently. Rule shared with
+        // the OpenSearch/Elasticsearch twin via StorageUtils so the two cannot drift.
+        int status = item.status();
         return new BulkItemResult(
                 item.id(),
-                error != null,
-                error != null ? error.reason() : null
+                StorageUtils.isBulkItemFailure(error != null, status),
+                error != null ? error.reason() : "HTTP " + status
         );
     }
 

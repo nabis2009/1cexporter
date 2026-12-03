@@ -1,5 +1,6 @@
 package com.onec.log.manager;
 
+import com.onec.log.core.EventLogExporterSettings;
 import com.onec.log.core.StorageType;
 import com.onec.log.exporter.elasticsearch.ElasticSearchNode;
 import lombok.Data;
@@ -33,10 +34,13 @@ public class Configuration {
     private int shutdownGracefulTimeoutSec = 30;
     private int shutdownForceTimeoutSec = 5;
     private int restartDelaySec = 5;
+    private int maxRestartDelaySec = 300;
     private int retryAttempts = 3;
     private long retryBaseDelayMs = 1000;
     private long idlePauseMs = 500;
     private long referenceResolutionTimeoutSec = 5;
+    private int lgfCacheMaxSize = EventLogExporterSettings.DEFAULT_LGF_CACHE_MAX_SIZE;
+    private long lgfCacheTtlSec = EventLogExporterSettings.DEFAULT_LGF_CACHE_TTL_SEC;
     private long busyLeaseMs = 30_000;
     private String logPath = DEFAULT_LOG_PATH;
     private int logRetentionDays = 30;
@@ -71,10 +75,13 @@ public class Configuration {
                 ", shutdownGracefulTimeoutSec=" + shutdownGracefulTimeoutSec +
                 ", shutdownForceTimeoutSec=" + shutdownForceTimeoutSec +
                 ", restartDelaySec=" + restartDelaySec +
+                ", maxRestartDelaySec=" + maxRestartDelaySec +
                 ", retryAttempts=" + retryAttempts +
                 ", retryBaseDelayMs=" + retryBaseDelayMs +
                 ", idlePauseMs=" + idlePauseMs +
                 ", referenceResolutionTimeoutSec=" + referenceResolutionTimeoutSec +
+                ", lgfCacheMaxSize=" + lgfCacheMaxSize +
+                ", lgfCacheTtlSec=" + lgfCacheTtlSec +
                 ", logPath='" + logPath + '\'' +
                 ", logRetentionDays=" + logRetentionDays +
                 ", logMaxFileSizeMb=" + logMaxFileSizeMb +

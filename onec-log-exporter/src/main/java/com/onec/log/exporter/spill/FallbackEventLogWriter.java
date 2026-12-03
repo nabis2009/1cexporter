@@ -4,7 +4,6 @@ import com.onec.log.core.EventLogPositionReader;
 import com.onec.log.core.EventLogPositionWriter;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.exporter.MdcContextManager;
-import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.retry.RetryExhaustedException;
 import com.onec.log.exporter.util.ExceptionUtils;
@@ -14,14 +13,11 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.onec.log.core.exception.StorageException;
-
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
@@ -30,10 +26,14 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Decorator over {@link EventLogWriter} providing graceful degradation via disk spill.
  *
- * <p>When the primary storage writer fails with {@link RetryExhaustedException} or
- * {@link CircuitBreakerOpenException}, this decorator transparently redirects the batch
- * to a {@link DiskSpillWriter} instead of losing the data. A {@link SpillReplayService}
- * runs in the background to replay spilled data when storage recovers.
+ * <p>When the primary storage writer fails with any exception, this decorator transparently
+ * redirects the batch to a {@link DiskSpillWriter} instead of failing the write; the write fails
+ * only when the spill buffer does not accept the batch either (see {@code isSpillable}). A
+ * {@link SpillReplayService} runs in the background to replay spilled data when storage recovers.
+ *
+ * <p>The decorator counts no loss. A batch neither the primary write nor the spill took is reported
+ * by failing the write, and {@code EventLogExporter} accounts it: only the exporter knows whether the
+ * cursor moves past the batch, and until it does the batch is not lost but re-read (ADR-0012).
  *
  * <p>If the primary writer also implements {@link EventLogPositionReader}, position
  * reading is delegated to it.
@@ -92,7 +92,7 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * @param primaryWriter  the primary storage writer
      * @param spillWriter    the disk spill writer for buffering on failure
      * @param replayService  the service replaying spilled data
-     * @param metrics        export metrics for recording lost events; may be null
+     * @param metrics        export metrics for the close drain; may be null
      * @param destination    storage backend name for metrics tagging; may be null
      */
     public FallbackEventLogWriter(EventLogWriter primaryWriter,
@@ -109,7 +109,7 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * @param primaryWriter  the primary storage writer
      * @param spillWriter    the disk spill writer for buffering on failure
      * @param replayService  the service replaying spilled data
-     * @param metrics        export metrics for recording lost events; may be null
+     * @param metrics        export metrics for the close drain; may be null
      * @param destination    storage backend name for metrics tagging; may be null
      * @param logger         logger to use; if null, a default logger is created
      */
@@ -128,7 +128,7 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * @param primaryWriter  the primary storage writer
      * @param spillWriter    the disk spill writer for buffering on failure
      * @param replayService  the service replaying spilled data
-     * @param metrics        export metrics for recording lost events; may be null
+     * @param metrics        export metrics for the close drain; may be null
      * @param destination    storage backend name for metrics tagging; may be null
      * @param logger         logger to use; if null, a default logger is created
      * @param closeBudget    time limits for {@link #close()}; see {@link CloseBudget}
@@ -163,6 +163,9 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
                 handleWriteFailure(entities, e);
                 return CompletableFuture.completedFuture(null); // unreachable — handleWriteFailure always throws
             }
+            // A side branch, not a stage of the result: it only tells replay that the storage takes
+            // data (ADR-0008), and must neither delay the result nor turn into a failure of it.
+            future.thenRun(replayService::recordAcceptance);
             // whenComplete is a stage below exceptionally, so it cannot run until handleWriteFailure has
             // returned or thrown — that is, until trySpillToDisk has fsynced. close() therefore never
             // races the very spill it is waiting for. It also leaves the exception unchanged: the action
@@ -230,12 +233,25 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
     }
 
     /**
-     * Attaches the per-session {@link SpillWatermarkCoordinator} to the replay service so replayed
-     * (and evicted) spill files advance the cursor watermark. See {@code docs/design/spill-rpo.md}.
+     * Attaches the per-session {@link SpillWatermarkCoordinator} to both sides of the spill path:
+     * the writer, so every committed file is claimed before it becomes visible, and the replay
+     * service, so replayed (and evicted) files advance the cursor watermark. See
+     * {@code docs/design/spill-rpo.md}.
+     *
+     * <p>Order matters. On attach the writer is wired first: with replay wired first, a file could be
+     * committed while the writer still had no listener, yet replay would already report its delivery
+     * against the coordinator — the unclaimed-file window this coordinator exists to close. On detach
+     * the order is reversed for the same reason.
      *
      * @param coordinator the coordinator, or {@code null} to detach
      */
     public void attachSpillCoordinator(@Nullable SpillWatermarkCoordinator coordinator) {
+        if (coordinator == null) {
+            replayService.setSpillWatermarkCoordinator(null);
+            spillWriter.setCommitListener(null);
+            return;
+        }
+        spillWriter.setCommitListener(coordinator.commitListener());
         replayService.setSpillWatermarkCoordinator(coordinator);
     }
 
@@ -258,7 +274,7 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * a bounded chance to settle. A write abandoned at the forced-shutdown deadline settles whenever
      * the storage finally answers, and its {@code exceptionally} stage then needs a spill buffer that
      * still accepts — closing the buffer first (as this method used to) guaranteed the batch was
-     * counted lost instead (issue #38). Closing the primary first is what usually settles those
+     * not spilled (issue #38). Closing the primary first is what usually settles those
      * futures in the first place: a pool shutdown or a torn-down channel fails them immediately.
      *
      * <p>The wait is bounded and does <em>not</em> get its own budget: it spends what is left of the
@@ -273,8 +289,8 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * {@code discardRemainingQueue} has emptied the queue under that same lock — but a batch claimed
      * earlier can still reach the writer here, because {@code awaitTermination} may have expired. Such
      * a batch takes the same terminal path as a drain that ran out of budget: {@code SpillClosedException},
-     * accounted loudly. Guarding the write path instead would re-open issue #37 from the other side —
-     * see the note on {@link #trySpillToDisk}.
+     * logged loudly and reported to the exporter as a failed write. Guarding the write path instead would
+     * re-open issue #37 from the other side — see the note on {@link #trySpillToDisk}.
      */
     @Override
     public void close() throws Exception {
@@ -397,20 +413,19 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
                 case SKIPPED -> logger.warn(
                         "Skipping the in-flight drain for {} with {} write(s) still in flight: the {}ms "
                                 + "close budget was already spent ({}ms elapsed). Their batches can no "
-                                + "longer be spilled and are counted lost — raise onec.log.shutdown.* or "
-                                + "speed up spill replay.",
+                                + "longer be spilled — raise onec.log.shutdown.* or speed up spill replay.",
                         destination, outstanding, closeBudget.budgetMs(), elapsedMs);
                 case EXPIRED -> logger.warn(
                         "Closing the spill buffer for {} with {} write(s) still in flight after {}ms{} — "
-                                + "batches failing from now on can no longer be spilled and are counted "
-                                + "lost. Raise onec.log.spill.close-drain-timeout-ms if this repeats.",
+                                + "batches failing from now on can no longer be spilled. "
+                                + "Raise onec.log.spill.close-drain-timeout-ms if this repeats.",
                         destination, outstanding, drainMs,
                         drainMs < closeBudget.drainTimeoutMs()
                                 ? " (cut short by the " + closeBudget.budgetMs() + "ms close budget)"
                                 : "");
                 case INTERRUPTED -> logger.warn(
                         "Interrupted while draining {} in-flight write(s) for {} — closing the spill "
-                                + "buffer now; batches settling after this point are counted lost",
+                                + "buffer now; batches settling after this point can no longer be spilled",
                         outstanding, destination);
                 default -> { /* DONE handled above */ }
             }
@@ -427,6 +442,15 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      */
     public CloseBudget getCloseBudget() {
         return closeBudget;
+    }
+
+    /**
+     * Returns the replay settings this writer's buffer runs with.
+     *
+     * @return the settings of the wrapped {@link SpillReplayService}
+     */
+    public SpillReplayService.Settings getReplaySettings() {
+        return replayService.getSettings();
     }
 
     /**
@@ -454,65 +478,73 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
 
     private void handleWriteFailure(List<EventLogItem> entities, Throwable throwable) {
         Throwable cause = ExceptionUtils.unwrapCompletion(throwable);
-        if (isRetriable(cause)) {
+        if (isSpillable(cause)) {
             Path spillFile = trySpillToDisk(entities, cause);
             if (spillFile != null) {
                 throw new SpilledToBufferException(entities.size(), cause, spillFile);
             }
-            recordLostItems(entities.size());
             // Non-retryable: storage write AND disk spill both failed terminally. The
             // exporter's retry layer must not re-attempt this batch — retrying would
             // re-run the already-failing primary write with backoff (throughput collapse
-            // during an outage) and re-count the same lost items on every attempt.
+            // during an outage) and re-run the spill on every attempt. The exporter accounts the
+            // batch, once, from this failure.
             throw new RetryExhaustedException("Storage write failed and spill to disk also failed, "
-                    + entities.size() + " items lost", cause);
+                    + entities.size() + " items not spilled", cause);
         } else {
-            logger.error("Write failed with non-retriable error, {} items lost", entities.size(), cause);
-            recordLostItems(entities.size());
-            // Terminal: the cause is non-retriable, so re-throwing the original exception would
-            // let the retry layer (which only treats RetryExhaustedException / CircuitBreakerOpen /
-            // SpilledToBuffer as non-retryable) re-attempt the batch and re-count the same lost
-            // items on every attempt. Surface it as RetryExhaustedException — symmetric with the
-            // spill-fail branch above — so the retry layer stops immediately after one accounting.
-            throw new RetryExhaustedException("Non-retriable write failure, "
-                    + entities.size() + " items lost", cause);
+            // No stack trace: the exporter fails the session on this Error, and the manager logs it with
+            // the failure — or the exporter does, when the session was stopping (ADR-0013). A write that
+            // settles after the exporter stopped waiting for it leaves only this line; a deterministic
+            // Error shows again in the next session, in full.
+            logger.error("Write failed with an Error, {} items not spilled: {}: {}", entities.size(),
+                    cause.getClass().getSimpleName(), cause.getMessage());
+            // Terminal: the cause is not spillable. Surfaced as RetryExhaustedException, symmetric with
+            // the spill-fail branch above, so that the retry layer stops at once; it would also stop on
+            // the Error itself now, but this keeps the decorator's outcome one type. The exporter takes
+            // the Error out of this wrapper — RetryStrategy#reportedError looks through it — and fails
+            // the session on it, leaving the batch for the next session to re-read (ADR-0013).
+            throw new RetryExhaustedException("Unspillable write failure, "
+                    + entities.size() + " items not spilled", cause);
         }
     }
 
     /**
-     * Whether the batch may be spilled rather than counted lost.
+     * Whether the batch goes to the spill buffer rather than failing the write terminally: every
+     * {@link Exception} does.
      *
-     * <p>{@link RejectedExecutionException} is here for a narrow race, not for a routine path: every
-     * backend answers a post-{@code close()} write with its own {@code StorageException} (checked
-     * against ClickHouse, ES/OS, Logstash, Loki/Alloy/VictoriaLogs and File), which the clause above
-     * already admits. What is not covered is a submit that loses the race with the executor's shutdown
-     * — the guard read {@code closed == false} just before {@code close()} flipped it — and a storage
-     * built with an external executor that its owner shuts down. It also means a merely saturated
-     * executor with an abort policy now spills instead of losing, holding the cursor until replay:
-     * the same trade {@code StorageException} already makes.
+     * <p>The rule is that a batch the storage did not accept fails the write only when the spill buffer
+     * does not accept it either (ADR-0007); whether it is then lost is the exporter's call (ADR-0012).
+     * A closed list of exception types used to stand here, which made every storage responsible for
+     * translating its failures into one of them; ClickHouse surfaced its ordinary outage as a raw
+     * {@code SQLException} and lost every batch until its breaker opened (issue #109). Classifying
+     * failures instead does not work: the ClickHouse driver reports every server error under one
+     * SQLState, and a broken schema or a refused login is not a hopeless batch — the operator fixes it
+     * and the replay delivers.
+     *
+     * <p>The price is the hopeless batch, one the storage will never accept because of its data: it
+     * lands in the buffer and holds the cursor until replay has seen the storage reject it while
+     * accepting other data often enough to quarantine it (ADR-0008) — or, with quarantine disabled,
+     * until the TTL evicts it.
+     *
+     * <p>{@code StorageException.isRetryable()} has no say here. It means "do not repeat it now and do
+     * not count it against the breaker", not "do not spill it" — HTTP storages spill their 4xx.
+     *
+     * <p>An {@link Error} is excluded: the JVM itself is failing, and writing to disk from inside it is
+     * nothing to count on. The batch is not lost for that: the exporter fails the session on the Error
+     * and does not confirm the batch, so the next session re-reads it (ADR-0013).
      */
-    private static boolean isRetriable(Throwable cause) {
-        return cause instanceof RetryExhaustedException
-                || cause instanceof CircuitBreakerOpenException
-                || cause instanceof StorageException
-                || cause instanceof RejectedExecutionException;
-    }
-
-    private void recordLostItems(int count) {
-        if (metrics != null && destination != null) {
-            metrics.recordLostItems(destination, count);
-        }
+    private static boolean isSpillable(Throwable cause) {
+        return cause instanceof Exception;
     }
 
     /**
      * Writes the batch to the spill buffer, returning {@code null} when it did not get there.
      *
-     * <p>{@code null} means a terminal drop, and {@link #handleWriteFailure} accounts it. Every
-     * failure of {@code spillWriter.write} must therefore end up here rather than propagating:
-     * an exception escaping this method escapes {@code writeEventLogDataAsync} too, and
-     * {@code EventLogExporter.classifyFailure} answers a failure from this class with {@code LOST}
-     * <em>without</em> counting, trusting the decorator to have done it. So an escape is not a
-     * loud failure — it is a silent one, with the cursor advancing past the batch (issue #37).
+     * <p>{@code null} means a terminal drop, and {@link #handleWriteFailure} reports it to the
+     * exporter as a non-retryable failure. Every failure of {@code spillWriter.write} must therefore
+     * end up here rather than propagating: an exception escaping this method escapes
+     * {@code writeEventLogDataAsync} too, without the log line that names the batch size, and as a
+     * failure the exporter's retry layer may re-run, primary write included. Before the exporter
+     * accounted these batches itself, the same escape was not even counted (issue #37).
      *
      * <p>Hence the catch-all: {@code write} declares only {@code IOException}, so
      * {@code RuntimeException} is the whole residual class of ways it can fail, and enumerating
@@ -524,7 +556,7 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
      * thing which would explain it.
      *
      * <p>Each branch logs the batch size because this is the only line that mentions it: the
-     * retriable branch of {@code handleWriteFailure} does not log, and {@code classifyFailure} is
+     * spillable branch of {@code handleWriteFailure} does not log, and {@code classifyFailure} is
      * silent by design on this path. The exception chain deliberately keeps the <em>primary</em>
      * storage failure as its cause, so the spill-side reason lives in the log alone.
      */
@@ -532,30 +564,31 @@ public final class FallbackEventLogWriter implements EventLogWriter, EventLogPos
         MdcContextManager.setPhase("spill");
         try {
             Path spillFile;
+            String storageReason = ExceptionUtils.describeFailure(cause);
             try {
                 spillFile = spillWriter.write(entities);
             } catch (SpillBufferFullException e) {
                 logger.error("Spill buffer full — dropping {} items (storage failure: {})",
-                        e.getDroppedCount(), cause.getMessage());
+                        e.getDroppedCount(), storageReason);
                 return null;
             } catch (IOException e) {
-                logger.error("Failed to spill {} items to disk, data lost: {}",
+                logger.error("Failed to spill {} items to disk: {}",
                         entities.size(), e.getMessage(), e);
                 return null;
             } catch (SpillClosedException e) {
                 // No stack trace: the type already pins the cause exactly, and during shutdown this
                 // repeats for every in-flight batch — exactly when the log is noisiest already.
-                logger.error("Spill buffer already closed — {} items lost (storage failure: {})",
-                        entities.size(), cause.getMessage());
+                logger.error("Spill buffer already closed — {} items not spilled (storage failure: {})",
+                        entities.size(), storageReason);
                 return null;
             } catch (RuntimeException e) {
-                logger.error("Unexpected spill failure, {} items lost (storage failure: {})",
-                        entities.size(), cause.getMessage(), e);
+                logger.error("Unexpected spill failure, {} items not spilled (storage failure: {})",
+                        entities.size(), storageReason, e);
                 return null;
             }
 
             logger.warn("Spilled {} items to disk due to storage failure: {}",
-                    entities.size(), cause.getMessage());
+                    entities.size(), storageReason);
             return spillFile;
         } finally {
             MdcContextManager.clearPhase();

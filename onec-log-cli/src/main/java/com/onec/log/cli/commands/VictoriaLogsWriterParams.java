@@ -9,7 +9,7 @@ record VictoriaLogsWriterParams(
         String password,
         String accountId,
         String projectId,
-        boolean insecure,
+        SslOptions ssl,
         Path cursorFile,
         boolean gzipEnabled,
         String msgField,

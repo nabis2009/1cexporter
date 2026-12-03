@@ -1,0 +1,280 @@
+# promtool test rules — гейдж экспортёров в отказе (#86).
+#
+# Гейдж без меток: ряд моделирует то, что отдаёт /actuator/prometheus, — один ряд на экземпляр,
+# у которого есть только job/instance от скрейпа (закреплено ManagerMetricsPrometheusContractTest).
+# Каждый случай оценивается на сетке точек через весь ряд, а не в одной точке: одна точка может
+# случайно попасть в паузу между вспышками и «подтвердить» то, чего нет. Где стоят точки и почему,
+# сказано у каждого случая.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Отказ держится 10 минут, затем экспортёр чинится. Алерт горит с 5-й минуты (for: 5m) по
+  # 10-ю и гаснет, как только гейдж вернулся к нулю. Точки — каждая минута и 4m45s, последний тик
+  # перед 5m. Замерено promtool на этом случае отдельно: он краснеет при `for` до 4m45s
+  # включительно и от 5m1s; `for` из (4m45s, 5m] при тике 15 с от 5m не отличить в принципе.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_failing{job="1cexporter",instance="app:8080"}'
+        values: '1x40 0x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 4m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: OnecLogExportersFailing
+        exp_alerts: &firing
+          - exp_labels: {severity: warning, job: 1cexporter, instance: app:8080}
+            exp_annotations:
+              summary: "Экспортёры в отказе: 1"
+              description: "События из информационных баз не доезжают до хранилища. Имена и причины — дашборд и /api/status"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogExportersFailing"
+      - eval_time: 6m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 7m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 8m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 9m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 10m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 11m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+
+  # Слепое пятно из комментария к правилу: отказ спустя заметное время после того, как сессия
+  # дошла до работы, повторяющийся в каждой сессии, виден лишь до следующей такой сессии — ряд
+  # мигает. Минута отказа, минута нуля, полчаса подряд. Точки — последний сэмпл каждой вспышки
+  # (45-я секунда): там ряд ещё единица, и алерт молчит только потому, что `for` не набран. На нуле
+  # он молчал бы при любом правиле, поэтому точки на нуле не проверяют ничего. Замерено promtool на
+  # этом случае отдельно: он краснеет при `for` до 45 с включительно, от 46 с — молчит; такой `for`
+  # ловит уже первый случай.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_failing{job="1cexporter",instance="app:8080"}'
+        values: '1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3 1x3 0x3'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 4m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 6m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 8m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 10m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 12m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 14m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 16m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 18m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 20m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 22m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 24m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 26m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 28m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 30m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+
+  # Потолок паузы повторной попытки (#87): такой отказ на max-restart-delay-sec = 300 с
+  # держит ряд в единице около `for`, и провал между вспышками длится лишь до отказа следующей
+  # сессии. Исход решает фаза скрейпа — два случая ниже. Если провал в скрейп не попал, вспышки
+  # сливаются в сплошную единицу, и это случай «держится» выше. Точки — последний сэмпл каждой
+  # вспышки и, где алерт загорается, следующий тик.
+  #
+  # 20 сэмплов единицы (вспышка 285 с) — `for` не набирается ни разу.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_failing{job="1cexporter",instance="app:8080"}'
+        values: '1x19 0 1x19 0 1x19 0 1x19 0 1x19 0 1x19 0'
+    alert_rule_test:
+      - eval_time: 4m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 15m15s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 20m30s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 25m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+
+  # 21 сэмпл единицы (вспышка 300 с) — алерт загорается на последнем сэмпле каждой вспышки и
+  # гаснет на следующем тике, на провале.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_failing{job="1cexporter",instance="app:8080"}'
+        values: '1x20 0 1x20 0 1x20 0 1x20 0 1x20 0 1x20 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 5m15s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 10m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 16m15s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 21m30s
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 21m45s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: OnecLogExportersFailing
+        exp_alerts: *firing
+      - eval_time: 27m15s
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+
+  # Отказов нет — алерта нет. Точки — каждые три минуты: на нуле правило молчит при любом `for`.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_failing{job="1cexporter",instance="app:8080"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: OnecLogExportersFailing
+        exp_alerts: []
+
+  # Сбой чтения 1CV8Clst.lst (#162): держится 10 минут, затем файл починен и перечитан успешно.
+  # Алерт горит с 5-й минуты (for: 5m) по 10-ю и гаснет при возврате к нулю.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_watchers_read_failed{job="1cexporter",instance="app:8080"}'
+        values: '1x40 0x40'
+    alert_rule_test:
+      - eval_time: 4m45s
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: &cluster_read_firing
+          - exp_labels: {severity: warning, job: 1cexporter, instance: app:8080}
+            exp_annotations:
+              summary: "Сбой чтения 1CV8Clst.lst у 1 наблюдателей кластера"
+              description: "Последнее чтение 1CV8Clst.lst завершилось ошибкой; новые и удалённые ИБ не подхватываются до исправления файла. Каталог и причина — ERROR в журнале сервера"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogClusterReadFailed"
+      - eval_time: 10m
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: *cluster_read_firing
+      - eval_time: 11m
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: []
+
+  # Чтение 1CV8Clst.lst без сбоев — алерт молчит.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_watchers_read_failed{job="1cexporter",instance="app:8080"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogClusterReadFailed
+        exp_alerts: []

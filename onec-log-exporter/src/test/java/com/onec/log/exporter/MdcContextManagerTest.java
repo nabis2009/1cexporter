@@ -217,4 +217,33 @@ class MdcContextManagerTest {
 
         assertEquals("value", mdcAfterRun.get());
     }
+
+    @Test
+    void callWithMdcAppliesSnapshotAndRestoresPreviousContext() {
+        MDC.put(MdcContextManager.KEY_EXPORTER_ID, "foreign-exp");
+        MDC.put(MdcContextManager.KEY_DATABASE_NAME, "foreign-db");
+
+        var snapshot = java.util.Map.of(
+                MdcContextManager.KEY_EXPORTER_ID, "session-exp",
+                MdcContextManager.KEY_DATABASE_NAME, "session-db"
+        );
+
+        String observed = MdcContextManager.callWithMdc(snapshot,
+                () -> MDC.get(MdcContextManager.KEY_EXPORTER_ID) + "/" + MDC.get(MdcContextManager.KEY_DATABASE_NAME));
+
+        assertEquals("session-exp/session-db", observed);
+        assertEquals("foreign-exp", MDC.get(MdcContextManager.KEY_EXPORTER_ID));
+        assertEquals("foreign-db", MDC.get(MdcContextManager.KEY_DATABASE_NAME));
+    }
+
+    @Test
+    void callWithNullMdcClearsForeignContextAndRestoresIt() {
+        MDC.put(MdcContextManager.KEY_DATABASE_NAME, "foreign-db");
+
+        String observed = MdcContextManager.callWithMdc(null,
+                () -> MDC.get(MdcContextManager.KEY_DATABASE_NAME));
+
+        assertNull(observed);
+        assertEquals("foreign-db", MDC.get(MdcContextManager.KEY_DATABASE_NAME));
+    }
 }

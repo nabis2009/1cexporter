@@ -1,0 +1,212 @@
+# promtool test rules — спилловые алерты (#60).
+#
+# Ряды здесь моделируют то, что реально отдаёт /actuator/prometheus начиная с 2.9: спилловые gauge
+# несут destination+exporter+qualifier (по буферу), счётчик replayed — только destination. С #112
+# OnecLogSpillReplayFailure читает gauge возраста удерживаемого батча, а не этот счётчик.
+# Интервал 15s совпадает с evaluation_interval из prometheus.yml; окна rate()/deriv() и `for:`
+# требуют достаточно точек, поэтому ряды длиннее, чем момент оценки.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # OnecLogSpillReplayFailure (#112): после рестарта в буфере только безнадёжный батч, ни один
+  # файл ещё не проигран — счётчика replayed нет вовсе. Возраст удерживаемого батча растёт.
+  # Ожидается алерт на ЭТОТ буфер. Прежняя форма (rate(replayed) == 0) молчала бы: rate() по
+  # отсутствующему ряду пуст. На этом кейсе краснеет канарейка в CI.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_pending_files{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '1x160'
+      - series: 'onec_log_spill_oldest_held_age_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '0+15x160'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: OnecLogSpillReplayFailure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+            exp_annotations:
+              summary: "Replay не прогрессирует для clickhouse/db"
+              description: "Батч в буфере спилла держит курсор дольше 30 минут"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplayFailure"
+
+  # Чужой replay не глушит: буфер B того же destination проигрывается, у буфера A батч держит
+  # курсор. Алерт ровно на A.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_oldest_held_age_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '0+15x160'
+      - series: 'onec_log_spill_oldest_held_age_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db",qualifier="f0e9d8c7b6a51423"}'
+        values: '0x160'
+      - series: 'onec_log_events_spill_replayed_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0+10x160'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: OnecLogSpillReplayFailure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+            exp_annotations:
+              summary: "Replay не прогрессирует для clickhouse/db"
+              description: "Батч в буфере спилла держит курсор дольше 30 минут"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplayFailure"
+
+  # Негатив: удержание короче порога — карантин отпустил курсор через несколько минут.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_oldest_held_age_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '0+15x8 0x152'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: OnecLogSpillReplayFailure
+        exp_alerts: []
+
+  # OnecLogSpillQuarantined: горит, пока карантин не разобран, и гаснет, когда разобран.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_quarantine_files{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '0x20 1x100 0x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogSpillQuarantined
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: loki
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+            exp_annotations:
+              summary: "Карантин спилла loki/db не пуст"
+              description: "Хранилище отвергает батч, принимая другие; курсор отпущен, батч ждёт оператора до ttl-hours"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillQuarantined"
+      - eval_time: 38m
+        alertname: OnecLogSpillQuarantined
+        exp_alerts: []
+
+  # OnecLogSpillBacklogGrowing: порог считается НА БУФЕР. У qualifier A backlog растёт,
+  # у B стоит — при одинаковом exporter. Ожидается ровно один алерт, с qualifier A.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_pending_bytes{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '1000+1000x160'
+      - series: 'onec_log_spill_pending_files{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '12x160'
+      - series: 'onec_log_spill_pending_bytes{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="f0e9d8c7b6a51423"}'
+        values: '5000x160'
+      - series: 'onec_log_spill_pending_files{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="f0e9d8c7b6a51423"}'
+        values: '12x160'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: OnecLogSpillBacklogGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: loki
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+            exp_annotations:
+              summary: "Backlog spill loki/db растёт >15 мин"
+              description: "Pending spill bytes буфера увеличиваются, replay не справляется"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillBacklogGrowing"
+
+  # OnecLogSpillSizeUnconfirmed: устойчиво сломанный листинг. Ряд намеренно грубее реальности —
+  # тик на каждый интервал оценки вместо тика на 30 с троттлинга: правило смотрит только на
+  # «increase > 0», и точная частота на него не влияет. Проверяется то, что положительный increase
+  # держится дольше, чем for: 15m.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_size_unconfirmed_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0+1x160'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: OnecLogSpillSizeUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+            exp_annotations:
+              summary: "Spill buffer clickhouse не знает точку отсчёта бюджета"
+              description: "max-size-mb каппирует только записанное самим писателем; буфер может перерасти лимит на объём того, что уже лежало в каталоге"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillSizeUnconfirmed"
+
+  # Негатив: защёлка встала — счётчик замолчал, алерт обязан погаснуть сам. Это и есть проверка
+  # того, что серия означает «сейчас не подтверждено», а не «когда-то не подтверждалось».
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_size_unconfirmed_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0+1x40 40x200'
+    alert_rule_test:
+      - eval_time: 55m
+        alertname: OnecLogSpillSizeUnconfirmed
+        exp_alerts: []
+
+  # Разреженный режим, ради которого окно подняли с 10m до 30m: писатель простаивает, тиков от
+  # досчёта нет, и единственный источник это recalculateSize() из replay — здесь раз в 15 минут.
+  # При окне 10m такой ряд оставлял бы increase = 0 между тиками, for: 15m не набирался бы, и
+  # алерт при держащемся состоянии не сработал бы ни разу.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_size_unconfirmed_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0x59 1x59 2x59 3x59 4x59 5x59'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OnecLogSpillSizeUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+            exp_annotations:
+              summary: "Spill buffer clickhouse не знает точку отсчёта бюджета"
+              description: "max-size-mb каппирует только записанное самим писателем; буфер может перерасти лимит на объём того, что уже лежало в каталоге"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillSizeUnconfirmed"
+
+  # Граница из комментария правила, закреплённая замером, а не рассуждением: тик ровно раз в
+  # 30 минут против окна increase[30m]. Алерт даёт ОДНУ вспышку (45..59) и дальше молчит, хотя
+  # состояние держится всё время ряда. Обе точки ниже пинуют именно это: горит на 50-й минуте,
+  # молчит на 90-й.
+  #
+  # Кейс существует не для того, чтобы узаконить поведение, а чтобы правка окна была осознанной:
+  # если окно поднимут, вторая точка покраснеет и приведёт читателя сюда. Точные границы вспышки
+  # зависят от того, как тики легли относительно окна, поэтому опираться на них в других выводах
+  # нельзя — безопасное чтение одно: при replay-interval-seconds >= 1800 молчание алерта не
+  # означает, что состояние ушло.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_size_unconfirmed_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0x119 1x119 2x119 3x119 4x119'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: OnecLogSpillSizeUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+            exp_annotations:
+              summary: "Spill buffer clickhouse не знает точку отсчёта бюджета"
+              description: "max-size-mb каппирует только записанное самим писателем; буфер может перерасти лимит на объём того, что уже лежало в каталоге"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillSizeUnconfirmed"
+      - eval_time: 90m
+        alertname: OnecLogSpillSizeUnconfirmed
+        exp_alerts: []

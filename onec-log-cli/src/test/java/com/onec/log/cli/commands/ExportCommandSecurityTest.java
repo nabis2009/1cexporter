@@ -148,7 +148,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             when(eventLogWriterMock.writeEventLogDataAsync(any()))
@@ -187,7 +187,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             when(eventLogWriterMock.writeEventLogDataAsync(any()))
@@ -233,7 +233,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.createMinimal())
                     .thenReturn(null);
             when(eventLogWriterMock.writeEventLogDataAsync(any()))
@@ -276,7 +276,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
 
             String xssPayload = "<script>alert('XSS')</script>";
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.builder()
                             .comment(xssPayload)
                             .build())
@@ -305,7 +305,7 @@ class ExportCommandSecurityTest {
             doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
             String sqlInjection = "'; DROP TABLE EventLogItems; --";
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.builder()
                             .data(sqlInjection)
                             .build())
@@ -341,7 +341,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
 
             String largeData = "A".repeat(10 * 1024 * 1024);
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.builder()
                             .data(largeData)
                             .build())
@@ -368,7 +368,7 @@ class ExportCommandSecurityTest {
             doReturn(lgpReaderMock).when(exportCommand).createLgpReader(anyString(), any(LgfReader.class));
 
             String dataWithNull = "before\0after";
-            when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE))
+            when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class)))
                     .thenReturn(TestDataGenerator.builder()
                             .comment(dataWithNull)
                             .build())

@@ -23,10 +23,10 @@ public class ClickHouseSchemaManager {
             " TransactionDate DateTime64(6, 'UTC') Codec(Delta, LZ4)," +
             " TransactionNumber Int64 Codec(DoubleDelta, LZ4)," +
             " UserUuid LowCardinality(String)," +
-            " User LowCardinality(String)," +
+            " \"User\" LowCardinality(String)," +
             " Computer LowCardinality(String)," +
             " Application LowCardinality(String)," +
-            " Connection Int64 Codec(DoubleDelta, LZ4)," +
+            " \"Connection\" Int64 Codec(DoubleDelta, LZ4)," +
             " Event LowCardinality(String)," +
             " Severity LowCardinality(String)," +
             " Comment String Codec(ZSTD)," +

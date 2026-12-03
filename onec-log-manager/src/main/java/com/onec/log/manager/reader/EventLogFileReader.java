@@ -5,6 +5,7 @@ import com.onec.log.converter.EventLogConverter;
 import com.onec.log.converter.EventPresentationMapper;
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.exception.EventLogReaderTimeoutException;
+import com.onec.log.manager.watch.FolderWatchHub;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.parser.reader.LgfReader;
 import com.onec.log.parser.reader.LgpReader;
@@ -14,12 +15,9 @@ import com.onec.log.parser.reader.ParserMetrics;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.FileSystems;
 import java.nio.file.Paths;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchEvent;
-import java.nio.file.WatchKey;
-import java.nio.file.WatchService;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -33,16 +31,31 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Читает журнал информационной базы: файлы {@code .lgp} папки по порядку имён, со справочником {@code .lgf}.
+ *
+ * <p>В живом режиме читатель подписывается на папку журнала через общее наблюдение за папками
+ * ({@link FolderWatchHub}): изменение {@code .lgp} или {@code OVERFLOW} будит ожидание новых событий. Наблюдение —
+ * оптимизация задержки, а не условие чтения: без него новые события берутся опросом раз в {@code readingTimeout}, и
+ * ничего не теряется.
+ */
 public class EventLogFileReader implements Closeable {
 
     private static final Logger logger = LoggerFactory.getLogger(EventLogFileReader.class);
 
+    private static final Set<WatchEvent.Kind<Path>> WATCHED_KINDS =
+            Set.of(StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);
+
     private final EventLogReaderSettings settings;
+    /** Общее наблюдение менеджера; {@code null} — читатель заводит своё и закрывает его вместе с собой. */
+    private final @Nullable FolderWatchHub sharedFolderWatch;
     private final @Nullable EventLogConverter converter;
     private final @Nullable EventPresentationMapper presentationMapper;
     private final ParserMetrics parserMetrics;
@@ -53,9 +66,13 @@ public class EventLogFileReader implements Closeable {
     private final Condition signalCondition = signalLock.newCondition();
     private boolean signalSet = false;
     private final ReentrantLock readerLock = new ReentrantLock();
-    private final AtomicReference<Thread> watcherThread = new AtomicReference<>();
-    private final AtomicBoolean watcherRunning = new AtomicBoolean(false);
     private final AtomicReference<LgpReader> lgpReader = new AtomicReference<>();
+    /** Подписка на папку журнала; ставится один раз, на потоке чтения. Под {@link #readerLock}. */
+    private @Nullable FolderWatchHub.Subscription folderSubscription;
+    /** Своё общее наблюдение, если менеджер своего не дал. Под {@link #readerLock}. */
+    private @Nullable FolderWatchHub ownFolderWatch;
+    /** Подписка уже ставилась: потерянная не ставится заново, чтение идёт опросом. */
+    private boolean watchStarted;
 
     /** How long to wait between drain rounds; short enough to be invisible, long enough not to spin. */
     private static final long DRAIN_POLL_SLICE_MS = 50L;
@@ -81,13 +98,19 @@ public class EventLogFileReader implements Closeable {
     /** Set after the first folder scan with an open reader has grandfathered the existing history. */
     private boolean olderFilesBaselined;
 
-    /** @apiNote Exposed for tests only; production always supplies converter/metrics via the full constructor. */
+    /**
+     * Читатель со своим общим наблюдением за папками: заводится при первом чтении в живом режиме и закрывается вместе
+     * с читателем.
+     *
+     * @apiNote Exposed for tests only; production always supplies converter/metrics via the full constructor.
+     */
     public EventLogFileReader(EventLogReaderSettings settings) {
         this(settings, null, null, null, null);
     }
 
     /**
-     * Creates an event log file reader with all optional dependencies.
+     * Creates an event log file reader with all optional dependencies and its own folder watch, created on the first
+     * read in live mode and closed with the reader.
      *
      * @param settings reader configuration
      * @param converter optional external converter for AST-to-domain conversion
@@ -99,23 +122,85 @@ public class EventLogFileReader implements Closeable {
                               @Nullable ParserMetrics parserMetrics,
                               @Nullable ConverterMetrics converterMetrics,
                               @Nullable EventPresentationMapper presentationMapper) {
+        this(settings, converter, parserMetrics, converterMetrics, presentationMapper, null);
+    }
+
+    /**
+     * Creates an event log file reader that watches its folder through a shared folder watch.
+     *
+     * @param settings reader configuration
+     * @param converter optional external converter for AST-to-domain conversion
+     * @param parserMetrics optional parser metrics for instrumentation
+     * @param converterMetrics optional converter metrics for instrumentation
+     * @param presentationMapper optional shared presentation mapper to avoid redundant resource loading
+     * @param folderWatch the process-wide folder watch, owned by the caller; {@code null} — the reader creates its
+     *                    own and closes it with itself
+     */
+    public EventLogFileReader(EventLogReaderSettings settings, @Nullable EventLogConverter converter,
+                              @Nullable ParserMetrics parserMetrics,
+                              @Nullable ConverterMetrics converterMetrics,
+                              @Nullable EventPresentationMapper presentationMapper,
+                              @Nullable FolderWatchHub folderWatch) {
+        this(settings, converter, parserMetrics, converterMetrics, presentationMapper, folderWatch, null, null);
+    }
+
+    /** @apiNote Exposed for tests only: lets tests wrap LgfReader and LgpReader during construction. */
+    EventLogFileReader(EventLogReaderSettings settings,
+                       @Nullable Supplier<LgfReader> lgfFactory,
+                       @Nullable Function<String, LgpReader> lgpFactory) {
+        this(settings, null, null, null, null, null, lgfFactory, lgpFactory);
+    }
+
+    private EventLogFileReader(EventLogReaderSettings settings, @Nullable EventLogConverter converter,
+                               @Nullable ParserMetrics parserMetrics,
+                               @Nullable ConverterMetrics converterMetrics,
+                               @Nullable EventPresentationMapper presentationMapper,
+                               @Nullable FolderWatchHub folderWatch,
+                               @Nullable Supplier<LgfReader> lgfFactory,
+                               @Nullable Function<String, LgpReader> lgpFactory) {
         this.settings = settings;
+        this.sharedFolderWatch = folderWatch;
         this.converter = converter;
         this.presentationMapper = presentationMapper;
         this.parserMetrics = parserMetrics != null ? parserMetrics : ParserMetrics.NOOP;
         this.converterMetrics = converterMetrics != null ? converterMetrics : ConverterMetrics.NOOP;
 
-        var lgf = new LgfReader(new File(settings.getLogFolder(), "1Cv8.lgf").getPath(),
-                10_000, java.time.Duration.ofHours(1), this.parserMetrics);
-        lgf.setPosition(settings.getLgfStartPosition(), CancellationToken.NONE);
-        this.lgfReader.set(lgf);
+        LgfReader lgf = null;
+        LgpReader reader = null;
+        try {
+            lgf = lgfFactory != null
+                    ? lgfFactory.get()
+                    : new LgfReader(new File(settings.getLogFolder(), "1Cv8.lgf").getPath(),
+                            settings.getLgfCacheMaxSize(),
+                            java.time.Duration.ofSeconds(settings.getLgfCacheTtlSec()),
+                            this.parserMetrics);
+            lgf.setPosition(settings.getLgfStartPosition(), CancellationToken.NONE);
+            this.lgfReader.set(lgf);
 
-        if (settings.getLgpFileName() != null && !settings.getLgpFileName().isEmpty()) {
-            String file = new File(settings.getLogFolder(), settings.getLgpFileName()).getPath();
+            if (settings.getLgpFileName() != null && !settings.getLgpFileName().isEmpty()) {
+                String file = new File(settings.getLogFolder(), settings.getLgpFileName()).getPath();
 
-            LgpReader reader = createLgpReader(file);
-            reader.setPosition(settings.getLgpStartPosition());
-            this.lgpReader.set(reader);
+                reader = lgpFactory != null ? lgpFactory.apply(file) : createLgpReader(file);
+                reader.setPosition(settings.getLgpStartPosition());
+                this.lgpReader.set(reader);
+            }
+        } catch (Throwable t) { // NOSONAR java:S1181 - close opened readers before propagating any constructor failure (#155)
+            closeOnInitFailure(reader, t);
+            closeOnInitFailure(lgf, t);
+            this.lgpReader.set(null);
+            this.lgfReader.set(null);
+            throw t;
+        }
+    }
+
+    private static void closeOnInitFailure(@Nullable AutoCloseable resource, Throwable primary) {
+        if (resource == null) {
+            return;
+        }
+        try {
+            resource.close();
+        } catch (Throwable suppressed) { // NOSONAR java:S1181 - keep the original constructor failure on top
+            primary.addSuppressed(suppressed);
         }
     }
 
@@ -142,7 +227,7 @@ public class EventLogFileReader implements Closeable {
             return null;
         }
 
-        initializeReaderAndWatcher();
+        initializeReaderAndWatch();
 
         while (!cancellationToken.isCancellationRequested()) {
             LgpReader currentReader = lgpReader.get();
@@ -168,7 +253,7 @@ public class EventLogFileReader implements Closeable {
         return null;
     }
 
-    private void initializeReaderAndWatcher() {
+    private void initializeReaderAndWatch() {
         if (lgpReader.get() == null) {
             File first = findNextLgpFile();
             if (first != null) {
@@ -176,8 +261,9 @@ public class EventLogFileReader implements Closeable {
             }
         }
 
-        if (settings.isLiveMode() && watcherThread.get() == null) {
-            startLgpFilesWatcher();
+        if (settings.isLiveMode() && !watchStarted) {
+            watchStarted = true;
+            watchLogFolder();
         }
     }
 
@@ -219,6 +305,9 @@ public class EventLogFileReader implements Closeable {
         if (pendingRotationTarget == null) {
             File next = findNextLgpFile();
             if (next == null) {
+                if (reopenIfReplaced(currentReader)) {
+                    return true;
+                }
                 return settings.isLiveMode() ? waitForLiveUpdates(cancellationToken) : false;
             }
             pendingRotationTarget = next;
@@ -240,6 +329,33 @@ public class EventLogFileReader implements Closeable {
         // read -> null -> here -> read for the whole drain window, on every rotation of every info
         // base. The signal machinery already exists; only its timeout contract differs — see below.
         return awaitDrainSlice(cancellationToken);
+    }
+
+    /**
+     * Открывает заново {@code .lgp}, заменённый файлом с тем же именем.
+     *
+     * <p>Следующий файл выбирается только вперёд по имени ({@link #findNextLgpFile()}), и файл, подложенный
+     * под имя текущего, иначе не читался бы никогда: читатель держит дескриптор прежнего файла. Замену
+     * выдаёт ключ файла ({@link LgpReader#isReplaced()}: у пути он другой, чем у открытого файла). Проверка —
+     * когда более нового файла нет, а прежний дочитан до чистого конца: его хвост не теряется. Новый файл
+     * читается с начала; события, которые он делит с прежним, уходят дважды. Монотонность курсора держится на
+     * id события, а не на позиции, и возврат позиции ей не мешает.
+     *
+     * <p>Пути нет — файл удалён без замены: он дочитан, дальше — следующий по имени. Ключа нет у открытого
+     * файла или у пути (Windows, где читаемый файл не заменить), или атрибуты пути не прочитались — проверки
+     * нет.
+     *
+     * @return {@code true}, когда файл открыт заново
+     */
+    private boolean reopenIfReplaced(LgpReader currentReader) {
+        if (!currentReader.isReplaced()) {
+            return false;
+        }
+        logger.warn("The .lgp file '{}' was replaced by another file with the same name. Reading the new file "
+                + "from the start: events it shares with the replaced one are exported twice.",
+                currentReader.getLgpFileName());
+        switchTo(new File(currentReader.getLgpPath()));
+        return true;
     }
 
     private void completeRotation(LgpReader currentReader, boolean deadlineExpired) {
@@ -436,69 +552,83 @@ public class EventLogFileReader implements Closeable {
                 parserMetrics, converterMetrics, presentationMapper, settings.getPoisonPositions()));
     }
 
-    private void startLgpFilesWatcher() {
+    /**
+     * Подписывается на папку журнала. Строки подписки называют информационную базу: общее наблюдение вызывает
+     * подписчика с MDC потока чтения, запомненным здесь.
+     */
+    private void watchLogFolder() {
         readerLock.lock();
         try {
-            Thread existingThread = watcherThread.get();
-            if (existingThread != null && existingThread.isAlive()) {
+            if (disposedValue.get()) {
                 return;
             }
-
+            FolderWatchHub folderWatch = sharedFolderWatch;
+            if (folderWatch == null) {
+                ownFolderWatch = new FolderWatchHub();
+                folderWatch = ownFolderWatch;
+            }
             resetSignal();
-            watcherRunning.set(true);
-            Thread thread = Thread.ofVirtual()
-                    .name("lgp-watcher-" + Paths.get(settings.getLogFolder()).getFileName())
-                    .unstarted(this::runWatcherLoop);
-
-            watcherThread.set(thread);
-            thread.start();
+            folderSubscription = folderWatch.subscribe(Paths.get(settings.getLogFolder()), WATCHED_KINDS,
+                    new LogFolderListener());
         } finally {
             readerLock.unlock();
         }
     }
 
-    private void runWatcherLoop() {
-        try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
-            Path path = Paths.get(settings.getLogFolder());
-            path.register(watchService, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);
+    /**
+     * Будит читатель, когда в папке меняется {@code .lgp}, и пишет потерю наблюдения.
+     *
+     * <p>Потеря наблюдения сессию не роняет, и подписка заново не ставится: чтение идёт опросом, а главные причины —
+     * лимит inotify, папку убрали — постоянны. Но она пишется (#139): потеря подписки и отказ создания наблюдения по
+     * причине среды ({@link IOException}) — WARN одной строкой; гибель общего наблюдения и неожиданный отказ его
+     * создания — ERROR одной строкой с причиной, а стектрейс уже записало общее наблюдение. Закрытие читателя — не
+     * потеря.
+     */
+    private final class LogFolderListener implements FolderWatchHub.Listener {
 
-            while (watcherRunning.get()) {
-                if (!processWatchKey(watchService)) {
-                    break;
-                }
-            }
-        } catch (IOException e) {
-            logger.error("Watcher loop error", e);
-        }
-    }
-
-    private boolean processWatchKey(WatchService watchService) {
-        WatchKey key;
-        try {
-            key = watchService.take();
-        } catch (InterruptedException _) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-
-        if (hasLgpChanges(key)) {
+        @Override
+        public void onWatching() {
             notifyMonitor();
         }
 
-        return key.reset();
-    }
-
-    private boolean hasLgpChanges(WatchKey key) {
-        for (WatchEvent<?> event : key.pollEvents()) {
-            if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
-                continue;
-            }
-            Path changed = (Path) event.context();
-            if (changed != null && changed.toString().toLowerCase(Locale.ROOT).endsWith(".lgp")) {
-                return true;
+        @Override
+        public void onEvents(List<WatchEvent<?>> events) {
+            for (WatchEvent<?> event : events) {
+                // OVERFLOW — «могло измениться что угодно», и .lgp тоже.
+                if (event.kind() == StandardWatchEventKinds.OVERFLOW || isLgp(event.context())) {
+                    notifyMonitor();
+                    return;
+                }
             }
         }
-        return false;
+
+        @Override
+        public void onLost(String reason) {
+            if (disposedValue.get()) {
+                return;
+            }
+            logger.warn("Lost the watch on the log folder {}: {}. New events are picked up by polling once per "
+                    + "readingTimeout ({} ms) instead of right away.", Paths.get(settings.getLogFolder()), reason,
+                    settings.getReadingTimeoutMs());
+        }
+
+        @Override
+        public void onBroken(Throwable cause) {
+            if (cause instanceof IOException) {
+                onLost(cause.toString()); // the folder watch could not be created: a cause of the environment
+                return;
+            }
+            if (disposedValue.get()) {
+                return;
+            }
+            logger.error("Watching the log folder {} broke: {}. New events are picked up by polling once per "
+                    + "readingTimeout ({} ms) instead of right away.", Paths.get(settings.getLogFolder()), cause.toString(),
+                    settings.getReadingTimeoutMs());
+        }
+
+        private static boolean isLgp(@Nullable Object context) {
+            return context != null && context.toString().toLowerCase(Locale.ROOT).endsWith(".lgp");
+        }
     }
 
     private void notifyMonitor() {
@@ -520,13 +650,25 @@ public class EventLogFileReader implements Closeable {
         }
     }
 
+    private void stopWatching() {
+        readerLock.lock();
+        try {
+            if (folderSubscription != null) {
+                folderSubscription.close();
+                folderSubscription = null;
+            }
+            if (ownFolderWatch != null) {
+                ownFolderWatch.close();
+                ownFolderWatch = null;
+            }
+        } finally {
+            readerLock.unlock();
+        }
+    }
+
     protected void dispose(boolean disposing) {
         if (disposedValue.compareAndSet(false, true) && disposing) {
-            watcherRunning.set(false);
-            Thread thread = watcherThread.getAndSet(null);
-            if (thread != null) {
-                thread.interrupt();
-            }
+            stopWatching();
             LgfReader lgf = lgfReader.getAndSet(null);
             if (lgf != null) {
                 lgf.close();

@@ -9,19 +9,24 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
+import java.util.UUID;
+
 import static org.mockito.Mockito.mock;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 @SpringBootTest
 class SecurityConfigTest {
@@ -58,6 +63,23 @@ class SecurityConfigTest {
     void shouldRequireAuthForApi() throws Exception {
         mockMvc.perform(get("/api/config"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    /**
+     * Контракт #101: без {@code X-Requested-With: XMLHttpRequest} сервер отвечает на истёкший
+     * сеанс вызовом Basic (браузер показывает нативное окно входа), а с ним — голым 401.
+     */
+    @Test
+    void apiStatusWithXhrHeader_suppressesBasicAuthChallengeOnExpiredSession() throws Exception {
+        mockMvc.perform(get("/api/status").header("Accept", "*/*"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().exists("WWW-Authenticate"));
+
+        mockMvc.perform(get("/api/status")
+                        .header("Accept", "*/*")
+                        .header("X-Requested-With", "XMLHttpRequest"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().doesNotExist("WWW-Authenticate"));
     }
 
     @Test
@@ -103,6 +125,49 @@ class SecurityConfigTest {
     void shouldDenyUserAccessToStoragesPage() throws Exception {
         mockMvc.perform(get("/storages"))
                 .andExpect(status().isForbidden());
+    }
+
+    /**
+     * Позитивный контроль для теста ниже: эндпоинт вообще есть и отвечает.
+     *
+     * <p>Зелёный и до, и после правки — он страхует от вырождения соседа: ассерт «не 403»
+     * зеленеет и от 404 «хендлера нет вообще». Роняет его снос {@code withSockJS()} в
+     * {@code WebSocketConfig}.
+     */
+    @Test
+    @WithMockUser
+    void sockJsInfoEndpointIsReachableForAuthenticatedUser() throws Exception {
+        mockMvc.perform(get("/ws-status/info"))
+                .andExpect(status().isOk());
+    }
+
+    /**
+     * Регрессия #46: POST-транспорт SockJS не должен отвергаться проверкой CSRF.
+     *
+     * <p>Ассерт именно «не 403», а не конкретный код: после правки SockJS отвечает 404 на
+     * несуществующую сессию, и пиниться к его внутренностям незачем. С {@code @WithMockUser}
+     * авторизация проходит, поэтому 403 может прийти только от {@code CsrfFilter}.
+     */
+    @Test
+    @WithMockUser
+    void sockJsPostTransportIsNotRejectedByCsrf() throws Exception {
+        mockMvc.perform(post("/ws-status/000/" + UUID.randomUUID() + "/xhr_send")
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("[\"CONNECT\\n\\n\"]"))
+                .andExpect(result -> assertNotEquals(403, result.getResponse().getStatus(),
+                        "POST-транспорт SockJS не должен отвергаться проверкой CSRF"));
+    }
+
+    /**
+     * Guard: исключение из CSRF не открывает эндпоинт анонимам.
+     *
+     * <p>Зелёный и до, и после правки. Роняет его неправильная реализация — положить
+     * {@code /ws-status/**} в {@code permitAll()} вместо списка исключений CSRF.
+     */
+    @Test
+    void sockJsEndpointStillRequiresAuthentication() throws Exception {
+        mockMvc.perform(get("/ws-status/info"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

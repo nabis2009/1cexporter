@@ -1,6 +1,7 @@
 package com.onec.log.server.dto;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.onec.log.server.validation.StorageIdRules;
 import com.onec.log.server.validation.ValidStorageUrl;
 import com.onec.log.starter.validation.SafePath;
 import jakarta.validation.constraints.NotBlank;
@@ -20,6 +21,7 @@ import java.util.StringJoiner;
 public class StorageDto {
     private static final String MASKED = "***";
 
+    @Pattern(regexp = StorageIdRules.SEPARATOR_FREE, message = StorageIdRules.MESSAGE)
     private String id;
 
     @NotBlank(message = "Storage type is required")

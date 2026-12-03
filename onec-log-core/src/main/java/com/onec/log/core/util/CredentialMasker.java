@@ -13,11 +13,17 @@ import java.util.regex.Pattern;
  *       {@code key_store_password=}, {@code trust_store_password=}, {@code bearer*=} (any case), and any
  *       key whose name ends in a {@code _}/{@code -}-separated {@code secret}/{@code token} segment
  *       ({@code client_secret=}, {@code access_token=}, {@code refresh_token=});</li>
- *   <li>URL user-info: {@code scheme://user:secret@host} → {@code scheme://user:***@host}.</li>
+ *   <li>URL user-info: {@code scheme://user:secret@host} → {@code scheme://user:***@host};</li>
+ *   <li>HTTP {@code Authorization} headers: {@code Authorization: Bearer ...} / {@code Basic ...} /
+ *       {@code ApiKey ...} / {@code Token ...};</li>
+ *   <li>JSON string fields with secret names: {@code "password":"..."}, {@code "apiKey":"..."},
+ *       {@code "bearerToken":"..."}, {@code "truststorePassword":"..."}, {@code "client_secret":"..."},
+ *       {@code "accessToken":"..."}.</li>
  * </ul>
  *
- * <p>Conservative by design: when in doubt it leaves text untouched rather than risk leaking. Apply it to
- * the message/URL right before logging.
+ * <p>Conservative by design: when in doubt it leaves text untouched rather than corrupting diagnostics
+ * (for example, free-form {@code Invalid password: must be ...} prose is left intact). Apply it to
+ * the message/URL right before logging or returning to callers.
  */
 public final class CredentialMasker {
 
@@ -41,9 +47,33 @@ public final class CredentialMasker {
     private static final Pattern KEY_VALUE_SECRET = Pattern.compile(
             "(?i)(?<![a-z0-9])(password|api[_-]?key|secret|token|bearer(?:[_-]?token)?)\\s*=\\s*[^;&\\s]*");
 
-    /** URL user-info password: {@code scheme://user:secret@}. */
+    /**
+     * URL user-info password: {@code scheme://user:secret@}.
+     *
+     * <p>The username segment is {@code *}, not {@code +}, on purpose: {@code scheme://:secret@host}
+     * is a valid RFC 3986 form and the one Redis/RabbitMQ URLs actually use. With {@code +} that
+     * password was left unmasked in logs. Widening it is safe — the pattern still requires the
+     * {@code @}, so a plain {@code host:port} URL (e.g. {@code http://loki:3100/...}) never matches.
+     */
     private static final Pattern URL_USERINFO = Pattern.compile(
-            "(?i)([a-z][a-z0-9+.-]*://[^:/?#\\s]+:)[^@/?#\\s]+(@)");
+            "(?i)([a-z][a-z0-9+.-]*://[^:/?#\\s]*:)[^@/?#\\s]+(@)");
+
+    /**
+     * HTTP {@code Authorization} header with an explicit auth scheme ({@code Bearer}, {@code Basic},
+     * {@code ApiKey}, {@code Api-Key}, {@code Token}). Requiring the scheme keeps ordinary prose like
+     * {@code authentication/authorization} untouched.
+     */
+    private static final Pattern AUTHORIZATION_HEADER = Pattern.compile(
+            "(?i)(?<![a-z0-9])(authorization\\s*:\\s*(?:bearer|basic|api[_-]?key|token)\\s+)[^\\s,;\"']+");
+
+    /**
+     * JSON string fields whose name carries a secret ({@code "password":"..."},
+     * {@code "truststorePassword":"..."}, {@code "client_secret":"..."}, {@code "accessToken":"..."}).
+     * Supports escaped quotes inside values without backtracking; leaves mid-word names like
+     * {@code "notasecret"} untouched.
+     */
+    private static final Pattern JSON_SECRET = Pattern.compile(
+            "(\"[A-Za-z0-9_-]*?(?:(?i:password|api[_-]?key|bearer(?:[_-]?token)?)|(?<![A-Za-z0-9])(?i:secret|token)|(?<=[a-z])(?:Secret|Token))\"\\s*:\\s*\")(?:[^\"\\\\]|\\\\.)*(\")");
 
     private CredentialMasker() {
     }
@@ -60,6 +90,8 @@ public final class CredentialMasker {
         }
         String masked = KEY_VALUE_SECRET.matcher(value).replaceAll(m -> m.group(1) + "=" + REDACTED);
         masked = URL_USERINFO.matcher(masked).replaceAll("$1" + REDACTED + "$2");
+        masked = AUTHORIZATION_HEADER.matcher(masked).replaceAll("$1" + REDACTED);
+        masked = JSON_SECRET.matcher(masked).replaceAll("$1" + REDACTED + "$2");
         return masked;
     }
 }

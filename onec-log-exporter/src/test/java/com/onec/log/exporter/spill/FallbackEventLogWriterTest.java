@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.helpers.NOPLogger;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -65,6 +66,25 @@ class FallbackEventLogWriterTest {
 
         verify(primaryWriter).writeEventLogDataAsync(items);
         verifyNoInteractions(spillWriter);
+    }
+
+    /**
+     * The relative count behind quarantine (ADR-0008) needs to know when the storage takes data: a
+     * successful fresh write is one such signal, a failed one must not be.
+     */
+    @Test
+    void shouldReportAcceptanceToReplayOnlyOnPrimarySuccess() throws Exception {
+        List<EventLogItem> accepted = TestDataGenerator.generateBatch(5);
+        List<EventLogItem> rejected = TestDataGenerator.generateBatch(3);
+        when(primaryWriter.writeEventLogDataAsync(accepted))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(primaryWriter.writeEventLogDataAsync(rejected))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("400 Bad Request")));
+
+        fallbackWriter.writeEventLogDataAsync(accepted).get();
+        assertThrows(ExecutionException.class, () -> fallbackWriter.writeEventLogDataAsync(rejected).get());
+
+        verify(replayService, times(1)).recordAcceptance();
     }
 
     @Test
@@ -196,8 +216,13 @@ class FallbackEventLogWriterTest {
                 () -> new FallbackEventLogWriter(primaryWriter, spillWriter, null));
     }
 
+    /**
+     * Neither the primary write nor the spill took the batch: the decorator reports it as a terminal
+     * failure and counts nothing — whether it is lost depends on the cursor, which only the exporter
+     * sees (ADR-0012).
+     */
     @Test
-    void shouldRecordLostItemsAndThrowWhenSpillFails() throws Exception {
+    void shouldReportTerminalFailureWithoutCountingWhenSpillFails() throws Exception {
         ExportMetrics lostMetrics = mock(ExportMetrics.class);
         try (var writerWithMetrics = new FallbackEventLogWriter(
                 primaryWriter, spillWriter, replayService, lostMetrics, "test", NOPLogger.NOP_LOGGER)) {
@@ -213,12 +238,12 @@ class FallbackEventLogWriterTest {
             assertInstanceOf(RetryExhaustedException.class,
                     unwrapCompletionException(ex.getCause()));
 
-            verify(lostMetrics).recordLostItems("test", 5);
+            verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
         }
     }
 
     @Test
-    void shouldRecordLostItemsAndThrowWhenAsyncFailureAndSpillFails() throws Exception {
+    void shouldReportTerminalFailureWithoutCountingWhenAsyncFailureAndSpillFails() throws Exception {
         ExportMetrics metrics = mock(ExportMetrics.class);
         try (var writerWithMetrics = new FallbackEventLogWriter(
                 primaryWriter, spillWriter, replayService, metrics, "clickhouse", NOPLogger.NOP_LOGGER)) {
@@ -236,69 +261,107 @@ class FallbackEventLogWriterTest {
                     unwrapCompletionException(ex.getCause()));
 
             verify(spillWriter).write(items);
-            verify(metrics).recordLostItems("clickhouse", 5);
-        }
-    }
-
-    @Test
-    void shouldNotSpillOnNonRetriableError() {
-        List<EventLogItem> items = TestDataGenerator.generateBatch(5);
-        CompletableFuture<Void> failedFuture = new CompletableFuture<>();
-        failedFuture.completeExceptionally(new IllegalArgumentException("Bad data"));
-
-        when(primaryWriter.writeEventLogDataAsync(items)).thenReturn(failedFuture);
-
-        CompletableFuture<Void> result = fallbackWriter.writeEventLogDataAsync(items);
-
-        ExecutionException ex = assertThrows(ExecutionException.class, result::get);
-        // Non-retriable failures are surfaced as a terminal RetryExhaustedException
-        // (so the retry layer stops immediately); the original cause is preserved.
-        Throwable thrown = unwrapCompletionException(ex.getCause());
-        assertInstanceOf(RetryExhaustedException.class, thrown);
-        assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
-        verifyNoInteractions(spillWriter);
-    }
-
-    @Test
-    void shouldRecordLostItemsOnNonRetriableError() throws Exception {
-        ExportMetrics lostMetrics = mock(ExportMetrics.class);
-        try (var writerWithMetrics = new FallbackEventLogWriter(
-                primaryWriter, spillWriter, replayService, lostMetrics, "test", NOPLogger.NOP_LOGGER)) {
-
-            List<EventLogItem> items = TestDataGenerator.generateBatch(3);
-            when(primaryWriter.writeEventLogDataAsync(items))
-                    .thenReturn(CompletableFuture.failedFuture(
-                            new IllegalArgumentException("Bad data")));
-
-            CompletableFuture<Void> result = writerWithMetrics.writeEventLogDataAsync(items);
-            ExecutionException ex = assertThrows(ExecutionException.class, result::get);
-            Throwable thrown = unwrapCompletionException(ex.getCause());
-            assertInstanceOf(RetryExhaustedException.class, thrown);
-            assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
-
-            verifyNoInteractions(spillWriter);
-            verify(lostMetrics).recordLostItems("test", 3);
+            verify(metrics, never()).recordLostItems(anyString(), anyInt());
         }
     }
 
     /**
-     * Regression for the lost-items multi-count: a non-retriable primary failure must be
-     * accounted exactly once even when driven through the real {@link ExponentialBackoffRetry}.
-     *
-     * <p>Before the fix the non-retriable branch re-threw the original exception, which the
-     * retry layer did not classify as terminal — so it retried up to {@code maxAttempts} and
-     * {@code recordLostItems} fired once per attempt.
+     * Any exception the primary writer fails with is spilled, not only the storage's own types: a
+     * batch the storage did not accept is lost only when the spill buffer does not accept it either
+     * (issue #109 — ClickHouse surfaced its ordinary outage as a raw {@code SQLException} and lost it).
      */
     @Test
-    void shouldRecordLostItemsOnceWhenDrivenThroughRealRetryLayer() throws Exception {
+    @DisplayName("An unexpected exception from the primary is spilled, not counted lost")
+    void shouldSpillAnUnexpectedExceptionFromThePrimary() throws Exception {
+        ExportMetrics lostMetrics = mock(ExportMetrics.class);
+        var writerWithMetrics = writerWith(spillWriter, lostMetrics, CloseBudget.DEFAULTS);
+        List<EventLogItem> items = TestDataGenerator.generateBatch(5);
+        when(primaryWriter.writeEventLogDataAsync(items)).thenReturn(
+                CompletableFuture.failedFuture(new IllegalArgumentException("Bad data")));
+
+        ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> writerWithMetrics.writeEventLogDataAsync(items).get());
+
+        Throwable thrown = unwrapCompletionException(ex.getCause());
+        assertInstanceOf(SpilledToBufferException.class, thrown);
+        assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
+        verify(spillWriter).write(items);
+        verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
+    }
+
+    @Test
+    @DisplayName("A raw SQLException from the primary is spilled, not counted lost")
+    void shouldSpillARawSqlExceptionFromThePrimary() throws Exception {
+        ExportMetrics lostMetrics = mock(ExportMetrics.class);
+        var writerWithMetrics = writerWith(spillWriter, lostMetrics, CloseBudget.DEFAULTS);
+        List<EventLogItem> items = TestDataGenerator.generateBatch(5);
+        when(primaryWriter.writeEventLogDataAsync(items)).thenReturn(CompletableFuture.failedFuture(
+                new CompletionException(new SQLException("Connection refused", "08006"))));
+
+        ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> writerWithMetrics.writeEventLogDataAsync(items).get());
+
+        assertInstanceOf(SpilledToBufferException.class, unwrapCompletionException(ex.getCause()));
+        verify(spillWriter).write(items);
+        verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
+    }
+
+    @Test
+    @DisplayName("An exception thrown synchronously by the primary is spilled, not counted lost")
+    void shouldSpillAnExceptionThrownSynchronouslyByThePrimary() throws Exception {
+        ExportMetrics lostMetrics = mock(ExportMetrics.class);
+        var writerWithMetrics = writerWith(spillWriter, lostMetrics, CloseBudget.DEFAULTS);
+        List<EventLogItem> items = TestDataGenerator.generateBatch(5);
+        when(primaryWriter.writeEventLogDataAsync(items)).thenThrow(new NullPointerException("grouping"));
+
+        assertThrows(SpilledToBufferException.class, () -> writerWithMetrics.writeEventLogDataAsync(items));
+
+        verify(spillWriter).write(items);
+        verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
+    }
+
+    /**
+     * An {@link Error} is the one failure that is not spilled: the JVM itself is in trouble, and
+     * writing the batch to disk from inside it is not something to rely on. It is surfaced as a
+     * terminal {@link RetryExhaustedException} so the retry layer stops at once, and the exporter
+     * accounts it.
+     */
+    @Test
+    @DisplayName("An Error from the primary is reported terminal, not spilled")
+    void shouldNotSpillAnErrorFromThePrimary() throws Exception {
+        ExportMetrics lostMetrics = mock(ExportMetrics.class);
+        var writerWithMetrics = writerWith(spillWriter, lostMetrics, CloseBudget.DEFAULTS);
+        List<EventLogItem> items = TestDataGenerator.generateBatch(3);
+        when(primaryWriter.writeEventLogDataAsync(items))
+                .thenReturn(CompletableFuture.failedFuture(new Error("simulated")));
+
+        ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> writerWithMetrics.writeEventLogDataAsync(items).get());
+
+        Throwable thrown = unwrapCompletionException(ex.getCause());
+        assertInstanceOf(RetryExhaustedException.class, thrown);
+        assertInstanceOf(Error.class, thrown.getCause());
+        verifyNoInteractions(spillWriter);
+        verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
+    }
+
+    /**
+     * Regression for the lost-items multi-count: a primary failure that is not spilled must stop the
+     * real {@link ExponentialBackoffRetry} after one attempt.
+     *
+     * <p>Before the fix the non-spilled branch re-threw the original exception, which the
+     * retry layer did not classify as terminal — so it retried up to {@code maxAttempts}, and
+     * {@code recordLostItems}, counted here back then, fired once per attempt.
+     */
+    @Test
+    void shouldAttemptOnceWhenDrivenThroughRealRetryLayer() throws Exception {
         ExportMetrics lostMetrics = mock(ExportMetrics.class);
         try (var writerWithMetrics = new FallbackEventLogWriter(
                 primaryWriter, spillWriter, replayService, lostMetrics, "test", NOPLogger.NOP_LOGGER)) {
 
             List<EventLogItem> items = TestDataGenerator.generateBatch(4);
             when(primaryWriter.writeEventLogDataAsync(items))
-                    .thenReturn(CompletableFuture.failedFuture(
-                            new IllegalArgumentException("Bad data")));
+                    .thenReturn(CompletableFuture.failedFuture(new Error("simulated")));
 
             var retry = new ExponentialBackoffRetry(3, 1L);
 
@@ -306,9 +369,10 @@ class FallbackEventLogWriterTest {
                     () -> writerWithMetrics.writeEventLogDataAsync(items).get(),
                     () -> Thread.currentThread().isInterrupted()));
 
-            // The batch is attempted (and accounted) exactly once — no retry-driven multi-count.
+            // The batch is attempted exactly once — no retry-driven multi-count — and the exporter,
+            // not the decorator, accounts it.
             verify(primaryWriter, times(1)).writeEventLogDataAsync(items);
-            verify(lostMetrics, times(1)).recordLostItems("test", 4);
+            verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
             verifyNoInteractions(spillWriter);
         }
     }
@@ -320,13 +384,14 @@ class FallbackEventLogWriterTest {
      *
      * <p>{@code DiskSpillWriter.write} rejects a write after {@code close()} with an
      * {@link IllegalStateException}, which is a {@code RuntimeException} and used to escape
-     * {@code trySpillToDisk} past both {@code recordLostItems} calls. Neither {@code events.lost} nor
-     * {@code events.discarded} moved, and {@code EventLogExporter.classifyFailure} did not count
-     * either — its {@code instanceof FallbackEventLogWriter} branch trusts this class to have done so.
+     * {@code trySpillToDisk} as a failure the retry layer took for retryable. Neither
+     * {@code events.lost} nor {@code events.discarded} moved, because {@code classifyFailure} trusted
+     * this class to have counted. Since #126 the exporter counts every such batch itself; what stays
+     * this class's job is to report it as terminal.
      */
     @Test
-    @DisplayName("A write to an already closed spill buffer is accounted, not swallowed")
-    void shouldRecordLostItemsWhenSpillBufferIsAlreadyClosed() throws Exception {
+    @DisplayName("A write to an already closed spill buffer is reported terminal, not swallowed")
+    void shouldReportTerminalFailureWhenSpillBufferIsAlreadyClosed() throws Exception {
         ExportMetrics lostMetrics = mock(ExportMetrics.class);
         try (var writerWithMetrics = new FallbackEventLogWriter(
                 primaryWriter, spillWriter, replayService, lostMetrics, "test", NOPLogger.NOP_LOGGER)) {
@@ -342,7 +407,7 @@ class FallbackEventLogWriterTest {
             // Terminal, so the retry layer stops immediately instead of replaying the same failure.
             assertInstanceOf(RetryExhaustedException.class, unwrapCompletionException(ex.getCause()));
 
-            verify(lostMetrics, times(1)).recordLostItems("test", 5);
+            verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
         }
     }
 
@@ -372,7 +437,7 @@ class FallbackEventLogWriterTest {
                     () -> Thread.currentThread().isInterrupted()));
 
             verify(primaryWriter, times(1)).writeEventLogDataAsync(items);
-            verify(lostMetrics, times(1)).recordLostItems("test", 4);
+            verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
         }
     }
 
@@ -380,11 +445,11 @@ class FallbackEventLogWriterTest {
      * The narrow {@link SpillClosedException} must not become a catch-all for its supertype: an
      * {@link IllegalStateException} from anywhere else inside {@code write} has to land in the
      * residual branch, which logs it with a stack trace instead of asserting a cause it does not
-     * know. Accounting is the same either way — what differs is whether the log tells the truth.
+     * know. The outcome is the same either way — what differs is whether the log tells the truth.
      */
     @Test
-    @DisplayName("An unrelated IllegalStateException is accounted without being blamed on close()")
-    void shouldRecordLostItemsOnUnrelatedIllegalState() throws Exception {
+    @DisplayName("An unrelated IllegalStateException is reported terminal without being blamed on close()")
+    void shouldReportUnrelatedIllegalStateAsTerminal() throws Exception {
         ExportMetrics lostMetrics = mock(ExportMetrics.class);
         try (var writerWithMetrics = new FallbackEventLogWriter(
                 primaryWriter, spillWriter, replayService, lostMetrics, "test", NOPLogger.NOP_LOGGER)) {
@@ -400,7 +465,7 @@ class FallbackEventLogWriterTest {
             ExecutionException ex = assertThrows(ExecutionException.class, result::get);
             assertInstanceOf(RetryExhaustedException.class, unwrapCompletionException(ex.getCause()));
 
-            verify(lostMetrics, times(1)).recordLostItems("test", 3);
+            verify(lostMetrics, never()).recordLostItems(anyString(), anyInt());
         }
     }
 
@@ -464,7 +529,7 @@ class FallbackEventLogWriterTest {
         CompletableFuture<Void> result = writerWithMetrics.writeEventLogDataAsync(items);
         Thread settler = Thread.ofVirtual().start(() -> {
             sleepQuietly(300);
-            inFlight.completeExceptionally(new StorageException("late but retriable"));
+            inFlight.completeExceptionally(new StorageException("late but spillable"));
         });
 
         long startNanos = System.nanoTime();
@@ -688,6 +753,27 @@ class FallbackEventLogWriterTest {
         writerWithMetrics.close();
 
         verify(drainMetrics, times(1)).recordSpillDrainTimeout("test");
+    }
+
+    @Test
+    @DisplayName("Spill WARN logs the deepest cause with its own message, not just the retry wrapper (#130)")
+    void spillWarnLogsDeepestStorageFailureCause() throws Exception {
+        Logger warnLogger = mock(Logger.class);
+        var writerWithLogger = new FallbackEventLogWriter(primaryWriter, spillWriter, replayService,
+                null, "test", warnLogger, CloseBudget.DEFAULTS);
+        List<EventLogItem> items = TestDataGenerator.generateBatch(3);
+        Path spillPath = Path.of("/tmp/spill-1-1.jsonl");
+        when(spillWriter.write(items)).thenReturn(spillPath);
+        Throwable root = new StorageException("Failed to connect to any of 2 ElasticSearch nodes.");
+        Throwable outer = new StorageException("Max retries reached for write operation", root);
+        when(primaryWriter.writeEventLogDataAsync(items)).thenReturn(CompletableFuture.failedFuture(outer));
+
+        ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> writerWithLogger.writeEventLogDataAsync(items).get());
+        assertInstanceOf(SpilledToBufferException.class, unwrapCompletionException(ex.getCause()));
+
+        verify(warnLogger).warn("Spilled {} items to disk due to storage failure: {}",
+                3, "StorageException: Failed to connect to any of 2 ElasticSearch nodes.");
     }
 
     private FallbackEventLogWriter writerWith(DiskSpillWriter spill, @Nullable ExportMetrics exportMetrics,

@@ -1,6 +1,7 @@
 package com.onec.log.starter;
 
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.spill.SpillTempFileSweeper;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
 import com.onec.log.manager.NoneStorageFactory;
@@ -12,9 +13,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Primary;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -41,7 +39,6 @@ class OnecLogAutoConfigurationTest {
             assertThat(properties.isEnabled()).isTrue();
             assertThat(properties.getReadingTimeout()).isEqualTo(5);
             assertThat(context).hasSingleBean(ExportersManager.class);
-            assertThat(context).hasSingleBean(StorageFactory.class);
             assertThat(context.getBean(StorageFactory.class)).isInstanceOf(NoneStorageFactory.class);
         });
     }
@@ -115,6 +112,8 @@ class OnecLogAutoConfigurationTest {
                 "onec.log.collected-factor=3",
                 "onec.log.load-archive=true",
                 "onec.log.reading-timeout=5",
+                "onec.log.exporter.restart-delay-sec=7",
+                "onec.log.exporter.max-restart-delay-sec=120",
                 "onec.log.clickhouse.enabled=true",
                 "onec.log.clickhouse.url=jdbc:clickhouse://localhost:8123/default",
                 "onec.log.clst-folders[0].folder=" + tempDir.toString()
@@ -126,6 +125,8 @@ class OnecLogAutoConfigurationTest {
             assertThat(config.getCollectedFactor()).isEqualTo(3);
             assertThat(config.isLoadArchive()).isTrue();
             assertThat(config.getReadingTimeout()).isEqualTo(5);
+            assertThat(config.getRestartDelaySec()).isEqualTo(7);
+            assertThat(config.getMaxRestartDelaySec()).isEqualTo(120);
         });
     }
 
@@ -187,6 +188,26 @@ class OnecLogAutoConfigurationTest {
                 });
     }
 
+    /**
+     * Автоконфигурация регистрирует гейдж отказов: без него алерт {@code OnecLogExportersFailing}
+     * не находит ряда вовсе (#86).
+     *
+     * <p>Только регистрация. Значение здесь не утверждается: отказов в контексте нет, и ноль гейджа
+     * не отличил бы поставщика из менеджера от подставленной константы. Что гейдж читает именно
+     * менеджер, доказывает шов {@code ExporterFailureCountIntegrationTest} в сервере.
+     */
+    @Test
+    void failingExportersGaugeIsRegistered() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
+
+        this.contextRunner.withPropertyValues(
+                "onec.log.clst-folders[0].folder=" + tempDir.toString()
+        ).run(context -> assertThat(context.getBean(MeterRegistry.class)
+                        .find("onec.log.manager.exporters.failing").gauge())
+                .as("гейдж отказов обязан быть зарегистрирован")
+                .isNotNull());
+    }
+
     @Test
     void parserMetricsBeanIsCreatedWhenMeterRegistryAvailable() throws IOException {
         Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
@@ -210,7 +231,7 @@ class OnecLogAutoConfigurationTest {
                 "onec.log.clickhouse.url=jdbc:clickhouse://localhost:8123/default",
                 "onec.log.clst-folders[0].folder=" + tempDir.toString()
         ).run(context -> {
-            assertThat(context).hasSingleBean(StorageFactory.class);
+            assertThat(context).hasBean("clickHouseStorageFactory");
             StorageFactory factory = context.getBean(StorageFactory.class);
             assertThat(factory).isInstanceOf(ClickHouseStorageFactoryBean.class);
         });
@@ -225,7 +246,7 @@ class OnecLogAutoConfigurationTest {
                 "onec.log.elasticsearch.url=http://localhost:9200",
                 "onec.log.clst-folders[0].folder=" + tempDir.toString()
         ).run(context -> {
-            assertThat(context).hasSingleBean(StorageFactory.class);
+            assertThat(context).hasBean("elasticSearchStorageFactory");
             StorageFactory factory = context.getBean(StorageFactory.class);
             assertThat(factory).isInstanceOf(ElasticSearchStorageFactoryBean.class);
         });
@@ -237,7 +258,7 @@ class OnecLogAutoConfigurationTest {
                 "onec.log.clickhouse.enabled=false",
                 "onec.log.elasticsearch.enabled=false"
         ).run(context -> {
-            assertThat(context).hasSingleBean(StorageFactory.class);
+            assertThat(context).hasBean("noneStorageFactory");
             assertThat(context.getBean(StorageFactory.class)).isInstanceOf(NoneStorageFactory.class);
             assertThat(context).hasSingleBean(ExportersManager.class);
         });
@@ -288,98 +309,8 @@ class OnecLogAutoConfigurationTest {
         });
     }
 
-    /**
-     * ES+OS without ClickHouse: no bean carries {@code @Primary}, so the context used to fail with
-     * {@code NoUniqueBeanDefinitionException} while resolving the {@code exportersManager} argument —
-     * the graceful-warn branch below it was unreachable.
-     */
     @Test
-    void esAndOsWithoutClickHouseStartsAndPicksElasticsearch() throws IOException {
-        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
-
-        this.contextRunner.withPropertyValues(
-                "onec.log.elasticsearch.enabled=true",
-                "onec.log.elasticsearch.url=http://localhost:9200",
-                "onec.log.opensearch.enabled=true",
-                "onec.log.opensearch.url=http://localhost:9201",
-                "onec.log.spill.enabled=false", // otherwise the manager holds the spill decorator
-                "onec.log.clst-folders[0].folder=" + tempDir.toString()
-        ).run(context -> {
-            assertThat(context).hasNotFailed();
-            assertThat(context).hasSingleBean(ExportersManager.class);
-            assertThat(selectedFactoryOf(context.getBean(ExportersManager.class)))
-                    .isInstanceOf(ElasticSearchStorageFactoryBean.class);
-        });
-    }
-
-    /**
-     * The extension point documented in docs/EXTENSION_POINTS.md: a user factory declared
-     * {@code @Bean @Primary} must win over the starter's ordered factories. Resolving purely by
-     * {@code @Order} would silently pick Elasticsearch instead.
-     */
-    @Test
-    void userPrimaryFactoryWinsOverOrderedStarterFactories() throws IOException {
-        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
-
-        this.contextRunner
-                .withUserConfiguration(UserPrimaryStorageFactoryConfiguration.class)
-                .withPropertyValues(
-                        "onec.log.elasticsearch.enabled=true",
-                        "onec.log.elasticsearch.url=http://localhost:9200",
-                        "onec.log.spill.enabled=false", // otherwise the manager holds the spill decorator
-                        "onec.log.clst-folders[0].folder=" + tempDir.toString()
-                ).run(context -> {
-                    assertThat(context).hasNotFailed();
-                    // The wiring, not the container: getBean(StorageFactory.class) would resolve the
-                    // @Primary bean on its own and stay green even if exportersManager picked by @Order.
-                    assertThat(selectedFactoryOf(context.getBean(ExportersManager.class)))
-                            .isSameAs(context.getBean("userStorageFactory"));
-                });
-    }
-
-    private static Object selectedFactoryOf(ExportersManager manager) {
-        return ReflectionTestUtils.getField(manager, "storageFactory");
-    }
-
-    /**
-     * {@code @Primary} and {@code @Order(0)} both point at ClickHouse; the invariant is checked here
-     * rather than stated in a comment.
-     */
-    @Test
-    void primaryAndOrderAgreeWhenClickHouseEnabled() throws IOException {
-        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
-
-        this.contextRunner.withPropertyValues(
-                "onec.log.clickhouse.enabled=true",
-                "onec.log.clickhouse.url=jdbc:clickhouse://localhost:8123/default",
-                "onec.log.elasticsearch.enabled=true",
-                "onec.log.elasticsearch.url=http://localhost:9200",
-                "onec.log.clst-folders[0].folder=" + tempDir.toString()
-        ).run(context -> {
-            StorageFactory byType = context.getBean(StorageFactory.class);
-            StorageFactory firstOrdered = context.getBeanProvider(StorageFactory.class)
-                    .orderedStream()
-                    .findFirst()
-                    .orElseThrow();
-            assertThat(byType).isSameAs(firstOrdered);
-        });
-    }
-
-    // Fully qualified: com.onec.log.manager.Configuration already owns the simple name here.
-    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
-    static class UserPrimaryStorageFactoryConfiguration {
-
-        @Bean
-        @Primary
-        StorageFactory userStorageFactory() {
-            return databaseName -> {
-                throw new UnsupportedOperationException("not used in this test");
-            };
-        }
-    }
-
-    @Test
-    void bothStorageFactoriesCanBeEnabledWithClickHouseAsPrimary() throws IOException {
+    void bothStorageFactoriesCanBeEnabledAndClickHouseIsResolvedByType() throws IOException {
         Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
 
         this.contextRunner.withPropertyValues(
@@ -391,9 +322,57 @@ class OnecLogAutoConfigurationTest {
         ).run(context -> {
             assertThat(context).hasBean("clickHouseStorageFactory");
             assertThat(context).hasBean("elasticSearchStorageFactory");
-            StorageFactory primary = context.getBean(StorageFactory.class);
-            assertThat(primary).isInstanceOf(ClickHouseStorageFactoryBean.class);
+            // Since ADR-0003 the primary bean is exportStorageFactory, not clickHouseStorageFactory;
+            // what must not change is the class this resolves to.
+            StorageFactory resolvedByType = context.getBean(StorageFactory.class);
+            assertThat(resolvedByType).isInstanceOf(ClickHouseStorageFactoryBean.class);
             assertThat(context).hasSingleBean(ExportersManager.class);
         });
+    }
+
+    @Test
+    void parserLgfCachePropertiesPropagateToConfiguration() throws IOException {
+        Files.writeString(tempDir.resolve("1CV8Clst.lst"), "{0,0,{0}}");
+
+        this.contextRunner.withPropertyValues(
+                "onec.log.parser.lgf-cache-max-size=50000",
+                "onec.log.parser.lgf-cache-ttl-sec=7200",
+                "onec.log.clst-folders[0].folder=" + tempDir.toString()
+        ).run(context -> {
+            assertThat(context).hasNotFailed();
+            OnecLogProperties properties = context.getBean(OnecLogProperties.class);
+            assertThat(properties.getParser().getLgfCacheMaxSize()).isEqualTo(50_000);
+            assertThat(properties.getParser().getLgfCacheTtlSec()).isEqualTo(7_200);
+
+            Configuration config = context.getBean(Configuration.class);
+            assertThat(config.getLgfCacheMaxSize()).isEqualTo(50_000);
+            assertThat(config.getLgfCacheTtlSec()).isEqualTo(7_200);
+        });
+    }
+
+    @Test
+    void spillTempFileSweeperIsRegisteredWhenSpillEnabledAndSweepsAbandonedTempFiles() throws IOException {
+        Path spillRoot = tempDir.resolve("spill-root");
+        Path abandoned = Files.createDirectories(spillRoot.resolve("clickhouse/removed-0123456789abcdef"));
+        long oldTs = System.currentTimeMillis() - java.util.concurrent.TimeUnit.HOURS.toMillis(25);
+        Path expiredTmp = Files.write(abandoned.resolve("spill-" + oldTs + "-1.jsonl.tmp"), new byte[64]);
+        Path undelivered = Files.writeString(abandoned.resolve("spill-" + oldTs + "-2.jsonl"), "{}\n");
+
+        this.contextRunner.withPropertyValues(
+                "onec.log.spill.enabled=true",
+                "onec.log.spill.directory=" + spillRoot
+        ).run(context -> {
+            assertThat(context).hasSingleBean(SpillTempFileSweeper.class);
+            SpillTempFileSweeper sweeper = context.getBean(SpillTempFileSweeper.class);
+            sweeper.sweep();
+            assertThat(expiredTmp).doesNotExist();
+            assertThat(undelivered).exists();
+        });
+    }
+
+    @Test
+    void spillTempFileSweeperIsNotRegisteredWhenSpillDisabled() {
+        this.contextRunner.withPropertyValues("onec.log.spill.enabled=false")
+                .run(context -> assertThat(context).doesNotHaveBean(SpillTempFileSweeper.class));
     }
 }

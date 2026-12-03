@@ -101,7 +101,10 @@ public final class VictoriaLogsAuthUtils {
             node.setProjectId(projectId);
         }
 
-        if (bearerToken != null && !bearerToken.isEmpty()) {
+        // isBlank, not isEmpty: inferring BEARER from a whitespace-only token would build a node
+        // that the storage then rejects at construction — and before that check existed, one that
+        // sent a meaningless Authorization header on every request.
+        if (bearerToken != null && !bearerToken.isBlank()) {
             node.setAuthenticationType(AuthenticationType.BEARER);
         } else if (username != null && !username.isEmpty()) {
             node.setAuthenticationType(AuthenticationType.BASIC);

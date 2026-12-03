@@ -9,7 +9,10 @@
       {"pattern": "META-INF/spring/.*"},
       {"pattern": "META-INF/services/.*"},
       {"pattern": "logback.*\\.xml"},
-      {"pattern": "onec-log-cli\\.json"}
+      {"pattern": "onec-log-cli\\.json"},
+      {"pattern": "event-presentations\\.json"},
+      {"pattern": "application-presentations\\.json"},
+      {"pattern": "elasticsearch/index-template\\.json"}
     ]
   },
   "bundles": []

@@ -23,11 +23,22 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code onec.log.converter.duration} - timer for per-event conversion duration (tag: file)</li>
  *   <li>{@code onec.log.converter.reference.timeout} - counter of reference resolution timeouts (tag: file)</li>
  *   <li>{@code onec.log.converter.failures} - counter of failed conversions (tag: file)</li>
+ *   <li>{@code onec.log.converter.poison.skipped} - counter of poison events skipped after repeated
+ *       reference resolution timeouts (tag: file)</li>
  * </ul>
+ *
+ * <p>Both {@code failures} and {@code poison.skipped} mean a lost event, and alerts read them
+ * ({@code OnecLogConverterFailures}, {@code OnecLogConverterPoisonSkipped}). The alerts see a loss
+ * only on a series already scraped at zero, so all four meters of a file are registered together on
+ * the first call for it — never one counter on its own first increment. Pinned by
+ * {@code MicrometerConverterMetricsPrometheusContractTest}.
  *
  * <p>Per-file meters are bounded by a Caffeine cache with a maximum size of
  * {@value #DEFAULT_MAX_FILES} entries. When an entry is evicted, the corresponding
  * meters are removed from the {@link MeterRegistry} to prevent unbounded cardinality growth.
+ * The next call for that file registers them anew, so a loss on that call lands on a series that
+ * starts non-zero, and the alert may miss it — the same blind spot as a loss on the file's first
+ * conversion in the process.
  */
 class MicrometerConverterMetrics implements ConverterMetrics {
 
@@ -80,6 +91,7 @@ class MicrometerConverterMetrics implements ConverterMetrics {
                 Timer.builder(METRIC_DURATION)
                         .description("Per-event AST to EventLogItem conversion duration")
                         .tag(TAG_FILE, f)
+                        .publishPercentiles(0.5, 0.95, 0.99)
                         .register(registry),
                 Counter.builder(METRIC_TIMEOUT)
                         .description("Reference resolution timeouts during conversion")

@@ -33,9 +33,9 @@ class ClickHouseIntegrationTest {
     )
             .withExposedPorts(8123, 9000)
             .withEnv("CLICKHOUSE_DB", "default")
-            .withEnv("CLICKHOUSE_USER", "default")
-            .withEnv("CLICKHOUSE_PASSWORD", "test")
-            .withEnv("CLICKHOUSE_SKIP_USER_SETUP", "1") // Важно для прохождения проверки
+            .withEnv("CLICKHOUSE_USER", USER)
+            .withEnv("CLICKHOUSE_PASSWORD", PASSWORD)
+            .withEnv("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
             .waitingFor(Wait.forHttp("/ping").forPort(8123).forStatusCode(200));
 
     private ClickHouseStorage storage;

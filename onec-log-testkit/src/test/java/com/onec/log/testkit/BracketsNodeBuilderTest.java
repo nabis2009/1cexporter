@@ -28,6 +28,17 @@ class BracketsNodeBuilderTest {
         }
 
         @Test
+        @DisplayName("should produce unquoted token with addUnquoted")
+        void shouldProduceUnquotedToken() {
+            String result = BracketsNodeBuilder.root()
+                    .addUnquoted("20240115100000")
+                    .addUnquoted("N")
+                    .addUnquoted(null)
+                    .build();
+            assertEquals("{20240115100000,N,}", result);
+        }
+
+        @Test
         @DisplayName("should produce single integer value")
         void shouldProduceSingleIntegerValue() {
             String result = BracketsNodeBuilder.root().add(42).build();

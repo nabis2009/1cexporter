@@ -5,9 +5,16 @@
 
 /* --- KPI metrics row --- */
 
+/*
+ * auto-fit, а не фиксированное число колонок: плиток стало семь, и при repeat(3)/repeat(6) седьмая
+ * оставалась одна в последнем ряду в обеих плотностях. Строка перестраивается по ширине окна сама,
+ * без медиазапросов; минимальная ширина плитки задана по плотности в --density-metric-min.
+ * Переменная --density-cols-metric удалена вместе с этим правилом — других потребителей у неё
+ * не было.
+ */
 .metrics-row {
   display: grid;
-  grid-template-columns: var(--density-cols-metric);
+  grid-template-columns: repeat(auto-fit, minmax(var(--density-metric-min), 1fr));
   gap: var(--density-gap);
   margin-bottom: var(--density-gap);
 }
@@ -111,6 +118,27 @@
   font-size: var(--density-font);
 }
 
+/* Причина отказа под именем экспортёра. Одна строка с многоточием: тексты исключений бывают
+   длиной в абзац, а разъезжающаяся высота строки ломает чтение таблицы. Полный текст — в title. */
+.exporter-error {
+  color: var(--color-error);
+  font-size: var(--density-font-xs);
+  margin-top: 2px;
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exporter-error-meta {
+  color: var(--foreground-muted);
+  font-size: var(--density-font-xs);
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .exporter-storage {
   color: var(--foreground-muted);
 }
@@ -180,4 +208,20 @@
 .exporters-filter {
   width: 260px;
   height: var(--density-input-h);
+}
+
+/* --- Индикатор канала статуса --- */
+
+/* Точка берёт цвет у бейджа (.badge-muted / -warning / -error), поэтому состояние
+   различимо и без чтения подписи. */
+.channel-badge__dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background-color: currentColor;
+}
+
+.channel-badge {
+  cursor: help;
 }

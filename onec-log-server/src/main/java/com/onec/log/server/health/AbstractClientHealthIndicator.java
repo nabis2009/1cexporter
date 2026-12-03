@@ -128,10 +128,28 @@ abstract class AbstractClientHealthIndicator<T> implements HealthIndicator {
     private void refresh() {
         try {
             refreshOnce();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) { // NOSONAR java:S1181 - scheduled task must survive Error (#141)
             log.error("{} health refresh cycle failed unexpectedly; the next cycle will run as usual",
                     storageName(), e);
         }
+    }
+
+    /**
+     * Делит общий бюджет цикла на попытки подключения.
+     *
+     * <p>До этого пер-нодовый таймаут задавался тем же {@code healthCheckTimeoutSec}, что и бюджет
+     * всего цикла. При нескольких нодах перебор не помещался в бюджет по построению: одна нода,
+     * упавшая по таймауту сокета, съедала его целиком, и результат всегда был {@code DOWN(timeout)}
+     * вместо содержательной причины. Тесты этого не ловили, потому что несуществующее имя падает на
+     * DNS мгновенно.
+     *
+     * <p>Само правило деления живёт в {@link HealthCheckBudget}: баз две и они не связаны
+     * наследованием, а копия разошлась бы при первой же правке.
+     *
+     * @param attempts число нод, которые будут перебираться; значения меньше 1 трактуются как 1
+     */
+    protected Duration attemptBudget(int attempts) {
+        return HealthCheckBudget.perAttempt(healthCheckTimeoutSec, attempts);
     }
 
     private void refreshOnce() {
@@ -143,7 +161,7 @@ abstract class AbstractClientHealthIndicator<T> implements HealthIndicator {
         Future<Health> probe;
         try {
             probe = worker.submit(this::probeAndRelease);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) { // NOSONAR java:S1181 - always release inFlight on submit failure
             // Реально сюда приходит только RejectedExecutionException в гонке с шатдауном.
             inFlight.set(false);
             throw e;

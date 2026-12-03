@@ -1,5 +1,10 @@
 package com.onec.log.exporter.alloy;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import com.onec.log.core.ExportContext;
+import com.onec.log.core.StorageType;
+import com.onec.log.exporter.MdcContextManager;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
@@ -9,7 +14,10 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
+import com.onec.log.testkit.CapturedLog;
 import com.onec.log.testkit.TestDataGenerator;
+import io.opentelemetry.proto.collector.logs.v1.ExportLogsPartialSuccess;
+import io.opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -24,13 +32,16 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Base64;
+import java.util.Map;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,7 +61,7 @@ class AlloyStorageTest {
     private HttpClient httpClient;
 
     @Mock
-    private HttpResponse<String> httpResponse;
+    private HttpResponse<byte[]> httpResponse;
 
     @Mock
     private ExportMetrics metrics;
@@ -762,6 +773,48 @@ class AlloyStorageTest {
         }
     }
 
+    @Nested
+    @DisplayName("Request deadline")
+    class RequestDeadline {
+
+        /**
+         * The point of wiring {@code responseTimeout} in: the resolved value must land on the actual
+         * request. Asserting the resolution rule alone would still pass if nobody called it.
+         */
+        @Test
+        void nodeResponseTimeoutBecomesTheRequestDeadline() {
+            node.setResponseTimeout(Duration.ofSeconds(9));
+            settings.setBatchTimeout(Duration.ofSeconds(120));
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(200);
+
+            storage = createTestStorage();
+            storage.writeEventLogDataAsync(List.of(createTestEvent(1L))).join();
+
+            var captor = ArgumentCaptor.forClass(HttpRequest.class);
+            verify(httpClient).sendAsync(captor.capture(), any(HttpResponse.BodyHandler.class));
+            assertEquals(Optional.of(Duration.ofSeconds(9)), captor.getValue().timeout(),
+                    "responseTimeout must win over batchTimeout");
+        }
+
+        @Test
+        void batchTimeoutRemainsTheDeadlineWhenResponseTimeoutIsUnset() {
+            settings.setBatchTimeout(Duration.ofSeconds(120));
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(200);
+
+            storage = createTestStorage();
+            storage.writeEventLogDataAsync(List.of(createTestEvent(1L))).join();
+
+            var captor = ArgumentCaptor.forClass(HttpRequest.class);
+            verify(httpClient).sendAsync(captor.capture(), any(HttpResponse.BodyHandler.class));
+            assertEquals(Optional.of(Duration.ofSeconds(120)), captor.getValue().timeout(),
+                    "an unset responseTimeout must not shorten a raised batchTimeout");
+        }
+    }
+
     private AlloyStorage createTestStorage() {
         return new AlloyStorage(settings, cursorStorage, null, metrics, httpClient, node);
     }
@@ -783,6 +836,239 @@ class AlloyStorageTest {
         retrySettings.setBatchTimeout(Duration.ofSeconds(30));
         retrySettings.setGzipEnabled(false);
         return new AlloyStorage(retrySettings, cursorStorage, null, metrics, httpClient, node);
+    }
+
+
+    /**
+     * OTLP {@code partial_success} handling (issue #32).
+     *
+     * <p>Before this, a 200 was taken as full success and the response body — requested as a String —
+     * was discarded, so records the collector explicitly rejected were invisible.
+     *
+     * <p>Every case here must still complete the write successfully: OTLP does not say which records
+     * were rejected, so failing would replay the accepted ones too, and because these are data
+     * rejections the replay would be rejected identically — a spill loop that never drains.
+     */
+    @Nested
+    @DisplayName("OTLP partial_success")
+    class PartialSuccess {
+
+        private void respondWith(byte[] body, String contentType) {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn(CompletableFuture.completedFuture(httpResponse));
+            when(httpResponse.statusCode()).thenReturn(200);
+            lenient().when(httpResponse.body()).thenReturn(body);
+            lenient().when(httpResponse.headers()).thenReturn(contentType == null
+                    ? HttpHeaders.of(Map.of(), (_, _) -> true)
+                    : HttpHeaders.of(Map.of("Content-Type", List.of(contentType)), (_, _) -> true));
+        }
+
+        private void write(int itemCount) throws Exception {
+            storage = createTestStorage();
+            List<EventLogItem> items = new java.util.ArrayList<>();
+            for (long i = 1; i <= itemCount; i++) {
+                items.add(createTestEvent(i));
+            }
+            storage.writeEventLogDataAsync(items).get();
+        }
+
+        @Test
+        @DisplayName("null body (the shape every pre-existing mock has) is a full success")
+        void nullBodyIsSuccess() throws Exception {
+            respondWith(null, "application/x-protobuf");
+
+            assertDoesNotThrow(() -> write(1));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        @Test
+        @DisplayName("empty body parses to a default instance with no partial_success")
+        void emptyBodyIsSuccess() throws Exception {
+            respondWith(new byte[0], "application/x-protobuf");
+
+            assertDoesNotThrow(() -> write(1));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        @Test
+        @DisplayName("response without partial_success is a full success")
+        void absentPartialSuccessIsSuccess() throws Exception {
+            respondWith(ExportLogsServiceResponse.newBuilder().build().toByteArray(),
+                    "application/x-protobuf");
+
+            assertDoesNotThrow(() -> write(2));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        @Test
+        @DisplayName("rejected records are counted, the batch still succeeds")
+        void rejectedRecordsAreCounted() throws Exception {
+            respondWith(responseWith(3, "3 records had an invalid timestamp"),
+                    "application/x-protobuf");
+
+            write(10);
+
+            verify(metrics).recordRejected("alloy", 3);
+            // Exactly one attempt: rejections are permanent, retrying would only duplicate the accepted
+            // records and be rejected identically again.
+            verify(httpClient, times(1))
+                    .sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+        }
+
+        @Test
+        @DisplayName("rejected=0 with an error message is a warning, not a failure")
+        void warningOnlyIsNotCounted() throws Exception {
+            respondWith(responseWith(0, "field X is deprecated"), "application/x-protobuf");
+
+            assertDoesNotThrow(() -> write(2));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        @Test
+        @DisplayName("a rejected count above the batch size is clamped for the counter")
+        void impossibleRejectedCountIsClamped() throws Exception {
+            respondWith(responseWith(999, "confused collector"), "application/x-protobuf");
+
+            write(10);
+
+            verify(metrics).recordRejected("alloy", 10);
+        }
+
+        @Test
+        @DisplayName("a proxy answering 200 with HTML is skipped by the Content-Type gate")
+        void htmlBodyIsSkippedNotMisparsed() throws Exception {
+            // protobuf would happily read this as unknown fields and report a bogus zero, so the gate —
+            // not the catch — is what actually covers this case.
+            respondWith("<html>502 Bad Gateway</html>".getBytes(StandardCharsets.UTF_8), "text/html");
+
+            assertDoesNotThrow(() -> write(1));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        @Test
+        @DisplayName("a missing Content-Type is still parsed (allow-by-default)")
+        void missingContentTypeIsStillParsed() throws Exception {
+            // Collectors routinely omit the header; skipping those would make the whole check a
+            // silent no-op.
+            respondWith(responseWith(2, "rejected"), null);
+
+            write(5);
+
+            verify(metrics).recordRejected("alloy", 2);
+        }
+
+        @Test
+        @DisplayName("Content-Type with parameters and the alternate media type are both accepted")
+        void contentTypeIsMatchedByRuleNotByEquality() throws Exception {
+            respondWith(responseWith(1, "rejected"), "Application/Protobuf; charset=utf-8");
+
+            write(4);
+
+            verify(metrics).recordRejected("alloy", 1);
+        }
+
+        @Test
+        @DisplayName("an unparseable protobuf body must not fail a write that succeeded")
+        void garbageProtobufDoesNotFailTheWrite() throws Exception {
+            respondWith(new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF},
+                    "application/x-protobuf");
+
+            assertDoesNotThrow(() -> write(1));
+            verify(metrics, never()).recordRejected(anyString(), anyInt());
+        }
+
+        private byte[] responseWith(long rejected, String message) {
+            return ExportLogsServiceResponse.newBuilder()
+                    .setPartialSuccess(ExportLogsPartialSuccess.newBuilder()
+                            .setRejectedLogRecords(rejected)
+                            .setErrorMessage(message)
+                            .build())
+                    .build()
+                    .toByteArray();
+        }
+    }
+
+    @Nested
+    @DisplayName("describeBody")
+    class DescribeBody {
+
+        @Test
+        void nullAndEmptyRenderAsEmpty() {
+            assertEquals("<empty>", AlloyStorage.describeBody(null));
+            assertEquals("<empty>", AlloyStorage.describeBody(new byte[0]));
+        }
+
+        @Test
+        void plainTextIsReturnedAsIs() {
+            assertEquals("bad request", AlloyStorage.describeBody("bad request".getBytes(StandardCharsets.UTF_8)));
+        }
+
+        @Test
+        void cyrillicSurvivesDecoding() {
+            String text = "неверный запрос";
+            assertEquals(text, AlloyStorage.describeBody(text.getBytes(StandardCharsets.UTF_8)));
+        }
+
+        @Test
+        void binaryBodyDegradesToHexInsteadOfMojibake() {
+            byte[] body = {0x08, (byte) 0x96, 0x01, 0x00, (byte) 0xFF};
+
+            String described = AlloyStorage.describeBody(body);
+
+            assertTrue(described.startsWith("<binary, 5 bytes: "), described);
+            assertFalse(described.contains("\uFFFD"), "must not substitute replacement characters");
+        }
+
+        @Test
+        void longTextIsTruncatedWithTheByteCount() {
+            byte[] body = "x".repeat(5000).getBytes(StandardCharsets.UTF_8);
+
+            String described = AlloyStorage.describeBody(body);
+
+            assertTrue(described.endsWith("…(5000 bytes)"), described);
+            assertTrue(described.length() < 600, "must not dump the whole body into the log");
+        }
+    }
+
+    @Test
+    void partialSuccessOnForeignThreadCarriesSessionMdcAndRestoresForeignMdc() throws Exception {
+        byte[] partialBody = ExportLogsServiceResponse.newBuilder()
+                .setPartialSuccess(ExportLogsPartialSuccess.newBuilder()
+                        .setRejectedLogRecords(1)
+                        .setErrorMessage("bad timestamp")
+                        .build())
+                .build()
+                .toByteArray();
+        when(httpResponse.statusCode()).thenReturn(200);
+        when(httpResponse.body()).thenReturn(partialBody);
+        when(httpResponse.headers()).thenReturn(HttpHeaders.of(
+                Map.of("Content-Type", List.of("application/x-protobuf")), (k, v) -> true));
+
+        var foreignMdcAfter = new java.util.concurrent.atomic.AtomicReference<String>();
+        try (var foreignPool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            foreignPool.submit(() -> org.slf4j.MDC.put(MdcContextManager.KEY_DATABASE_NAME, "foreign-db")).get();
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenAnswer(_ -> CompletableFuture.supplyAsync(() -> httpResponse, foreignPool));
+
+            storage = new AlloyStorage(settings, cursorStorage, null, metrics, httpClient, node);
+            var ctx = new ExportContext("exp-alloy", "db_alloy", null, StorageType.ALLOY);
+
+            try (CapturedLog log = CapturedLog.of(AlloyStorage.class)) {
+                MdcContextManager.runWithContext(ctx,
+                        () -> storage.writeEventLogDataAsync(List.of(createTestEvent(1L))).join());
+
+                List<ILoggingEvent> rejected = log.events(Level.ERROR, "Alloy rejected");
+                assertEquals(1, rejected.size());
+                Map<String, String> mdc = rejected.getFirst().getMDCPropertyMap();
+                assertEquals("exp-alloy", mdc.get(MdcContextManager.KEY_EXPORTER_ID));
+                assertEquals("db_alloy", mdc.get(MdcContextManager.KEY_DATABASE_NAME));
+                assertEquals("alloy", mdc.get(MdcContextManager.KEY_STORAGE_TYPE));
+            }
+
+            foreignMdcAfter.set(foreignPool.submit(
+                    () -> org.slf4j.MDC.get(MdcContextManager.KEY_DATABASE_NAME)).get());
+        }
+        assertEquals("foreign-db", foreignMdcAfter.get(), "foreign thread MDC must be restored");
     }
 
     private EventLogItem createTestEvent(long id) {

@@ -1,6 +1,7 @@
 package com.onec.log.server.controller;
 
 import com.onec.log.manager.ClstFolder;
+import com.onec.log.manager.DirectStartResult;
 import com.onec.log.manager.ExportersManager;
 import com.onec.log.manager.TemplateItem;
 import com.onec.log.server.audit.AuditLogger;
@@ -8,13 +9,18 @@ import com.onec.log.server.dto.AddClstFolderRequest;
 import com.onec.log.server.dto.AddDirectExporterRequest;
 import com.onec.log.server.dto.ExporterActionRequest;
 import com.onec.log.server.dto.ExporterRegistrationDto;
+import com.onec.log.server.dto.ExporterRegistrationResponse;
 import com.onec.log.server.service.ExporterRegistryService;
+import com.onec.log.server.service.RegistrationLaunchFailureStore;
+import com.onec.log.server.service.RegistrationOwnership;
+import com.onec.log.server.service.RegistrationStatusService;
 import com.onec.log.server.service.StorageService;
 import com.onec.log.server.validation.PathValidator;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -34,18 +40,23 @@ import org.slf4j.LoggerFactory;
 
 import org.jetbrains.annotations.Nullable;
 
-import java.nio.file.InvalidPathException;
-import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Instant;
-import java.util.Collections;
-import java.util.Comparator;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
+
+import static com.onec.log.server.dto.ExporterRegistrationDto.STATUS_ERROR;
+import static com.onec.log.server.dto.ExporterRegistrationDto.STATUS_REGISTERED;
+import static com.onec.log.server.dto.ExporterRegistrationDto.STATUS_RUNNING;
+import static com.onec.log.server.dto.ExporterRegistrationDto.TYPE_DIRECT;
+import static com.onec.log.server.dto.ExporterRegistrationDto.TYPE_FOLDER;
 
 @RestController
 @RequestMapping("/api/exporters")
@@ -53,9 +64,6 @@ import java.util.stream.Stream;
 public class ExporterController {
 
     private static final Logger log = LoggerFactory.getLogger(ExporterController.class);
-    private static final String TYPE_FOLDER = "folder";
-    private static final String TYPE_DIRECT = "direct";
-    private static final String STATUS_RUNNING = "RUNNING";
     private static final String RESPONSE_MESSAGE = "message";
     private static final String RESPONSE_REGISTRATION_ID = "registrationId";
     private static final String AUDIT_UPDATE_EXPORTER = "UPDATE_EXPORTER";
@@ -68,43 +76,67 @@ public class ExporterController {
 
     private final Optional<ExportersManager> exportersManager;
     private final ExporterRegistryService registryService;
+    private final RegistrationStatusService registrationStatusService;
     private final StorageService storageService;
     private final AuditLogger auditLogger;
+    private final RegistrationLaunchFailureStore launchFailureStore;
+
+    @Autowired
+    public ExporterController(Optional<ExportersManager> exportersManager,
+                              ExporterRegistryService registryService,
+                              RegistrationStatusService registrationStatusService,
+                              StorageService storageService,
+                              AuditLogger auditLogger,
+                              RegistrationLaunchFailureStore launchFailureStore) {
+        this.exportersManager = exportersManager;
+        this.registryService = registryService;
+        this.registrationStatusService = registrationStatusService;
+        this.storageService = storageService;
+        this.auditLogger = auditLogger;
+        this.launchFailureStore = Objects.requireNonNull(launchFailureStore, "launchFailureStore must not be null");
+    }
 
     public ExporterController(Optional<ExportersManager> exportersManager,
                               ExporterRegistryService registryService,
+                              RegistrationStatusService registrationStatusService,
                               StorageService storageService,
                               AuditLogger auditLogger) {
-        this.exportersManager = exportersManager;
-        this.registryService = registryService;
-        this.storageService = storageService;
-        this.auditLogger = auditLogger;
+        this(exportersManager, registryService, registrationStatusService, storageService,
+                auditLogger, new RegistrationLaunchFailureStore());
     }
 
+    /**
+     * Регистрации с выведенным статусом и отказами их экспортёров.
+     *
+     * <p>Ответ — {@link ExporterRegistrationResponse}, а не хранимый DTO: статус здесь сводка
+     * состояния экспортёров, а причина отказа в {@code exporters.json} попадать не должна (ADR-0004).
+     */
     @Operation(summary = "List all registered exporters")
     @GetMapping
-    public List<ExporterRegistrationDto> list() {
-        List<ExporterRegistrationDto> registrations = registryService.findAll();
-        var activeKeys = exportersManager.map(ExportersManager::getActiveExporters)
-                .orElse(Collections.emptySet());
-        return registrations.stream()
-                .map(reg -> reg.toBuilder()
-                        .status(resolveStatus(reg, activeKeys))
-                        .build())
-                .toList();
+    public List<ExporterRegistrationResponse> list() {
+        return registrationStatusService.describeAll();
     }
 
+    /** Одна регистрация — в том же представлении, что и список: у ресурса оно одно. */
     @Operation(summary = "Get registered exporter by ID")
     @GetMapping("/{id}")
-    public ResponseEntity<ExporterRegistrationDto> get(@PathVariable("id") String id) {
-        return registryService.findById(id)
+    public ResponseEntity<ExporterRegistrationResponse> get(@PathVariable("id") String id) {
+        return registrationStatusService.describe(id)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
     }
 
+    /**
+     * Обновляет регистрацию.
+     *
+     * <p>Тело привязывается к хранимому DTO, поэтому наблюдение из ответа — {@code failures} — сюда
+     * не доезжает. {@code status} из тела не берётся: его выводит сервер, и клиент, вернувший
+     * полученное обратно, иначе записал бы в файл сводку — в том числе {@code ERROR}, который потом
+     * всплыл бы запасным значением уже без причины.
+     */
     @Operation(summary = "Update a registered exporter")
     @PutMapping("/{id}")
-    public ResponseEntity<ExporterRegistrationDto> update(@PathVariable("id") String id,
+    public ResponseEntity<ExporterRegistrationResponse> update(@PathVariable("id") String id,
                                                            @Valid @RequestBody ExporterRegistrationDto dto,
                                                            Principal principal,
                                                            HttpServletRequest httpRequest) {
@@ -130,6 +162,7 @@ public class ExporterController {
                 before.set(current);
                 return dto.toBuilder()
                         .id(id)
+                        .status(current.getStatus())
                         .createdAt(current.getCreatedAt())
                         .suppressedKeys(retainSuppressedKeys(current.getSuppressedKeys(), dto.getStorageIds()))
                         .build();
@@ -143,7 +176,7 @@ public class ExporterController {
             startExporterForRegistration(saved);
 
             auditLogger.logSuccess(principal, httpRequest, AUDIT_UPDATE_EXPORTER, id);
-            return ResponseEntity.ok(saved);
+            return get(id);
         } catch (ResponseStatusException e) {
             throw e;
         } catch (Exception e) {
@@ -165,8 +198,9 @@ public class ExporterController {
 
         try {
             stopExporterForRegistration(existing.get());
-            liftSuppressions(existing.get());
             registryService.delete(id);
+            launchFailureStore.clearFailure(id);
+            liftSuppressions(existing.get());
             auditLogger.logSuccess(principal, httpRequest, AUDIT_DELETE_EXPORTER, id);
             return ResponseEntity.noContent().build();
         } catch (Exception e) {
@@ -202,23 +236,33 @@ public class ExporterController {
             clstFolder.setTemplates(List.of(new TemplateItem(mask, template)));
 
             boolean enabled = resolveEnabled(request.enabled());
+            String registrationId = ExporterRegistryService.generateIdForType(TYPE_FOLDER);
 
             int started = 0;
             if (enabled) {
-                started = manager.addClstFolder(clstFolder, request.storageIds());
+                started = manager.addClstFolder(clstFolder, request.storageIds(), registrationId);
             }
 
             ExporterRegistrationDto registration = ExporterRegistrationDto.builder()
+                    .id(registrationId)
                     .type(TYPE_FOLDER)
                     .folder(request.folder().trim())
                     .mask(mask)
                     .template(template)
                     .storageIds(request.storageIds())
                     .enabled(enabled)
-                    .status(enabled ? STATUS_RUNNING : "REGISTERED")
+                    .status(enabled ? STATUS_RUNNING : STATUS_REGISTERED)
                     .createdAt(Instant.now())
                     .build();
-            ExporterRegistrationDto saved = registryService.save(registration);
+            ExporterRegistrationDto saved;
+            try {
+                saved = registryService.save(registration);
+            } catch (RuntimeException e) {
+                if (enabled) {
+                    manager.removeClstFolder(registrationId);
+                }
+                throw e;
+            }
 
             auditLogger.logSuccess(principal, httpRequest, AUDIT_ADD_CLST_FOLDER, request.folder());
             return ResponseEntity.ok(Map.of(
@@ -254,10 +298,12 @@ public class ExporterController {
 
             boolean enabled = resolveEnabled(request.enabled());
 
-            boolean started = false;
+            DirectStartResult startResult = null;
             if (enabled) {
-                started = manager.addDirectExporter(request.path().trim(), request.name().trim(), request.storageIds());
+                startResult = manager.addDirectExporterWithOutcome(
+                        request.path().trim(), request.name().trim(), request.storageIds());
             }
+            boolean started = startResult != null && startResult.started();
 
             ExporterRegistrationDto registration = ExporterRegistrationDto.builder()
                     .type(TYPE_DIRECT)
@@ -265,7 +311,7 @@ public class ExporterController {
                     .name(request.name().trim())
                     .storageIds(request.storageIds())
                     .enabled(enabled)
-                    .status(started ? STATUS_RUNNING : "REGISTERED")
+                    .status(started ? STATUS_RUNNING : STATUS_REGISTERED)
                     .createdAt(Instant.now())
                     .build();
             ExporterRegistrationDto saved = registryService.save(registration);
@@ -278,11 +324,21 @@ public class ExporterController {
                         "started", true,
                         RESPONSE_REGISTRATION_ID, saved.getId()
                 ));
-            } else {
-                String message = enabled ? "Exporter already running or log not found" : "Exporter registered (disabled)";
+            } else if (!enabled) {
                 return ResponseEntity.ok(Map.of(
-                        RESPONSE_MESSAGE, message,
+                        RESPONSE_MESSAGE, "Exporter registered (disabled)",
                         "started", false,
+                        "reason", "DISABLED",
+                        RESPONSE_REGISTRATION_ID, saved.getId()
+                ));
+            } else {
+                DirectStartResult.Outcome outcome = startResult != null
+                        ? startResult.primaryOutcome()
+                        : DirectStartResult.Outcome.EXECUTOR_UNAVAILABLE;
+                return ResponseEntity.ok(Map.of(
+                        RESPONSE_MESSAGE, directStartRefusalMessage(outcome),
+                        "started", false,
+                        "reason", outcome.name(),
                         RESPONSE_REGISTRATION_ID, saved.getId()
                 ));
             }
@@ -348,15 +404,18 @@ public class ExporterController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, reason);
         }
 
-        ExporterRegistrationDto registration = findRegistrationForKey(key).orElse(null);
+        List<ExporterRegistrationDto> registrations = findRegistrationsForKey(key);
 
         // Выключенную регистрацию не поднимаем. Иначе экспортёр работал бы сейчас и не поднялся
-        // после рестарта: автостарт выключенные регистрации пропускает. Это то же расхождение
-        // «работает сейчас / не переживёт рестарт», ради которого в ответе есть persisted, только
-        // здесь оно исправимо одним PUT — поэтому честнее отказать, чем заводить второй полускрытый
-        // режим. Ключ без регистрации сюда не попадает: у него состояния enabled просто нет.
-        if (registration != null && Boolean.FALSE.equals(registration.getEnabled())) {
-            String reason = "Registration '" + registration.getId() + "' is disabled; "
+        // после рестарта: автостарт выключенные регистрации пропускает. Для голого пути проверяем
+        // все покрывающие его регистрации — отказываем, если выключена хотя бы одна, чтобы исход
+        // не зависел от порядка записей в реестре (#102). Ключ без регистрации сюда не попадает:
+        // у него состояния enabled просто нет.
+        Optional<ExporterRegistrationDto> disabled = registrations.stream()
+                .filter(reg -> Boolean.FALSE.equals(reg.getEnabled()))
+                .findFirst();
+        if (disabled.isPresent()) {
+            String reason = "Registration '" + disabled.get().getId() + "' is disabled; "
                     + "enable it first, otherwise the exporter will not come back after a restart";
             auditLogger.logFailure(principal, httpRequest, AUDIT_START_EXPORTER, key, reason);
             throw new ResponseStatusException(HttpStatus.CONFLICT, reason);
@@ -364,7 +423,15 @@ public class ExporterController {
 
         try {
             boolean persisted = persistSuppression(key, false);
-            int started = startByKey(manager, key, registration);
+            // Явный старт — намерение оператора повторить сейчас: пауза повторной попытки снимается
+            // до подъёма, иначе экспортёр, чей цикл вышел, так и не поднялся бы до её конца. Здесь, а
+            // не только в startExporterByKey: прямая регистрация идёт мимо него, а число ускоренных
+            // повторов нужно ответу — живой цикл, ждущий паузу, нового цикла не получает, он
+            // просыпается сам, и ответ обязан это сказать, а не «ничего не запущено». Отдельным полем,
+            // а не только текстом: UI по started:false рисует ошибку, а текст сообщения клиенту
+            // разбирать не положено.
+            int broughtForward = manager.bringRetryForward(key);
+            int started = startByKey(manager, key, registrations);
             if (!persisted) {
                 log.warn("Exporter {} started, but no registration owns this key: "
                         + "the key stays suppressed nowhere and will follow the registry on restart", key);
@@ -372,9 +439,10 @@ public class ExporterController {
 
             auditLogger.logSuccess(principal, httpRequest, AUDIT_START_EXPORTER, key);
             return ResponseEntity.ok(Map.of(
-                    RESPONSE_MESSAGE, started > 0 ? "Exporter started" : "No exporter started for this key",
+                    RESPONSE_MESSAGE, startMessage(started, broughtForward),
                     "started", started > 0,
                     "exportersStarted", started,
+                    "retryBroughtForward", broughtForward > 0,
                     RESPONSE_PERSISTED, persisted));
         } catch (ResponseStatusException e) {
             throw e;
@@ -384,45 +452,102 @@ public class ExporterController {
         }
     }
 
-    /**
-     * Поднимает экспортёры ровно по ключу.
-     *
-     * <p>Прямая регистрация идёт через {@code addDirectExporter}: watcher'а у неё нет, поэтому
-     * искать инфобазу в привязках бессмысленно. Всё остальное — через {@code startExporterByKey},
-     * который поднимает одну пару {@code (path, storageId)} и не пересоздаёт watcher.
-     */
-    private int startByKey(ExportersManager manager, String key, @Nullable ExporterRegistrationDto reg) {
-        if (reg != null && TYPE_DIRECT.equals(reg.getType()) && reg.getPath() != null) {
-            manager.resumeExporter(key);
-            String storageId = ExporterKey.storageId(key);
-            List<String> storageIds = storageId != null ? List.of(storageId) : reg.getStorageIds();
-            return manager.addDirectExporter(reg.getPath(), reg.getName(), storageIds) ? 1 : 0;
+    private static String directStartRefusalMessage(DirectStartResult.Outcome outcome) {
+        return switch (outcome) {
+            case LOG_NOT_FOUND -> "Event log file (1Cv8.lgf) not found at the specified path";
+            case ALREADY_RUNNING -> "Exporter is already running";
+            case SUPPRESSED -> "Exporter is stopped manually; start it explicitly to resume";
+            case RETRY_PAUSED -> "Exporter is waiting for its retry pause; start it explicitly to retry now";
+            case BINDING_CONFLICT -> "Another exporter is already bound to this database and storage";
+            case EXECUTOR_UNAVAILABLE -> "Exporter executor is not available";
+            case STARTED -> "Exporter started";
+        };
+    }
+
+    private static String startMessage(int started, int broughtForward) {
+        if (started > 0) {
+            return "Exporter started";
         }
-        return manager.startExporterByKey(key);
+        return broughtForward > 0
+                ? "Exporter was waiting for its retry pause; the retry was brought forward"
+                : "No exporter started for this key";
     }
 
     /**
-     * Записывает или снимает подавление в регистрации, которой принадлежит ключ.
+     * Поднимает экспортёры ровно по ключу.
      *
-     * @return {@code false}, если регистрации нет — тогда подавление живёт только в памяти
-     *         (так бывает у экспортёров, поднятых из {@code config.json})
+     * <p>Прямые регистрации идут через {@code addDirectExporter}: watcher'а у них нет, поэтому
+     * искать инфобазу в привязках бессмысленно. Всё остальное — через {@code startExporterByKey},
+     * который поднимает пару {@code (path, storageId)} или все привязки пути и не пересоздаёт
+     * watcher. При голом пути в области могут оказаться и прямые, и папочные регистрации —
+     * поднимаются обе ветки.
+     */
+    private int startByKey(ExportersManager manager, String key, List<ExporterRegistrationDto> registrations) {
+        List<ExporterRegistrationDto> directRegs = registrations.stream()
+                .filter(reg -> TYPE_DIRECT.equals(reg.getType()) && reg.getPath() != null)
+                .toList();
+        boolean hasNonDirect = registrations.isEmpty() || directRegs.size() < registrations.size();
+
+        int started = 0;
+        if (!directRegs.isEmpty()) {
+            manager.resumeExporter(key);
+            String storageId = ExporterKey.storageId(key);
+            for (ExporterRegistrationDto reg : directRegs) {
+                List<String> storageIds = storageId != null ? List.of(storageId) : reg.getStorageIds();
+                if (manager.addDirectExporter(reg.getPath(), reg.getName(), storageIds)) {
+                    launchFailureStore.clearFailure(reg.getId());
+                    started++;
+                }
+            }
+        }
+        if (hasNonDirect) {
+            started += manager.startExporterByKey(key);
+        }
+        return started;
+    }
+
+    /**
+     * Записывает или снимает подавление во всех регистрациях области ключа (#102).
+     *
+     * <p>Для композитного ключа владелец не больше одного; для голого пути подавление пишется в
+     * каждую регистрацию, владеющую хотя бы одним экспортёром пути, и снимается из каждой такой
+     * регистрации (плюс из любых других, где остался покрываемый ключ).
+     *
+     * @return {@code false}, если ключ не принадлежит ни одной регистрации — тогда подавление живёт
+     *         только в памяти (так бывает у экспортёров, поднятых из {@code config.json})
      */
     private boolean persistSuppression(String key, boolean suppress) {
-        Optional<ExporterRegistrationDto> owner = findRegistrationForKey(key);
-        if (owner.isEmpty()) {
+        List<ExporterRegistrationDto> all = registryService.findAll();
+        List<ExporterRegistrationDto> owners = RegistrationOwnership.ownersOf(key, all);
+        Set<String> targetIds = new LinkedHashSet<>();
+        owners.forEach(owner -> targetIds.add(owner.getId()));
+
+        if (!suppress) {
+            for (ExporterRegistrationDto reg : all) {
+                if (reg.getSuppressedKeys() != null
+                        && reg.getSuppressedKeys().stream().anyMatch(entry -> ExporterKey.covers(key, entry))) {
+                    targetIds.add(reg.getId());
+                }
+            }
+        }
+
+        if (targetIds.isEmpty()) {
             return false;
         }
 
         // Список пересчитывается из состояния, прочитанного под замком, а не из снимка, который
-        // вернул findRegistrationForKey. Иначе два параллельных /stop по разным ключам одной
-        // регистрации записали бы каждый свой список поверх чужого, и одно подавление потерялось бы
-        // на диске — то есть экспортёр вернулся бы после рестарта, ровно тот дефект, который тут и
-        // чинится. Снимок нужен только чтобы узнать, какой регистрации принадлежит ключ.
-        return registryService.updateAtomically(owner.get().getId(),
-                        current -> current.toBuilder()
-                                .suppressedKeys(applySuppression(current.getSuppressedKeys(), key, suppress))
-                                .build())
-                .isPresent();
+        // вернул findAll. Иначе два параллельных /stop по разным ключам одной регистрации записали
+        // бы каждый свой список поверх чужого, и одно подавление потерялось бы на диске.
+        boolean persisted = false;
+        for (String id : targetIds) {
+            if (registryService.updateAtomically(id,
+                    current -> current.toBuilder()
+                            .suppressedKeys(applySuppression(current.getSuppressedKeys(), key, suppress))
+                            .build()).isPresent()) {
+                persisted = true;
+            }
+        }
+        return persisted;
     }
 
     /** Чистый пересчёт списка подавленных ключей; выполняется под замком реестра. */
@@ -433,69 +558,25 @@ public class ExporterController {
                     ? List.copyOf(current)
                     : Stream.concat(current.stream(), Stream.of(key)).toList();
         }
-        return current.stream().filter(entry -> !liftsSuppression(entry, key)).toList();
+        // То же правило, что у ExportersManager.resumeExporter, — одним кодом, а не зеркалом:
+        // голый путь снимает и сам путь, и все его композитные ключи, композитный ключ — только
+        // себя. Расхождение оставило бы ключ подавленным на диске при снятом подавлении в памяти,
+        // и он вернулся бы после рестарта.
+        return current.stream().filter(entry -> !ExporterKey.covers(key, entry)).toList();
     }
 
-    /**
-     * Снимает ли запуск по ключу {@code requested} подавление, записанное как {@code stored}.
-     *
-     * <p>Зеркалит {@code ExportersManager.resumeExporter}: голый путь снимает и сам путь, и все его
-     * композитные ключи; композитный ключ — только себя. Расхождение этих двух правил оставило бы
-     * ключ подавленным на диске при снятом подавлении в памяти, и он вернулся бы после рестарта.
-     */
-    private static boolean liftsSuppression(String stored, String requested) {
-        return ExporterKey.isComposite(requested)
-                ? stored.equals(requested)
-                : ExporterKey.path(stored).equals(requested);
-    }
-
-    /**
-     * Находит регистрацию, которой принадлежит ключ экспортёра.
-     *
-     * <p>Для folder-регистраций сопоставление идёт по границе каталога и по <b>самой длинной</b>
-     * совпавшей папке. Строковый {@code startsWith} сюда не годится: ключ из {@code /opt/cluster-bak}
-     * попал бы в регистрацию {@code /opt/cluster}, и подавление уехало бы не туда — после рестарта
-     * не поднялась бы невиновная инфобаза, а остановленная поднялась. Выбор самой длинной папки
-     * нужен для вложенных регистраций ({@code /opt/cluster} и {@code /opt/cluster/prod} обе
-     * корректно матчатся), иначе результат зависел бы от порядка записей в {@code exporters.json}.
-     */
-    private Optional<ExporterRegistrationDto> findRegistrationForKey(String key) {
-        String path = ExporterKey.path(key);
-        List<ExporterRegistrationDto> all = registryService.findAll();
-
-        Optional<ExporterRegistrationDto> direct = all.stream()
-                .filter(reg -> TYPE_DIRECT.equals(reg.getType()) && path.equals(reg.getPath()))
-                .findFirst();
-        if (direct.isPresent()) {
-            return direct;
-        }
-
-        return all.stream()
-                .filter(reg -> TYPE_FOLDER.equals(reg.getType()) && isUnderFolder(path, reg.getFolder()))
-                .max(Comparator.comparingInt(reg -> reg.getFolder().length()));
-    }
-
-    /**
-     * Лежит ли путь внутри папки с учётом границы каталога.
-     *
-     * <p>{@code Path.startsWith} сравнивает поэлементно, поэтому {@code /opt/cluster-bak} не
-     * считается лежащим в {@code /opt/cluster} — в отличие от {@code String.startsWith}.
-     */
-    private static boolean isUnderFolder(@Nullable String path, @Nullable String folder) {
-        if (path == null || folder == null) {
-            return false;
-        }
-        try {
-            return Path.of(path).normalize().startsWith(Path.of(folder).normalize());
-        } catch (InvalidPathException e) {
-            log.debug("Cannot compare path '{}' with folder '{}': {}", path, folder, e.getMessage());
-            return false;
-        }
+    /** Все регистрации, попадающие в область ключа, — по правилу {@link RegistrationOwnership#ownersOf}. */
+    private List<ExporterRegistrationDto> findRegistrationsForKey(String key) {
+        return RegistrationOwnership.ownersOf(key, registryService.findAll());
     }
 
     private void startExporterForRegistration(ExporterRegistrationDto reg) {
+        if (!Boolean.TRUE.equals(reg.getEnabled())) {
+            launchFailureStore.clearFailure(reg.getId());
+            return;
+        }
         ExportersManager manager = exportersManager.orElse(null);
-        if (manager == null || !Boolean.TRUE.equals(reg.getEnabled())) {
+        if (manager == null) {
             return;
         }
 
@@ -510,10 +591,24 @@ public class ExporterController {
             } else if (TYPE_DIRECT.equals(reg.getType())) {
                 manager.addDirectExporter(reg.getPath(), reg.getName(), reg.getStorageIds());
             }
-            registryService.updateStatus(reg.getId(), STATUS_RUNNING);
         } catch (Exception e) {
             log.warn("Failed to start exporter for registration: id={}", reg.getId(), e);
-            registryService.updateStatus(reg.getId(), "ERROR");
+            String target = TYPE_FOLDER.equals(reg.getType())
+                    ? reg.getFolder()
+                    : (reg.getName() != null ? reg.getName() : reg.getPath());
+            launchFailureStore.recordFailure(reg.getId(), target, reg.getStorageIds(), e);
+            updateStatusSafely(reg.getId(), STATUS_ERROR);
+            return;
+        }
+        launchFailureStore.clearFailure(reg.getId());
+        updateStatusSafely(reg.getId(), STATUS_RUNNING);
+    }
+
+    private void updateStatusSafely(String id, String status) {
+        try {
+            registryService.updateStatus(id, status);
+        } catch (RuntimeException e) {
+            log.warn("Failed to persist status {} for registration {}: {}", status, id, e.getMessage());
         }
     }
 
@@ -523,16 +618,25 @@ public class ExporterController {
             return;
         }
 
+        // Регистрация сюда приходит из реестра, а у записи реестра идентификатор есть всегда: save его
+        // выдаёт, загрузка файла записи без него пропускает. Поэтому папка снимается по тегу.
+        //
+        // Прямая регистрация гасится строго по парам (path, storageId) из её storageIds, чтобы PUT
+        // и DELETE не останавливали экспортёры других регистраций на том же пути (#100). Голый путь
+        // остаётся только для старых записей без хранилищ.
         if (TYPE_DIRECT.equals(reg.getType()) && reg.getPath() != null) {
-            manager.stopExporterByKey(reg.getPath());
-        } else if (TYPE_FOLDER.equals(reg.getType())) {
-            if (reg.getId() != null) {
-                manager.removeClstFolder(reg.getId());
-            } else if (reg.getFolder() != null) {
-                manager.getActiveExporters().stream()
-                        .filter(key -> isUnderFolder(ExporterKey.path(key), reg.getFolder()))
-                        .forEach(manager::stopExporterByKey);
+            List<String> storageIds = reg.getStorageIds();
+            if (storageIds == null || storageIds.isEmpty()) {
+                manager.stopExporterByKey(reg.getPath());
+            } else {
+                storageIds.stream()
+                        .filter(Objects::nonNull)
+                        .distinct()
+                        .forEach(storageId -> manager.stopExporterByKey(
+                                new ExporterKey(reg.getPath(), storageId).toKey()));
             }
+        } else if (TYPE_FOLDER.equals(reg.getType())) {
+            manager.removeClstFolder(reg.getId());
         }
     }
 
@@ -586,13 +690,47 @@ public class ExporterController {
                 });
     }
 
-    /** Снимает подавление ключей удаляемой регистрации: хранить их больше негде и незачем. */
+    /**
+     * Снимает в менеджере подавление ключей удаляемой регистрации, если их больше не держит ни одна
+     * другая регистрация.
+     *
+     * <p>Голый путь, записанный при {@code /stop} в несколько регистраций (#102), не должен
+     * сниматься в памяти при удалении одной из них: оставшиеся регистрации продолжают держать
+     * запрет для своих экспортёров.
+     */
     private void liftSuppressions(ExporterRegistrationDto reg) {
         List<String> keys = reg.getSuppressedKeys();
         if (keys == null || keys.isEmpty()) {
             return;
         }
-        exportersManager.ifPresent(manager -> keys.forEach(manager::resumeExporter));
+        List<ExporterRegistrationDto> remaining = registryService.findAll();
+        exportersManager.ifPresent(manager -> keys.forEach(key -> {
+            if (isStillSuppressed(key, reg.getId(), remaining)) {
+                return;
+            }
+            manager.resumeExporter(key);
+            // Если удаляемый ключ — голый путь, resumeExporter снял в памяти и более узкие
+            // композитные ключи этого пути; восстанавливаем те, которые ещё держат выжившие регистрации.
+            if (!ExporterKey.isComposite(key)) {
+                remaining.stream()
+                        .filter(other -> !Objects.equals(other.getId(), reg.getId()))
+                        .map(ExporterRegistrationDto::getSuppressedKeys)
+                        .filter(Objects::nonNull)
+                        .flatMap(List::stream)
+                        .filter(otherKey -> ExporterKey.covers(key, otherKey))
+                        .forEach(manager::suppressExporter);
+            }
+        }));
+    }
+
+    private static boolean isStillSuppressed(String key,
+                                             String excludedRegistrationId,
+                                             Collection<ExporterRegistrationDto> registrations) {
+        return registrations.stream()
+                .filter(other -> !Objects.equals(other.getId(), excludedRegistrationId))
+                .map(ExporterRegistrationDto::getSuppressedKeys)
+                .filter(Objects::nonNull)
+                .anyMatch(otherKeys -> otherKeys.contains(key));
     }
 
     private void validatePaths(ExporterRegistrationDto dto) {
@@ -612,28 +750,9 @@ public class ExporterController {
         }
     }
 
-    private static boolean isActive(ExporterRegistrationDto reg, Set<String> activeKeys) {
-        if (TYPE_DIRECT.equals(reg.getType()) && reg.getPath() != null) {
-            return activeKeys.stream()
-                    .anyMatch(key -> ExporterKey.path(key).equals(reg.getPath()));
-        }
-        if (TYPE_FOLDER.equals(reg.getType()) && reg.getFolder() != null) {
-            return activeKeys.stream()
-                    .anyMatch(key -> isUnderFolder(ExporterKey.path(key), reg.getFolder()));
-        }
-        return false;
-    }
-
     private ExportersManager requireManager() {
         return exportersManager.orElseThrow(() ->
                 new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "ExportersManager is not available"));
-    }
-
-    private static String resolveStatus(ExporterRegistrationDto reg, Set<String> activeKeys) {
-        if (!Boolean.TRUE.equals(reg.getEnabled())) {
-            return "DISABLED";
-        }
-        return isActive(reg, activeKeys) ? STATUS_RUNNING : reg.getStatus();
     }
 
     private static boolean resolveEnabled(Boolean enabled) {

@@ -1,5 +1,7 @@
 package com.onec.log.parser.reader;
 
+import com.onec.log.model.ObjectType;
+
 /**
  * SPI interface for parser-level metrics collection.
  *
@@ -80,6 +82,42 @@ public interface ParserMetrics {
      */
     default void recordRotationForced(String lgpFileName) {
         // default no-op for backward compatibility
+    }
+
+    /**
+     * Records log data discarded without being parsed, in characters.
+     *
+     * <p>Distinct from {@link #recordEventSkipped}: a skipped event was read and rejected, this is
+     * data that never became an event or a reference at all. Today the only source is a node outgrowing
+     * the pending-data limit, where the alternative to discarding is an OOM — in an {@code .lgp} or in the
+     * {@code .lgf}. A WARN alone is not enough — it requires log scraping to notice, and the amount
+     * matters for judging the damage.
+     *
+     * <p>Default no-op so SPI implementations outside this module keep compiling.
+     *
+     * @param fileName     the {@code .lgp} file name, or the full path of the {@code .lgf}, as in the
+     *                     other {@code .lgf} series
+     * @param droppedChars number of characters discarded
+     */
+    default void recordDataDropped(String fileName, long droppedChars) {
+        // no-op
+    }
+
+    /**
+     * Records a reference the {@code .lgf} does not have: a lookup that found nothing even after reading
+     * the whole file, so the event that carries the reference is written with an empty value. Counted per
+     * lookup — per affected event — not per distinct reference. A lookup cut short by a cancellation is not
+     * counted: its answer is not used.
+     *
+     * <p>Without it the miss left only a DEBUG line, and a broken {@code .lgf} whose tail stays under the
+     * pending-data limit looked the same as a healthy one. Default no-op so SPI implementations outside
+     * this module keep compiling.
+     *
+     * @param lgfPath the full path of the {@code .lgf}, as in the other {@code .lgf} series
+     * @param type    the type of the missing reference
+     */
+    default void recordReferenceMissing(String lgfPath, ObjectType type) {
+        // no-op
     }
 
     /**

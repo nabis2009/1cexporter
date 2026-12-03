@@ -144,25 +144,25 @@ final class DynamicStorageFactory implements StorageFactory {
         String normalizedPath = path.replace('\\', '/');
         String lowerPath = normalizedPath.toLowerCase(java.util.Locale.ROOT);
         if (lowerPath.endsWith(".pem") || lowerPath.endsWith(".crt") || lowerPath.endsWith(".cer")) {
-            return connectionString + "sslrootcert=" + normalizedPath + ";";
+            return connectionString + "sslrootcert=" + ClickHouseClient.encodeConnectionStringValue(normalizedPath) + ";";
         }
 
         StringBuilder sb = new StringBuilder(connectionString);
-        sb.append("trust_store=").append(normalizedPath).append(';');
+        // The same encoder as everywhere else — this class and ClickHouseStorageFactoryBean write into
+        // the *same* connection string, and until 2.9 they used two different, mutually incompatible
+        // schemes. The path comes from the web UI, so C:\certs\a;b\ca.p12 would otherwise cut the
+        // connection string in half.
+        sb.append("trust_store=").append(ClickHouseClient.encodeConnectionStringValue(normalizedPath)).append(';');
 
         String storeType = (lowerPath.endsWith(".p12") || lowerPath.endsWith(".pfx")) ? "PKCS12" : "JKS";
         sb.append("key_store_type=").append(storeType).append(';');
 
         String password = config.truststorePassword();
         if (password != null && !password.isBlank()) {
-            sb.append("key_store_password=").append(escapeConnectionStringValue(password)).append(';');
+            sb.append("key_store_password=").append(ClickHouseClient.encodeConnectionStringValue(password)).append(';');
         }
 
         return sb.toString();
-    }
-
-    private static String escapeConnectionStringValue(String value) {
-        return value.replace(";", "%3B").replace("=", "%3D").replace("?", "%3F");
     }
 
     private static void applySslInsecure(AbstractStorageNode node, DynamicStorageConfig config) {

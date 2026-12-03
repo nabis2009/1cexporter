@@ -87,6 +87,18 @@ public class SafePathValidator implements ConstraintValidator<SafePath, String> 
         return true;
     }
 
+    /**
+     * Absolute paths are allowed deliberately.
+     *
+     * <p>Every field carrying this constraint is operator configuration — output directories,
+     * {@code storages.json}/{@code config.json}/{@code exporters.json} locations, TLS material — and
+     * an absolute path is the norm there ({@code /etc/ssl/certs/...}). None of them comes from an
+     * unauthenticated user, and none is resolved against a base directory one could escape, so there
+     * is no traversal to prevent. Rejecting absolute paths would break all seven usages at once
+     * (issue #34, closed as wontfix with this reasoning).
+     *
+     * <p>What is checked is what can actually be malformed: a NUL byte and {@code ..} segments.
+     */
     static boolean isSafePath(String path) {
         if (path.contains("\0")) {
             return false;

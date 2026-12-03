@@ -170,12 +170,23 @@ class BracketsListReaderTest {
         }
     }
 
+    /**
+     * The overflow guard now reports itself instead of looking like end of stream.
+     *
+     * <p>These two tests used to assert {@code assertNull(reader.nextNode())} — the old contract, in
+     * which a discarded buffer was indistinguishable from a clean EOF and the error only surfaced on
+     * the following call. {@code LgpReader} treats null as EOF, so the caller stopped reading the
+     * file and counted no loss at all. Discarding the buffer is still right (the alternative is an
+     * OOM); announcing it as "no more data" was not.
+     */
     @Test
     void testMaxPendingDataSizeOverflow() throws IOException {
         int maxSize = 100;
         String oversized = "{" + "A".repeat(maxSize + 1);
         try (BracketsListReader reader = new BracketsListReader(new StringReader(oversized), 8192, maxSize)) {
-            assertNull(reader.nextNode());
+            OversizedNodeException e = assertThrows(OversizedNodeException.class, reader::nextNode);
+
+            assertEquals(maxSize + 2, e.getDroppedChars(), "должно сообщаться число отброшенных символов");
         }
     }
 
@@ -184,8 +195,9 @@ class BracketsListReaderTest {
         int maxSize = 100;
         String oversized = "{" + "A".repeat(maxSize + 1);
         try (BracketsListReader reader = new BracketsListReader(new StringReader(oversized), 8192, maxSize)) {
-            assertNull(reader.nextNode());
+            assertThrows(OversizedNodeException.class, reader::nextNode);
 
+            // The reader stays in the error state, as before.
             assertThrows(IOException.class, reader::isEndOfStream);
             assertThrows(IOException.class, reader::nextNodeAsStringBuilder);
         }
@@ -277,5 +289,28 @@ class BracketsListReaderTest {
     void findQuoteScalar_fromEqualsTo() {
         char[] buf = "\"abc".toCharArray();
         assertEquals(-1, BracketsListReader.findQuoteScalar(buf, 2, 2));
+    }
+
+    /**
+     * Red while {@code droppedChars} carried {@code transient}: a {@code long} is serializable on its
+     * own, so the modifier protected nothing and only zeroed the one payload the exception exists to
+     * carry. Exceptions do cross serialization boundaries (remote invocation, some logging appenders),
+     * and a report of "0 characters dropped" would be worse than no report at all.
+     */
+    @Test
+    void oversizedNodeException_keepsItsPayloadAcrossSerialization() throws Exception {
+        OversizedNodeException original = new OversizedNodeException("discarded", 4242L);
+
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.ObjectOutputStream(bytes)) {
+            out.writeObject(original);
+        }
+        OversizedNodeException restored;
+        try (var in = new java.io.ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            restored = (OversizedNodeException) in.readObject();
+        }
+
+        assertEquals(4242L, restored.getDroppedChars(),
+                "объём потери — единственная полезная нагрузка исключения, она обязана пережить сериализацию");
     }
 }

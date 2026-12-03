@@ -65,7 +65,15 @@ public final class ClickHouseStorageFactoryBean implements StorageFactory {
         return base + "Database=" + databaseName + ";";
     }
 
-    static String buildBaseConnectionString(OnecLogClickHouseProperties config) {
+    /**
+     * Builds the {@code <url>;User=…;Password=…;} prefix shared by every ClickHouse consumer.
+     *
+     * <p>Public because the server's health indicator must build the same string: it assembled its own
+     * without any encoding, so after this fix an export with {@code pass;word} would have worked while
+     * health on the identical credentials reported DOWN — a divergence worse than the shared breakage
+     * it replaced.
+     */
+    public static String buildBaseConnectionString(OnecLogClickHouseProperties config) {
         return buildBaseConnectionString(config.getUrl(), config.getUsername(), config.getPassword());
     }
 
@@ -87,14 +95,11 @@ public final class ClickHouseStorageFactoryBean implements StorageFactory {
 
     private static void appendParam(StringBuilder sb, String key, String value) {
         if (value != null && !value.isEmpty()) {
-            sb.append(key).append("=").append(escapeConnectionStringValue(value)).append(";");
+            // Encoding lives in ClickHouseClient, next to the parser it is the inverse of: the value
+            // is re-split on delimiters before it reaches the driver, and the driver then parses the
+            // JDBC URL as a URI. Until 2.9 this class escaped with backslashes, which could not work —
+            // the parser maps every backslash to '/', so a password of pass;word arrived as pass/.
+            sb.append(key).append("=").append(ClickHouseClient.encodeConnectionStringValue(value)).append(";");
         }
-    }
-
-    static String escapeConnectionStringValue(String value) {
-        if (value.indexOf(';') < 0 && value.indexOf('=') < 0 && value.indexOf('\\') < 0) {
-            return value;
-        }
-        return value.replace("\\", "\\\\").replace(";", "\\;").replace("=", "\\=");
     }
 }

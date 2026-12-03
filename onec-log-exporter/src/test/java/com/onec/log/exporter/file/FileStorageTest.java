@@ -1,5 +1,6 @@
 package com.onec.log.exporter.file;
 
+import com.onec.log.exporter.logstash.LogstashStorageException;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.model.Severity;
@@ -15,6 +16,8 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -103,6 +106,23 @@ class FileStorageTest {
         assertTrue(Files.exists(cursorFile), "Cursor file should exist after position save");
         String cursorContent = Files.readString(cursorFile);
         assertTrue(cursorContent.contains("\"id\"") && cursorContent.contains("42"));
+    }
+
+    /**
+     * A cursor flush that fails reaches the persister as a failed save, not as a cursor on disk: the
+     * flush used to log and return, and the save completed normally (#138). Pointing the cursor at a
+     * directory makes the write fail deterministically.
+     */
+    @Test
+    void cursorPersistence_failsWhenTheCursorCannotBeWritten() throws Exception {
+        Path unwritable = tempDir.resolve("cursor-as-directory");
+        Files.createDirectory(unwritable);
+        try (FileStorage storage = new FileStorage(createSettings(FileExportFormat.JSON), unwritable, null)) {
+            var save = storage.saveEventLogPositionAsync(new EventLogPosition("test.lgp", 1000L, 500L, 42L));
+
+            var thrown = assertThrows(ExecutionException.class, () -> save.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(LogstashStorageException.class, thrown.getCause());
+        }
     }
 
     @Test

@@ -15,8 +15,11 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Logstash HTTP input storage configuration.
- * Password and API key are protected from exposure in logs and serialization.
+ * Logstash TCP input storage configuration.
+ *
+ * <p>No credentials here on purpose: the Logstash TCP input offers no authentication, so this class
+ * has no password or API-key fields to protect. The previous wording was copied from an
+ * HTTP-input-era class and described neither the transport nor the fields.
  */
 @Getter
 @Setter

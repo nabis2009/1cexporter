@@ -1,6 +1,8 @@
 package com.onec.log.exporter.elasticsearch;
 
 import co.elastic.clients.elasticsearch.ElasticsearchAsyncClient;
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
+import co.elastic.clients.elasticsearch._types.VersionType;
 import co.elastic.clients.elasticsearch.core.BulkResponse;
 import co.elastic.clients.elasticsearch.core.bulk.BulkOperation;
 import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
@@ -8,6 +10,7 @@ import com.onec.log.exporter.auth.AbstractBulkStorage;
 import com.onec.log.exporter.auth.AbstractStorageSettings;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.util.IndexGroupingUtils.IndexBatch;
+import com.onec.log.exporter.util.StorageUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import org.elasticsearch.client.Request;
@@ -138,7 +141,7 @@ public class ElasticSearchStorage
     protected CompletableFuture<EventLogPosition> doReadPosition(ElasticSearchClientFactory.ConnectedClient connected,
                                                                   String cursorIdx, String cursorId) {
         ElasticsearchAsyncClient currentClient = connected.asyncClient();
-        return currentClient.get(g -> g.index(cursorIdx).id(cursorId), CursorDoc.class)
+        return completeCursorRead(currentClient.get(g -> g.index(cursorIdx).id(cursorId), CursorDoc.class)
                 .thenApply(response -> {
                     if (response.found()) {
                         CursorDoc doc = response.source();
@@ -147,27 +150,57 @@ public class ElasticSearchStorage
                         }
                     }
                     return null;
-                })
-                .exceptionally(ex -> {
-                    logger.warn("Failed to read event log position from Elasticsearch: {}", ex.getMessage());
-                    return null;
-                });
+                }));
     }
 
+    /**
+     * Saves the cursor as an index-by-fixed-id conditioned on the position id as the external document
+     * version, so Elasticsearch itself refuses a write that would move the cursor backwards — see the
+     * contract on {@code AbstractBulkStorage#doSavePosition} and {@code externalCursorVersion} for why
+     * the condition has to be applied by the cluster and not by a local guard (GitLab #50).
+     */
     @Override
     protected CompletableFuture<Void> doSavePosition(ElasticSearchClientFactory.ConnectedClient connected,
                                                       String cursorIdx, String cursorId, CursorDoc doc) {
         ElasticsearchAsyncClient currentClient = connected.asyncClient();
-        return currentClient.index(i -> i
-                .index(cursorIdx)
-                .id(cursorId)
-                .document(doc)
-        ).handle((_, ex) -> {
-            if (ex != null) {
-                logger.warn("Failed to save event log position to Elasticsearch: {}", ex.getMessage());
+        Long version = externalCursorVersion(doc);
+        return completeCursorSave(currentClient.index(i -> {
+            i.index(cursorIdx).id(cursorId).document(doc);
+            if (version != null) {
+                i.versionType(VersionType.External).version(version);
             }
-            return null;
-        });
+            return i;
+        }), doc);
+    }
+
+    /**
+     * The status is read from both shapes the client produces, because they are not
+     * interchangeable and each covers one of the two cursor operations.
+     *
+     * <p>A cursor read that the cluster answers with an error comes back decoded, as an
+     * {@link ElasticsearchException}. A cursor <em>write</em> refused by the monotonic guard does not:
+     * the 409 arrives undecoded, as the low-level client's {@link ResponseException}, whose status
+     * lives on the raw response. Reading only the first shape left every refused write classified as
+     * an unknown failure — harmless while {@code completeCursorSave} reported both outcomes as
+     * success, and a spurious cursor failure the moment it stopped (GitLab #75).
+     */
+    @Override
+    protected int httpStatusOf(Throwable cause) {
+        if (cause instanceof ElasticsearchException ese) {
+            return ese.status();
+        }
+        if (cause instanceof ResponseException re) {
+            return re.getResponse().getStatusLine().getStatusCode();
+        }
+        return NO_HTTP_STATUS;
+    }
+
+    @Override
+    protected String errorTypeOf(Throwable cause) {
+        if (cause instanceof ElasticsearchException ese && ese.error() != null) {
+            return ese.error().type();
+        }
+        return null;
     }
 
     @Override
@@ -206,10 +239,14 @@ public class ElasticSearchStorage
 
     private BulkItemResult toBulkItemResult(BulkResponseItem item) {
         var error = item.error();
+        // Status is consulted alongside the error object: a 429/503 rejection can arrive without one,
+        // and treating that as a success let rejected documents slip past silently. Rule shared with
+        // the OpenSearch/Elasticsearch twin via StorageUtils so the two cannot drift.
+        int status = item.status();
         return new BulkItemResult(
                 item.id(),
-                error != null,
-                error != null ? error.reason() : null
+                StorageUtils.isBulkItemFailure(error != null, status),
+                error != null ? error.reason() : "HTTP " + status
         );
     }
 

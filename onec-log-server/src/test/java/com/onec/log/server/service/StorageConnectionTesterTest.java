@@ -618,4 +618,65 @@ class StorageConnectionTesterTest {
                     .isEqualTo("VictoriaLogs health check returned HTTP 500 (server error)");
         }
     }
+
+    @Nested
+    @DisplayName("Auth inference matches the exporter")
+    class AuthInferenceParity {
+
+        /**
+         * The tester must reach the same verdict as the exporter. It used to carry three verbatim copies
+         * of the inference, and once the exporter switched to {@code isBlank} they diverged
+         * observably: a whitespace-only token alongside real credentials made "Test connection" pick
+         * BEARER and report a 401, while the exporter picked BASIC and connected. A false negative on a
+         * working configuration.
+         */
+        @ParameterizedTest
+        @CsvSource({
+                "'   ', user, pass, BASIC",
+                "'', user, pass, BASIC",
+                "'   ', , , NONE",
+                "token, user, pass, BEARER",
+        })
+        void blankBearerTokenDoesNotWinOverBasic(String token, String username, String password,
+                                                 String expected) {
+            StorageDto dto = new StorageDto();
+            dto.setUrl("http://localhost:3100");
+            dto.setBearerToken(token);
+            dto.setUsername(username);
+            dto.setPassword(password);
+
+            assertThat(StorageConnectionTester.buildLokiNode(dto).getAuthenticationType())
+                    .isEqualTo(AuthenticationType.valueOf(expected));
+            assertThat(StorageConnectionTester.buildAlloyNode(dto).getAuthenticationType())
+                    .isEqualTo(AuthenticationType.valueOf(expected));
+            assertThat(StorageConnectionTester.buildVictoriaLogsNode(dto).getAuthenticationType())
+                    .isEqualTo(AuthenticationType.valueOf(expected));
+        }
+
+        @Test
+        @DisplayName("TLS settings survive the delegation to the shared factories")
+        void transportSettingsAreStillApplied() {
+            StorageDto dto = new StorageDto();
+            dto.setUrl("https://localhost:3100");
+            dto.setSslInsecure(Boolean.TRUE);
+            dto.setTruststorePath("/tmp/truststore.p12");
+
+            var node = StorageConnectionTester.buildLokiNode(dto);
+
+            assertThat(node.isSslVerificationEnabled()).isFalse();
+            assertThat(node.getTruststorePath()).isEqualTo("/tmp/truststore.p12");
+            assertThat(node.getHost()).isEqualTo("https://localhost:3100");
+        }
+
+        @Test
+        @DisplayName("Loki tenantId still reaches the node")
+        void tenantIdIsPreserved() {
+            StorageDto dto = new StorageDto();
+            dto.setUrl("http://localhost:3100");
+            dto.setTenantId("tenant-1");
+
+            assertThat(StorageConnectionTester.buildLokiNode(dto).getTenantId()).isEqualTo("tenant-1");
+        }
+    }
+
 }

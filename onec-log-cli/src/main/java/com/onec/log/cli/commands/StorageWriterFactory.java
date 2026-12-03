@@ -4,9 +4,11 @@ import com.onec.log.core.EventLogWriter;
 import com.onec.log.exporter.alloy.AlloyNode;
 import com.onec.log.exporter.alloy.AlloyStorage;
 import com.onec.log.exporter.alloy.AlloyStorageSettings;
+import com.onec.log.exporter.auth.AbstractStorageNode;
 import com.onec.log.exporter.auth.ApiKeyAuthConfigurable;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.auth.BearerAuthConfigurable;
+import com.onec.log.exporter.clickhouse.ClickHouseClient;
 import com.onec.log.exporter.clickhouse.ClickHouseStorage;
 import com.onec.log.exporter.elasticsearch.ElasticSearchNode;
 import com.onec.log.exporter.elasticsearch.ElasticSearchStorage;
@@ -32,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -56,36 +59,74 @@ final class StorageWriterFactory {
         if (CliStringUtils.isBlank(url)) {
             throw new ExportCommandException("Error: --ch-url is required for ClickHouse export.");
         }
-        if (!CliStringUtils.isBlank(truststorePath)) {
-            configureTruststoreSystemProperties(truststorePath, truststorePassword);
-        }
-        return ClickHouseStorage.builder(url)
+        String connectionUrl = CliStringUtils.isBlank(truststorePath)
+                ? url
+                : appendTruststoreParams(url, truststorePath, truststorePassword);
+        return ClickHouseStorage.builder(connectionUrl)
                 .logger(logger)
                 .build();
     }
 
-    private static void configureTruststoreSystemProperties(String truststorePath, String truststorePassword) {
+    /**
+     * Passes the truststore to the ClickHouse driver through connection-string parameters.
+     *
+     * <p>Replaces JVM-wide {@code System.setProperty("javax.net.ssl.trustStorePassword", ...)}, which
+     * left the password in the process's system properties for the rest of its life: visible to any
+     * code in the JVM and captured by a heap dump, with nothing ever clearing it. The driver accepts
+     * the same settings per connection, which is also what the server module already does.
+     *
+     * <p>Values go through {@link ClickHouseClient#encodeConnectionStringValue(String)} — the same
+     * encoder the starter uses, not a copy of it: the connection string is re-parsed on delimiters
+     * before it reaches the driver, so an unencoded {@code ;} or {@code =} in a path or password
+     * truncates it silently.
+     */
+    private static String appendTruststoreParams(String url, String truststorePath, String truststorePassword) {
         Path path = Path.of(truststorePath);
         if (!Files.exists(path)) {
             throw new ExportCommandException("Error: truststore file not found: " + truststorePath);
         }
-        String lowerPath = truststorePath.toLowerCase(java.util.Locale.ROOT);
+        String normalizedPath = truststorePath.replace('\\', '/');
+        String lowerPath = normalizedPath.toLowerCase(Locale.ROOT);
+
+        StringBuilder sb = new StringBuilder(url);
+        if (!url.endsWith(";")) {
+            sb.append(';');
+        }
         if (lowerPath.endsWith(".pem") || lowerPath.endsWith(".crt") || lowerPath.endsWith(".cer")) {
-            throw new ExportCommandException(
-                    "Error: PEM truststore is not supported via --ch-truststore for ClickHouse JDBC. Use JKS or PKCS12.");
+            sb.append("sslrootcert=").append(ClickHouseClient.encodeConnectionStringValue(normalizedPath)).append(';');
+            logger.info("Configured SSL root certificate: {}", normalizedPath);
+            return sb.toString();
         }
+
         String storeType = (lowerPath.endsWith(".p12") || lowerPath.endsWith(".pfx")) ? "PKCS12" : "JKS";
-        System.setProperty("javax.net.ssl.trustStore", truststorePath);
-        System.setProperty("javax.net.ssl.trustStoreType", storeType);
+        sb.append("trust_store=").append(ClickHouseClient.encodeConnectionStringValue(normalizedPath)).append(';');
+        sb.append("key_store_type=").append(storeType).append(';');
         if (!CliStringUtils.isBlank(truststorePassword)) {
-            System.setProperty("javax.net.ssl.trustStorePassword", truststorePassword);
+            sb.append("key_store_password=").append(ClickHouseClient.encodeConnectionStringValue(truststorePassword)).append(';');
         }
-        logger.info("Configured SSL truststore: {} (type={})", truststorePath, storeType);
+        logger.info("Configured SSL truststore: {} (type={})", normalizedPath, storeType);
+        return sb.toString();
+    }
+
+    private static void applySsl(AbstractStorageNode node, SslOptions ssl) {
+        SslOptions effective = ssl != null ? ssl : SslOptions.DEFAULT;
+        node.setSslVerificationEnabled(!effective.insecure());
+        if (!CliStringUtils.isBlank(effective.truststorePath())) {
+            Path path = Path.of(effective.truststorePath());
+            if (!Files.exists(path)) {
+                throw new ExportCommandException(
+                        "Error: truststore file not found: " + effective.truststorePath());
+            }
+            node.setTruststorePath(effective.truststorePath());
+            if (effective.truststorePassword() != null && !effective.truststorePassword().isEmpty()) {
+                node.setTruststorePassword(effective.truststorePassword());
+            }
+        }
     }
 
     static EventLogWriter createElasticSearchWriter(
             String hosts, String index, String apiKey,
-            String user, String password, boolean insecure, boolean deterministicIds,
+            String user, String password, SslOptions ssl, boolean deterministicIds,
             String refreshInterval) {
         if (CliStringUtils.isBlank(hosts)) {
             throw new ExportCommandException("Error: --es-hosts is required for ElasticSearch export.");
@@ -96,7 +137,7 @@ final class StorageWriterFactory {
 
         var auth = ResolvedAuth.resolve(apiKey, null, user, password);
         var nodes = parseHostNodes(hosts, "--es-hosts", ElasticSearchNode::new, ElasticSearchNode::setHost, node -> {
-            node.setSslVerificationEnabled(!insecure);
+            applySsl(node, ssl);
             applyApiKeyAuth(node, auth, "Elasticsearch");
         });
 
@@ -111,7 +152,7 @@ final class StorageWriterFactory {
 
     static EventLogWriter createOpenSearchWriter(
             String hosts, String index, String apiKey,
-            String user, String password, boolean insecure, boolean deterministicIds,
+            String user, String password, SslOptions ssl, boolean deterministicIds,
             String refreshInterval) {
         if (CliStringUtils.isBlank(hosts)) {
             throw new ExportCommandException("Error: --os-hosts is required for OpenSearch export.");
@@ -122,7 +163,7 @@ final class StorageWriterFactory {
 
         var auth = ResolvedAuth.resolve(apiKey, null, user, password);
         var nodes = parseHostNodes(hosts, "--os-hosts", OpenSearchNode::new, OpenSearchNode::setHost, node -> {
-            node.setSslVerificationEnabled(!insecure);
+            applySsl(node, ssl);
             applyApiKeyAuth(node, auth, "OpenSearch");
         });
 
@@ -136,13 +177,13 @@ final class StorageWriterFactory {
     }
 
     static EventLogWriter createLogstashWriter(
-            String hosts, String index, boolean insecure, Path cursorFile) {
+            String hosts, String index, SslOptions ssl, Path cursorFile) {
         if (CliStringUtils.isBlank(hosts)) {
             throw new ExportCommandException("Error: --ls-hosts is required for Logstash export.");
         }
 
         var nodes = parseHostNodes(hosts, "--ls-hosts", LogstashNode::new, LogstashNode::setHost,
-                node -> node.setSslVerificationEnabled(!insecure));
+                node -> applySsl(node, ssl));
 
         LogstashStorageSettings settings = new LogstashStorageSettings();
         if (!CliStringUtils.isBlank(index)) {
@@ -156,7 +197,7 @@ final class StorageWriterFactory {
 
     static EventLogWriter createLokiWriter(
             String url, String bearerToken, String user, String password,
-            String tenantId, boolean insecure, Path cursorFile, boolean protobuf) {
+            String tenantId, SslOptions ssl, Path cursorFile, boolean protobuf) {
         if (CliStringUtils.isBlank(url)) {
             throw new ExportCommandException("Error: --loki-url is required for Loki export.");
         }
@@ -164,7 +205,7 @@ final class StorageWriterFactory {
         var auth = ResolvedAuth.resolve(null, bearerToken, user, password);
         var node = new LokiNode();
         node.setHost(url.trim());
-        node.setSslVerificationEnabled(!insecure);
+        applySsl(node, ssl);
         applyBearerAuth(node, auth, "Loki");
         if (!CliStringUtils.isBlank(tenantId)) {
             node.setTenantId(tenantId);
@@ -184,7 +225,7 @@ final class StorageWriterFactory {
 
     static EventLogWriter createAlloyWriter(
             String url, String bearerToken, String user, String password,
-            boolean insecure, Path cursorFile) {
+            SslOptions ssl, Path cursorFile) {
         if (CliStringUtils.isBlank(url)) {
             throw new ExportCommandException("Error: --alloy-url is required for Alloy export.");
         }
@@ -192,7 +233,7 @@ final class StorageWriterFactory {
         var auth = ResolvedAuth.resolve(null, bearerToken, user, password);
         var node = new AlloyNode();
         node.setHost(url.trim());
-        node.setSslVerificationEnabled(!insecure);
+        applySsl(node, ssl);
         applyBearerAuth(node, auth, "Alloy");
 
         AlloyStorageSettings settings = new AlloyStorageSettings();
@@ -210,7 +251,7 @@ final class StorageWriterFactory {
         var auth = ResolvedAuth.resolve(null, params.bearerToken(), params.user(), params.password());
         var node = new VictoriaLogsNode();
         node.setHost(params.url().trim());
-        node.setSslVerificationEnabled(!params.insecure());
+        applySsl(node, params.ssl());
         applyBearerAuth(node, auth, "VictoriaLogs");
         if (!CliStringUtils.isBlank(params.accountId())) {
             node.setAccountId(params.accountId());

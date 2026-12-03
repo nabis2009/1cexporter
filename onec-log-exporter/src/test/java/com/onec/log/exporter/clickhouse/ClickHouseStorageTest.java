@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.onec.log.exporter.circuitbreaker.CircuitBreakerTestSupport.tripOpen;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -199,9 +200,7 @@ class ClickHouseStorageTest {
             when(client.getDatabaseName()).thenReturn("testdb");
 
             CircuitBreaker circuitBreaker = createCircuitBreaker();
-            for (int i = 0; i < 6; i++) {
-                circuitBreaker.recordFailure();
-            }
+            tripOpen(circuitBreaker);
             assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
 
             storage = createStorage(circuitBreaker, createRetry(3, 10));
@@ -304,6 +303,37 @@ class ClickHouseStorageTest {
             var ex = assertThrows(CompletionException.class, future::join);
             assertTrue(ex.getMessage().contains("Failed to write 1 event log items"));
             assertEquals(sqlException, ex.getCause().getCause());
+        }
+
+        /**
+         * With the spill buffer on, a failed write is logged only by the spill's one-line WARN, which
+         * prints the failure's message and no stack trace. The message is therefore the only place the
+         * operator learns why ClickHouse did not accept the batch.
+         */
+        @Test
+        @DisplayName("a failed batch names the driver's reason, SQLState and error code")
+        void whenExecuteBatchFails_shouldKeepDriverReasonSqlStateAndCode() throws SQLException {
+            var items = List.of(TestDataGenerator.createMinimal());
+            var driverException = new SQLException(
+                    "Code: 60. DB::Exception: Unknown table expression identifier 'EventLogItems'", "22000", 60);
+            when(client.getConnection()).thenReturn(connection);
+            when(connection.getMetaData()).thenReturn(databaseMetaData);
+            when(connection.prepareStatement(anyString())).thenReturn(preparedStatement);
+            doThrow(driverException).when(preparedStatement).executeBatch();
+
+            storage = createStorage(createCircuitBreaker(), createRetry(3, 10));
+            var future = storage.writeEventLogDataAsync(items);
+
+            var ex = assertThrows(CompletionException.class, future::join);
+            var failure = assertInstanceOf(SQLException.class, ex.getCause());
+            assertAll(
+                    () -> assertTrue(failure.getMessage().contains("Unknown table expression identifier"),
+                            failure.getMessage()),
+                    () -> assertTrue(failure.getMessage().contains("SQLState=22000"), failure.getMessage()),
+                    () -> assertTrue(failure.getMessage().contains("ErrorCode=60"), failure.getMessage()),
+                    () -> assertEquals("22000", failure.getSQLState()),
+                    () -> assertEquals(60, failure.getErrorCode()),
+                    () -> assertSame(driverException, failure.getCause()));
         }
 
         @Test

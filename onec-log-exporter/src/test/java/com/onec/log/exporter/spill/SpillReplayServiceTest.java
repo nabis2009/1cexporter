@@ -49,6 +49,41 @@ class SpillReplayServiceTest {
         spillWriter.close();
     }
 
+    /**
+     * Red when the TTL purge sits inside the {@code try} that wraps {@code listSpillFiles()}: a
+     * persistently failing listing (directory removed, permissions) sends control straight to the
+     * catch, so unbound entries are never dropped — precisely the situation in which they pile up.
+     *
+     * <p>Deleting the spill directory would not reproduce it: {@code listSpillFiles} returns an empty
+     * list for a missing directory rather than throwing, and an empty alive-set would drive the
+     * opposite branch. The listing has to actually fail, hence the mock.
+     */
+    @Test
+    void purgeRunsEvenWhenListingFails() throws IOException {
+        DiskSpillWriter failingWriter = mock(DiskSpillWriter.class);
+        when(failingWriter.listSpillFiles()).thenThrow(new IOException("listing is broken"));
+        when(failingWriter.cleanup(anyLong(), anyBoolean(), anyBoolean()))
+                .thenReturn(DiskSpillWriter.CleanupResult.NONE);
+
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
+        SpillWatermarkCoordinator coordinator = new SpillWatermarkCoordinator(
+                (seq, position, lostEvents) -> fail("нечего подтверждать: последовательность не привязана"),
+                items -> fail("несвязанная запись не является потерей"),
+                clock::get);
+        coordinator.commitListener().onSpillCommitting(tempDir.resolve("spill/orphan.jsonl"));
+        assertEquals(1, coordinator.unboundCount());
+
+        try (var service = new SpillReplayService(
+                failingWriter, primaryWriter, storageStateSupplier, 60, "test", metrics)) {
+            service.setSpillWatermarkCoordinator(coordinator);
+
+            clock.addAndGet(SpillWatermarkCoordinator.UNBOUND_TTL_NANOS + 1);
+            service.replayPending();
+        }
+
+        assertEquals(0, coordinator.unboundCount(), "просроченная несвязанная запись должна быть вычищена");
+    }
+
     @Test
     void shouldReplaySpilledFiles() throws IOException {
         when(primaryWriter.writeEventLogDataAsync(anyList()))
@@ -187,5 +222,29 @@ class SpillReplayServiceTest {
             verify(primaryWriter, times(1)).writeEventLogDataAsync(anyList());
             assertEquals(1, spillWriter.getPendingFileCount());
         }
+    }
+
+    /**
+     * Красный, если вернуть ранний выход {@code if (ttlHours <= 0 && !evictionEnabled) return;}.
+     *
+     * <p>Гейт расшит не ради TTL и не ради вытеснения — оба и так самоотключаются внутри
+     * {@code cleanup}. Расшит он ради подметания осиротевших {@code .tmp}: те не события, и политика
+     * удержания событий ими управлять не должна. Без этого теста мутация «вернуть гейт» проходит
+     * молча и возвращает #56 ровно тем инсталляциям, что отключают TTL сознательно, — а
+     * {@code DiskSpillWriterTest} этого не ловит, он зовёт {@code cleanup} напрямую, мимо гейта.
+     */
+    @Test
+    void cleanupRunsWhenRetentionIsFullyDisabled() throws IOException {
+        DiskSpillWriter writer = mock(DiskSpillWriter.class);
+        when(writer.listSpillFiles()).thenReturn(List.of());
+        when(writer.cleanup(anyLong(), anyBoolean(), anyBoolean())).thenReturn(DiskSpillWriter.CleanupResult.NONE);
+
+        try (var service = new SpillReplayService(
+                writer, primaryWriter, storageStateSupplier, 60, "test", metrics,
+                0, false, null)) {
+            service.replayPending();
+        }
+
+        verify(writer).cleanup(eq(0L), eq(false), anyBoolean());
     }
 }

@@ -2,6 +2,8 @@ package com.onec.log.converter;
 
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.PoisonPositions;
+import com.onec.log.core.exception.ConversionInterruptedException;
+import com.onec.log.core.exception.ReferenceResolutionException;
 import com.onec.log.core.exception.ReferenceResolutionTimeoutException;
 import com.onec.log.model.BracketsNode;
 import com.onec.log.model.EventLogItem;
@@ -308,15 +310,17 @@ class BracketsNodeToEventLogItemConverterTest {
     }
 
     @Test
-    void shouldReturnEmptyOnReferenceProviderException() {
+    void shouldFailTheSessionOnReferenceProviderException() {
         BracketsNode node = createEventNode();
         when(referenceProvider.resolveUser(anyInt(), any()))
                 .thenThrow(new RuntimeException("Provider failure"));
 
-        Optional<EventLogItem> result = converter.convert(node, "test.lgp", 100L, 200L, cancellationToken);
+        // A broken provider is not a malformed event: the session fails and the event is read again (#147).
+        var failure = assertThrows(ReferenceResolutionException.class,
+                () -> converter.convert(node, "test.lgp", 100L, 200L, cancellationToken));
 
-        assertTrue(result.isEmpty());
-        assertEquals(1L, converter.getFailedConversions());
+        assertEquals("Provider failure", failure.getCause().getMessage());
+        assertEquals(0L, converter.getFailedConversions());
     }
 
     @Test
@@ -333,14 +337,15 @@ class BracketsNodeToEventLogItemConverterTest {
         assertEquals(0L, converter.getSkippedBeforeDate());
         assertEquals(0L, converter.getFailedConversions());
 
-        // Trigger insufficient fields
+        // Trigger insufficient fields — a broken record, so also a failed conversion (#136)
         converter.convert(new BracketsNode(), "test.lgp", 0L, 0L, cancellationToken);
         assertEquals(1L, converter.getSkippedInsufficientFields());
+        assertEquals(1L, converter.getFailedConversions());
 
         // Trigger invalid date
         BracketsNode badDate = createEventNode("BAD", "Test Comment", "Data Pres", null);
         converter.convert(badDate, "test.lgp", 0L, 0L, cancellationToken);
-        assertEquals(1L, converter.getFailedConversions());
+        assertEquals(2L, converter.getFailedConversions());
     }
 
     private BracketsNode createDeeplyNestedStructure(int depth) {
@@ -406,6 +411,44 @@ class BracketsNodeToEventLogItemConverterTest {
             assertEquals("poison.lgp", ex.getFileName());
             assertEquals(4242L, ex.getEndPosition());
             verify(metrics).recordReferenceTimeout("poison.lgp");
+        }
+    }
+
+    /**
+     * Red without the dedicated branch: {@code InterruptedException} was wrapped in a
+     * {@code LogParseException}, {@code convert} treated it as a malformed event and returned an empty
+     * result, and the reader skipped it — a permanent loss, because the cursor had already moved past
+     * the event. The interrupt status was restored, which made the loss look handled.
+     */
+    @Test
+    void convert_whenInterrupted_propagatesInsteadOfDroppingTheEvent() throws Exception {
+        ConverterMetrics metrics = mock(ConverterMetrics.class);
+        Thread caller = Thread.currentThread();
+        when(referenceProvider.resolveUser(anyInt(), any())).thenAnswer(inv -> {
+            caller.interrupt();
+            Thread.sleep(5_000);        // interrupted immediately; the wait never completes
+            return new ReferencedObject("u", "U");
+        });
+
+        boolean interruptedFlag;
+        try (var converter = new BracketsNodeToEventLogItemConverter(
+                referenceProvider, zoneId, null, null, 30, presentationMapper, metrics)) {
+            BracketsNode node = createEventNode();
+
+            try {
+                assertThrows(ConversionInterruptedException.class,
+                        () -> converter.convert(node, "file.lgp", 1000L, 0L, CancellationToken.NONE));
+            } finally {
+                // Clear unconditionally: this test interrupts its OWN thread, so a failed assertThrows
+                // above would otherwise leak a raised flag into every subsequent test on this thread and
+                // turn one readable failure into a cascade of unreproducible ones.
+                interruptedFlag = Thread.interrupted();
+            }
+
+            assertTrue(interruptedFlag, "флаг прерывания должен быть восстановлен");
+            assertEquals(0, converter.getFailedConversions(),
+                    "прерывание — не сбой конвертации события");
+            verify(metrics, never()).recordConversionFailure(any());
         }
     }
 

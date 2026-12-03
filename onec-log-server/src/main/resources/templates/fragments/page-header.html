@@ -3,15 +3,25 @@
 <!--
   Page header fragment.
   Usage:
-    th:replace="~{fragments/page-header :: page-header(title='Дашборд', subtitle='Обзор системы')}"
-    th:replace="~{fragments/page-header :: page-header(title='Хранилища', subtitle='Управление хранилищами', actionText='Добавить', actionHref='/storages/new')}"
+    th:replace="~{fragments/page-header :: page-header(title='Дашборд', subtitle='Обзор системы',
+                 actionText=null, actionHref=null, extra=~{})}"
+    th:replace="~{fragments/page-header :: page-header(title='Заголовок', subtitle='Подзаголовок',
+                 actionText='Добавить', actionHref='/куда-нибудь', extra=~{})}"
+
+  Единственный вызывающий — dashboard.html; прочие страницы верстают шапку вручную. Параметр
+  обязателен к передаче даже пустым: Thymeleaf на пропущенный именованный параметр падает.
+
+  Слот extra — произвольная разметка справа от заголовка (~{} = пусто). Ссылку на фрагмент
+  задавайте с именем шаблона (~{dashboard :: #id}), а не через ~{:: #id}: выражение вычисляется
+  уже внутри вставки, и «текущий шаблон» для него — не тот, где написан вызов.
 -->
-<div th:fragment="page-header(title, subtitle, actionText, actionHref)" class="page-header">
+<div th:fragment="page-header(title, subtitle, actionText, actionHref, extra)" class="page-header">
     <div class="page-header__text">
         <h2 class="page-header__title" th:text="${title}">Title</h2>
         <p class="page-header__subtitle text-muted" th:if="${subtitle}" th:text="${subtitle}">Subtitle</p>
     </div>
     <a th:if="${actionText}" th:href="${actionHref}" class="btn btn-primary"
        th:text="${actionText}">Action</a>
+    <th:block th:replace="${extra}" />
 </div>
 </html>

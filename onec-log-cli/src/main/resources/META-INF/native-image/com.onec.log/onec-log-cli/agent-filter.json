@@ -38,6 +38,9 @@
     },
     {
       "includeClasses": "picocli.**"
+    },
+    {
+      "includeClasses": "tools.jackson.**"
     }
   ]
 }

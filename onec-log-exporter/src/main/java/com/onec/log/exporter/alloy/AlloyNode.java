@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.onec.log.exporter.auth.AbstractStorageNode;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.auth.BearerAuthConfigurable;
+import com.onec.log.exporter.auth.ResponseTimeoutConfigurable;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -26,10 +27,10 @@ import java.time.Duration;
 @NoArgsConstructor
 @EqualsAndHashCode(callSuper = true, onlyExplicitlyIncluded = true)
 @ToString(callSuper = true)
-public class AlloyNode extends AbstractStorageNode implements BearerAuthConfigurable {
+public class AlloyNode extends AbstractStorageNode
+        implements BearerAuthConfigurable, ResponseTimeoutConfigurable {
 
     public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
-    public static final Duration DEFAULT_RESPONSE_TIMEOUT = Duration.ofSeconds(30);
 
     @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     @ToString.Exclude
@@ -42,10 +43,14 @@ public class AlloyNode extends AbstractStorageNode implements BearerAuthConfigur
     private Duration connectTimeout = DEFAULT_CONNECT_TIMEOUT;
 
     /**
-     * Response timeout for waiting for Alloy response.
-     * Defaults to 30 seconds.
+     * Per-request deadline for a write to Alloy.
+     *
+     * <p>{@code null} means "not configured" and falls back to {@code batchTimeout}. The default is
+     * deliberately null rather than 30s: a non-null default is indistinguishable from an explicit 30s,
+     * so anyone who had raised {@code batchTimeout} would silently have been cut back to 30s once this
+     * field started being honoured.
      */
-    private Duration responseTimeout = DEFAULT_RESPONSE_TIMEOUT;
+    private Duration responseTimeout;
 
     /**
      * Constructor with essential fields, default timeouts and SSL verification enabled.

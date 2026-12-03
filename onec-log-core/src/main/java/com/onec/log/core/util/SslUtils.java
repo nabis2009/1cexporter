@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.Socket;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyManagementException;
@@ -20,8 +21,10 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -120,18 +123,23 @@ public final class SslUtils {
      * <p>Supported formats:
      * <ul>
      *   <li>PEM files ({@code .pem}, {@code .crt}, {@code .cer}) — loaded as X.509 certificates (password ignored)</li>
-     *   <li>JKS files ({@code .jks}) — loaded with the given password, or "changeit" if {@code null}</li>
-     *   <li>PKCS12 files ({@code .p12}, {@code .pfx}) — loaded with the given password, or empty if {@code null}</li>
+     *   <li>JKS files ({@code .jks}) — loaded with the given password, or "changeit" if {@code null} or empty</li>
+     *   <li>PKCS12 files ({@code .p12}, {@code .pfx}) — loaded with the given password, or empty if {@code null} or empty</li>
      * </ul>
      *
-     * @param truststorePath path to the truststore file
-     * @param password       truststore password, or {@code null} to use format-specific defaults
+     * @param truststorePath path to the truststore file; must not be null
+     * @param password       truststore password, or {@code null}/empty to use format-specific defaults
      * @return an SSLContext configured with the custom truststore
+     * @throws NoSuchFileException if the truststore file does not exist
      * @throws IOException if the file cannot be read
      * @throws GeneralSecurityException if the truststore cannot be loaded or the SSLContext cannot be created
      */
     public static SSLContext createSslContext(Path truststorePath, char[] password)
             throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(truststorePath, "truststorePath must not be null");
+        if (!Files.exists(truststorePath)) {
+            throw new NoSuchFileException(truststorePath.toString(), null, "Truststore file not found");
+        }
         KeyStore trustStore = loadTrustStore(truststorePath, password);
 
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
@@ -140,6 +148,35 @@ public final class SslUtils {
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, tmf.getTrustManagers(), new SecureRandom());
         return sslContext;
+    }
+
+    /**
+     * Creates an SSLContext from a truststore path string and optional password string.
+     *
+     * <p>Unifies path validation, empty-password normalization, and cleanup of the temporary
+     * {@code char[]} password buffer across all storage and server callers.
+     *
+     * @param truststorePath path to the truststore file; must not be null or blank
+     * @param password       truststore password, or {@code null}/empty to use format-specific defaults
+     * @return an SSLContext configured with the custom truststore
+     * @throws IllegalArgumentException if {@code truststorePath} is null or blank
+     * @throws NoSuchFileException if the truststore file does not exist
+     * @throws IOException if the file cannot be read
+     * @throws GeneralSecurityException if the truststore cannot be loaded or the SSLContext cannot be created
+     */
+    public static SSLContext createSslContext(String truststorePath, String password)
+            throws IOException, GeneralSecurityException {
+        if (truststorePath == null || truststorePath.isBlank()) {
+            throw new IllegalArgumentException("truststorePath must not be null or blank");
+        }
+        char[] passwordChars = (password != null && !password.isEmpty()) ? password.toCharArray() : null;
+        try {
+            return createSslContext(Path.of(truststorePath), passwordChars);
+        } finally {
+            if (passwordChars != null) {
+                Arrays.fill(passwordChars, '\0');
+            }
+        }
     }
 
     private static KeyStore loadTrustStore(Path path, char[] password) throws IOException, GeneralSecurityException {
@@ -151,7 +188,7 @@ public final class SslUtils {
 
         String storeType = fileName.endsWith(".p12") || fileName.endsWith(".pfx") ? "PKCS12" : "JKS";
         char[] defaultPassword = storeType.equals("JKS") ? "changeit".toCharArray() : null;
-        char[] effectivePassword = password != null ? password : defaultPassword;
+        char[] effectivePassword = (password != null && password.length > 0) ? password : defaultPassword;
 
         KeyStore ks = KeyStore.getInstance(storeType);
         try (InputStream is = Files.newInputStream(path)) {

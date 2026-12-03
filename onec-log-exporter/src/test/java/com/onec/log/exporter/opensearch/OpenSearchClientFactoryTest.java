@@ -8,14 +8,12 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.NullSource;
 import org.opensearch.client.transport.OpenSearchTransport;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
 
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
-import java.time.Duration;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -193,15 +191,16 @@ class OpenSearchClientFactoryTest {
         }
 
         @Test
-        void shouldRespectDepthLimitWithoutIOException() {
-            // Цепочка собирается снизу вверх, чтобы IOException оказался глубже предела обхода:
-            // сверху 16 RuntimeException, а обход останавливается на десятом звене.
-            Throwable current = new IOException("too deep");
+        void shouldFindIOExceptionBelowTheFormerDepthLimit() {
+            // Обход шёл не дальше десятого звена, пока не перешёл на ExceptionUtils.causeChain: от
+            // кольца теперь защищает память о пройденных звеньях, а не предел глубины. Сверху
+            // 16 RuntimeException, IOException — под ними.
+            Throwable current = new IOException("deep");
             for (int i = 0; i <= 15; i++) {
                 current = new RuntimeException("depth-" + i, current);
             }
 
-            assertThat(OpenSearchClientFactory.isConnectionError(current)).isFalse();
+            assertThat(OpenSearchClientFactory.isConnectionError(current)).isTrue();
         }
 
         @Test
@@ -215,20 +214,17 @@ class OpenSearchClientFactoryTest {
     }
 
     /**
-     * Исключение с произвольной причиной — в том числе замыкающей цикл или указывающей на себя.
+     * Исключение с произвольной причиной — в том числе замыкающей кольцо или указывающей на себя.
      *
-     * <p>Штатными средствами такую цепочку не собрать: {@code initCause} запрещает и себя, и
-     * повторную установку, а прямая запись поля {@code Throwable.cause} рефлексией требует
-     * {@code --add-opens java.base/java.lang=ALL-UNNAMED} и на JDK 16+ без него падает с
-     * {@code InaccessibleObjectException}. Раньше эти три теста именно так и уходили в
-     * {@code assumeTrue(false)} — то есть не выполнялись ни на CI, ни локально, ни разу.
-     * Переопределённый {@link #getCause()} даёт ровно тот же обходной путь, что и рефлексия:
+     * <p>Кольцо из двух звеньев собирается и штатно ({@code a.initCause(b); b.initCause(a)}), а
+     * самоссылку {@code initCause} запрещает; прямая запись поля {@code Throwable.cause} рефлексией
+     * на JDK 16+ без {@code --add-opens java.base/java.lang=ALL-UNNAMED} падает с
+     * {@code InaccessibleObjectException}. Переопределённый {@link #getCause()} даёт и то и другое:
      * {@code isConnectionError} ходит по цепочке только через него.
      *
-     * <p>{@code @Timeout} на вызывающих тестах — часть проверки. Ограничитель глубины и проверка
-     * {@code cause == current} дублируют друг друга, поэтому снятие любого одного из них тесты
-     * не valит; смысл в том, что снятие обоих обернётся вечным циклом, а он должен падать
-     * тестом, а не вешать пайплайн.
+     * <p>{@code @Timeout} на вызывающих тестах — часть проверки: от вечного цикла на такой цепочке
+     * защищает только память о пройденных звеньях в {@code ExceptionUtils.causeChain}, и её снятие
+     * должно падать тестом, а не вешать пайплайн.
      */
     private static final class MutableCauseException extends RuntimeException {
 
@@ -245,89 +241,6 @@ class OpenSearchClientFactoryTest {
         @Override
         public synchronized Throwable getCause() {
             return cause;
-        }
-    }
-
-    @Nested
-    class CalculateDelayTest {
-
-        @Test
-        void shouldReturnBaseDelayForAttemptZero() {
-            assertThat(OpenSearchClientFactory.calculateDelay(0, Duration.ofSeconds(30)))
-                    .isEqualTo(1000L);
-        }
-
-        @Test
-        void shouldDoubleDelayForEachAttempt() {
-            assertThat(OpenSearchClientFactory.calculateDelay(1, Duration.ofSeconds(30)))
-                    .isEqualTo(2000L);
-            assertThat(OpenSearchClientFactory.calculateDelay(2, Duration.ofSeconds(30)))
-                    .isEqualTo(4000L);
-        }
-
-        @Test
-        void shouldClampToMaxRetryTimeout() {
-            assertThat(OpenSearchClientFactory.calculateDelay(20, Duration.ofMillis(100)))
-                    .isEqualTo(100L);
-        }
-
-        @ParameterizedTest
-        @NullSource
-        void shouldUseDefaultMaxDelayWhenNull(Duration nullDuration) {
-            long delay = OpenSearchClientFactory.calculateDelay(0, nullDuration);
-            assertThat(delay).isEqualTo(1000L);
-        }
-
-        @Test
-        void shouldUseDefaultMaxDelayOf30sWhenNull() {
-            long delay = OpenSearchClientFactory.calculateDelay(20, null);
-            assertThat(delay).isEqualTo(30_000L);
-        }
-    }
-
-    @Nested
-    class SleepWithBackoffTest {
-
-        @Test
-        void shouldNotThrowForAttemptZero() {
-            assertThatCode(() -> OpenSearchClientFactory.sleepWithBackoff(0, Duration.ofMillis(50)))
-                    .doesNotThrowAnyException();
-        }
-
-        @Test
-        void shouldClampDelayToMaxRetryTimeout() {
-            long startTime = System.nanoTime();
-            OpenSearchClientFactory.sleepWithBackoff(20, Duration.ofMillis(50));
-            long elapsed = (System.nanoTime() - startTime) / 1_000_000;
-
-            assertThat(elapsed).isLessThan(500);
-        }
-
-        @ParameterizedTest
-        @NullSource
-        void shouldUseDefaultMaxDelayWhenNull(Duration nullDuration) {
-            assertThatCode(() -> OpenSearchClientFactory.sleepWithBackoff(0, nullDuration))
-                    .doesNotThrowAnyException();
-        }
-
-        @Test
-        void shouldSleepApproximatelyCorrectDuration() {
-            long startTime = System.nanoTime();
-            OpenSearchClientFactory.sleepWithBackoff(0, Duration.ofMillis(50));
-            long elapsed = (System.nanoTime() - startTime) / 1_000_000;
-
-            assertThat(elapsed).isBetween(5L, 500L);
-        }
-
-        @Test
-        void shouldExponentiallyIncrease() {
-            long delay0 = OpenSearchClientFactory.calculateDelay(0, Duration.ofMillis(30_000));
-            long delay1 = OpenSearchClientFactory.calculateDelay(1, Duration.ofMillis(30_000));
-            long delay2 = OpenSearchClientFactory.calculateDelay(2, Duration.ofMillis(30_000));
-
-            assertThat(delay1).isGreaterThan(delay0);
-            assertThat(delay2).isGreaterThan(delay1);
-            assertThat(delay1).isEqualTo(delay0 * 2);
         }
     }
 

@@ -19,7 +19,14 @@ import org.jetbrains.annotations.Nullable;
  *   <li>Все методы должны быть thread-safe</li>
  *   <li>При {@code id <= 0} методы возвращают пустой результат (пустая строка или empty {@link ReferencedObject})</li>
  *   <li>Token никогда не должен быть null — используйте {@link CancellationToken#NONE} для операций без отмены</li>
- *   <li>Реализации должны проверять {@link CancellationToken#isCancelled()} в длительных операциях</li>
+ *   <li>Реализации должны проверять {@link CancellationToken#isCancellationRequested()} в длительных операциях</li>
+ *   <li>При отмене реализация может вернуть пустой результат, не дочитав: конвертер ответы, полученные
+ *       после отмены, не использует — события из них он не собирает, и следующая сессия перечитывает
+ *       его (#148)</li>
+ *   <li>Ссылки нет в источнике — это пустой результат, а не исключение. Исключение реализации — сбой
+ *       разрешения ссылок, а не битое событие: конвертер бросает
+ *       {@link com.onec.log.core.exception.ReferenceResolutionException}, сессия отказывает, следующая
+ *       перечитывает событие (ADR-0017)</li>
  * </ul>
  */
 public interface EventLogReferenceProvider {

@@ -81,9 +81,14 @@ public record ExporterKey(String path, @Nullable String storageId) {
     /**
      * Extracts the storage ID portion from a composite key string.
      *
+     * <p>Путь разрешения хранилища для ключа без живой сессии: когда цикл экспортёра вышел,
+     * {@link ExportersManager} уже вычистил карту {@link ExportersManager#exporterStorageIds}, и ключ остаётся
+     * единственным местом, где сохранилось, в какое хранилище этот экспортёр просили писать.
+     * Без него отказавший экспортёр показывал бы в интерфейсе глобально активное хранилище —
+     * то есть не то, которого у него нет.
+     *
      * @param compositeKey the composite key (may or may not contain separator)
      * @return the storage ID, or null if the key has no separator
-     * @apiNote Exposed for tests only; complements {@link #path(String)}/{@link #isComposite(String)}.
      */
     public static @Nullable String storageId(String compositeKey) {
         int idx = compositeKey.indexOf(SEPARATOR);
@@ -98,5 +103,20 @@ public record ExporterKey(String path, @Nullable String storageId) {
      */
     public static boolean isComposite(String key) {
         return key.contains(SEPARATOR);
+    }
+
+    /**
+     * Область операции оператора покрывает ключ: композитный ключ — только самого себя, голый путь —
+     * себя и все композитные ключи этого пути.
+     *
+     * <p>Одно правило на остановку, снятие подавления и явный старт: «Стоп» и «Старт» по пути
+     * обязаны задевать один и тот же набор экспортёров.
+     *
+     * @param scope композитный ключ или путь инфобазы, указанный оператором
+     * @param key   ключ экспортёра
+     * @return {@code true}, если {@code key} попадает в {@code scope}
+     */
+    public static boolean covers(String scope, String key) {
+        return isComposite(scope) ? key.equals(scope) : path(key).equals(scope);
     }
 }

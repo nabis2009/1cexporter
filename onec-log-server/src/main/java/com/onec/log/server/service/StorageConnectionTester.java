@@ -32,6 +32,7 @@ import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -181,19 +182,14 @@ public class StorageConnectionTester {
 
         String truststorePath = dto.getTruststorePath();
         if (truststorePath != null && !truststorePath.isBlank()) {
-            Path path = Path.of(truststorePath);
-            if (!Files.exists(path)) {
-                throw new IOException("Truststore file not found: " + truststorePath);
-            }
             try {
-                char[] password = dto.getTruststorePassword() != null && !dto.getTruststorePassword().isEmpty()
-                        ? dto.getTruststorePassword().toCharArray()
-                        : null;
-                SSLContext sslContext = SslUtils.createSslContext(path, password);
+                SSLContext sslContext = SslUtils.createSslContext(truststorePath, dto.getTruststorePassword());
                 return HttpClient.newBuilder()
                         .connectTimeout(timeout)
                         .sslContext(sslContext)
                         .build();
+            } catch (NoSuchFileException e) {
+                throw new IOException("Truststore file not found: " + truststorePath, e);
             } catch (GeneralSecurityException | IOException e) {
                 throw new IOException("Failed to load truststore '" + truststorePath + "': " + e.getMessage(), e);
             }
@@ -441,66 +437,28 @@ public class StorageConnectionTester {
     }
 
     static VictoriaLogsNode buildVictoriaLogsNode(StorageDto dto) {
-        VictoriaLogsNode node = new VictoriaLogsNode();
-        node.setHost(dto.getUrl());
-        node.setSslVerificationEnabled(!Boolean.TRUE.equals(dto.getSslInsecure()));
-        applySslPaths(node, dto);
-
-        if (dto.getBearerToken() != null && !dto.getBearerToken().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BEARER);
-            node.setBearerToken(dto.getBearerToken());
-        } else if (dto.getUsername() != null && !dto.getUsername().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BASIC);
-            node.setUserName(dto.getUsername());
-            node.setPassword(dto.getPassword());
-        } else {
-            node.setAuthenticationType(AuthenticationType.NONE);
-        }
-
+        // Auth inference is delegated, never re-implemented: the tester must reach the same verdict as
+        // the exporter, or "Test connection" reports a failure on a configuration that would actually
+        // work (a blank bearer token used to select BEARER here and BASIC there).
+        VictoriaLogsNode node = VictoriaLogsAuthUtils.createNodeFromLegacyConfig(
+                dto.getUrl(), dto.getUsername(), dto.getPassword(), dto.getBearerToken(),
+                dto.getAccountId(), dto.getProjectId());
+        applyTransportSettings(node, dto);
         return node;
     }
 
     static LokiNode buildLokiNode(StorageDto dto) {
-        LokiNode node = new LokiNode();
-        node.setHost(dto.getUrl());
-        node.setSslVerificationEnabled(!Boolean.TRUE.equals(dto.getSslInsecure()));
-        applySslPaths(node, dto);
-
-        if (dto.getBearerToken() != null && !dto.getBearerToken().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BEARER);
-            node.setBearerToken(dto.getBearerToken());
-        } else if (dto.getUsername() != null && !dto.getUsername().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BASIC);
-            node.setUserName(dto.getUsername());
-            node.setPassword(dto.getPassword());
-        } else {
-            node.setAuthenticationType(AuthenticationType.NONE);
-        }
-
-        if (dto.getTenantId() != null && !dto.getTenantId().isEmpty()) {
-            node.setTenantId(dto.getTenantId());
-        }
-
+        LokiNode node = LokiAuthUtils.createNodeFromLegacyConfig(
+                dto.getUrl(), dto.getUsername(), dto.getPassword(), dto.getBearerToken(),
+                dto.getTenantId());
+        applyTransportSettings(node, dto);
         return node;
     }
 
     static AlloyNode buildAlloyNode(StorageDto dto) {
-        AlloyNode node = new AlloyNode();
-        node.setHost(dto.getUrl());
-        node.setSslVerificationEnabled(!Boolean.TRUE.equals(dto.getSslInsecure()));
-        applySslPaths(node, dto);
-
-        if (dto.getBearerToken() != null && !dto.getBearerToken().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BEARER);
-            node.setBearerToken(dto.getBearerToken());
-        } else if (dto.getUsername() != null && !dto.getUsername().isEmpty()) {
-            node.setAuthenticationType(AuthenticationType.BASIC);
-            node.setUserName(dto.getUsername());
-            node.setPassword(dto.getPassword());
-        } else {
-            node.setAuthenticationType(AuthenticationType.NONE);
-        }
-
+        AlloyNode node = AlloyAuthUtils.createNodeFromLegacyConfig(
+                dto.getUrl(), dto.getUsername(), dto.getPassword(), dto.getBearerToken());
+        applyTransportSettings(node, dto);
         return node;
     }
 
@@ -512,6 +470,13 @@ public class StorageConnectionTester {
             node.setHost(host);
         }
         return node;
+    }
+
+    /** TLS settings the shared node factories do not cover. */
+    private static void applyTransportSettings(com.onec.log.exporter.auth.AbstractStorageNode node,
+                                               StorageDto dto) {
+        node.setSslVerificationEnabled(!Boolean.TRUE.equals(dto.getSslInsecure()));
+        applySslPaths(node, dto);
     }
 
     private static void applySslPaths(com.onec.log.exporter.auth.AbstractStorageNode node, StorageDto dto) {

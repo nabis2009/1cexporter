@@ -17,10 +17,15 @@ import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.mockito.Mockito.mock;
@@ -61,6 +66,21 @@ class AdminUserControllerTest {
         public JsonMapper fasterxmlObjectMapper() {
             return new JsonMapper();
         }
+    }
+
+    /**
+     * Свой users-file на класс — потому что этот тест в него пишет.
+     *
+     * <p>{@code credentialsStore.saveAll(…)} в {@link #setUp()} перезаписывает файл целиком. Без
+     * изоляции жертвой стал бы общий {@code target/test-users.json}, из которого исчез бы
+     * бутстрапный admin/admin; инвариант общего файла и цена его нарушения описаны в
+     * {@code src/test/resources/application.properties}.
+     */
+    @DynamicPropertySource
+    static void isolatedUsersFile(DynamicPropertyRegistry registry) throws IOException {
+        Path directory = Files.createTempDirectory("admin-user-controller-test");
+        directory.toFile().deleteOnExit();
+        registry.add("onec.log.security.users-file", () -> directory.resolve("users.json").toString());
     }
 
     @BeforeEach

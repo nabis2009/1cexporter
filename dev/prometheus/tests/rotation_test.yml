@@ -1,0 +1,139 @@
+# promtool test rules — алерт на принудительную ротацию .lgp с потерей хвоста (#145).
+#
+# Ряд моделирует то, что отдаёт /actuator/prometheus: счётчик по файлу регистрируется лениво, на
+# первом срабатывании, и появляется сразу с единицей; до того ряда нет вовсе (`_`). Принудительная
+# ротация обычно случается у файла ровно один раз — при уходе с него — и ряд больше не растёт.
+# Скрейп — раз в минуту.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Первый и единственный инкремент ряда: принудительная ротация на 10-й минуте, больше ряд не
+  # растёт. Обычный increase() не увидел бы её никогда — срабатывает вторая ветка «ненулевой ряд
+  # моложе 15 минут». Алерт горит с первого сэмпла и гаснет через 15 минут.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '_x10 1x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: &firing
+          - exp_labels: {severity: critical, job: 1cexporter, instance: app:8080, file: 20261009000000.lgp}
+            exp_annotations:
+              summary: "Принудительная ротация .lgp — хвост файла 20261009000000.lgp потерян"
+              description: "Старый .lgp ещё писался дольше onec.log.rotation-drain-timeout-ms при переключении на новый; события, дописанные после переключения, потеряны. ИБ — WARN «Old .lgp ... is still being written»"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogReaderRotationForced"
+      - eval_time: 11m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 24m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 25m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+
+  # Второй инкремент на том же имени файла (одноимённый .lgp другой ИБ): ряд уже давно живёт со
+  # значением 1 (0m..89m), на 90-й минуте вырастает до 2. Срабатывает первая ветка increase(...[15m]) > 0.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '1x89 2x30'
+    alert_rule_test:
+      - eval_time: 85m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 103m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 105m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+
+  # Пропущенный скрейп (stale) не делает старый ряд молодым.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '1x100 stale 1x40'
+    alert_rule_test:
+      - eval_time: 95m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 115m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 117m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+
+  # Короткий перезапуск Prometheus (дыра 30 минут, меньше окна 1h у present_over_time): ложного
+  # срабатывания после возврата скрейпа нет.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '1x100 _x30 1x60'
+    alert_rule_test:
+      - eval_time: 131m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 145m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 160m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+
+  # Оговорка из комментария правила: дыра в данных Prometheus дольше часа (70 минут: 100..169)
+  # временно делает существующий ненулевой ряд молодым на ~10 минут, когда 1h-окно (с offset 15m)
+  # целиком попадает в дыру.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '1x100 _x70 1x60'
+    alert_rule_test:
+      - eval_time: 173m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 175m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 184m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 186m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+
+  # Ряд, заведённый с нулём заранее (10m..30m), critical не поднимает; при росте 0 -> 1 на 31m алерт загорается.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_reader_rotation_forced_total{job="1cexporter",instance="app:8080",file="20261009000000.lgp"}'
+        values: '_x10 0x20 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 44m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: *firing
+      - eval_time: 46m
+        alertname: OnecLogReaderRotationForced
+        exp_alerts: []

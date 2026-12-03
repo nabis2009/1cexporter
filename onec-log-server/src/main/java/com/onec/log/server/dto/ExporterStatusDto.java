@@ -5,6 +5,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.Instant;
+
 @Data
 @Builder
 @NoArgsConstructor
@@ -20,6 +22,8 @@ public class ExporterStatusDto {
     private String logPath;
     private int portion;
     private int writingMaxDop;
-    private String lastExport;
+    private Instant lastExport;
     private String lastError;
+    private Instant failureSince;
+    private Integer consecutiveFailures;
 }

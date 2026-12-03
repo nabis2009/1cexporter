@@ -6,6 +6,7 @@ import com.onec.log.converter.EventLogReferenceProvider;
 import com.onec.log.converter.EventPresentationMapper;
 import com.onec.log.converter.ReferencedObject;
 import com.onec.log.core.CancellationToken;
+import com.onec.log.core.exception.ConversionCancelledException;
 import com.onec.log.core.exception.LogFileNotFoundException;
 import com.onec.log.core.exception.LogParseException;
 import com.onec.log.model.BracketsNode;
@@ -13,19 +14,34 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.ObjectType;
 import com.onec.log.parser.BracketsListReader;
 import com.onec.log.parser.BracketsParser;
+import com.onec.log.parser.OversizedNodeException;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
-import java.nio.file.*;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
+/**
+ * Читает события из одного файла {@code .lgp}.
+ *
+ * <p>Удаление файла читатель не отслеживает: открытый дескриптор держит удалённый файл, и читатель дочитывает
+ * его до конца (файл открывается через NIO {@link Files#newInputStream}, поэтому на Windows тоже открыт с
+ * {@code FILE_SHARE_DELETE} и не блокирует удаление или переименование, при этом не закрывается по
+ * {@code ClosedByInterruptException} на прерванном потоке, #163). Что читать дальше, решает вызывающий:
+ * читатель журнала идёт к следующему файлу по имени. Наблюдатель удаления, который был здесь до #161, освобождал
+ * читатель на удалении, хвост файла терялся, а выбор файла заново уводил экспорт назад по истории папки.
+ */
 public class LgpReader implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(LgpReader.class);
@@ -33,9 +49,8 @@ public class LgpReader implements AutoCloseable {
     private final ReentrantLock lock = new ReentrantLock();
     private BracketsListReader bracketsReader;
     private volatile boolean disposedValue;
-    private FileInputStream fileStream;
+    private InputStream fileStream;
     private final LgfReader lgfReader;
-    private Thread fileWatcherThread;
     private final String lgpPath;
     private final Path lgpFilePath;
     private final String lgpFileName;
@@ -43,6 +58,11 @@ public class LgpReader implements AutoCloseable {
     private final boolean ownsConverter;
     private final ParserMetrics parserMetrics;
     private long startOffset = 0;
+    /** Ключ открытого файла; {@code null} — файл не открыт или ключ неизвестен. См. {@link #isReplaced()}. */
+    private @Nullable Object openFileKey;
+
+    /** Сколько раз открывать файл, который меняют под тем же именем, прежде чем принять его без ключа. */
+    private static final int MAX_OPEN_ATTEMPTS = 3;
 
     /**
      * Creates a reader with an externally-provided converter (no metrics).
@@ -200,11 +220,53 @@ public class LgpReader implements AutoCloseable {
         return lgpFileName;
     }
 
+    /**
+     * Заменён ли читаемый файл другим с тем же именем: файл дочитан до чистого конца, а у пути другой ключ файла
+     * ({@link BasicFileAttributes#fileKey()}; на Linux и macOS — устройство и inode), чем у открытого. Читатель
+     * держит дескриптор прежнего файла и к новому сам не перейдёт: что делать с заменой, решает вызывающий.
+     *
+     * <p>Ключ открытого файла берётся из атрибутов пути до и после открытия потока; разошлись — путь сменил файл
+     * посреди открытия, и файл открывается заново, не больше {@value #MAX_OPEN_ATTEMPTS} раз. Цена проверки —
+     * один {@code stat} пути.
+     *
+     * @return {@code false}, пока файл не открыт или не дочитан, когда пути нет (файл удалён без замены) и когда
+     *         сравнивать нечего: файловая система ключей не даёт (Windows), атрибуты пути не прочитались или ключ
+     *         менялся на каждой попытке открыть
+     * @throws LogParseException if the stream is in an error state (see {@link #isAtCleanEndOfStream()})
+     */
+    public boolean isReplaced() {
+        lock.lock();
+        try {
+            if (openFileKey == null) {
+                return false;
+            }
+            Object pathKey = readFileKey();
+            return pathKey != null && !pathKey.equals(openFileKey) && isAtCleanEndOfStream();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public void close() {
         dispose();
     }
 
+    /**
+     * Reads and converts the next event.
+     *
+     * <p>Returns {@code null} at the end of the file and on cancellation, including a cancellation that cut the
+     * conversion of an event short ({@link ConversionCancelledException}). Exceptions of the conversion that
+     * are not a malformed event — a resolution timeout, a failure of the reference resolution, an interrupt,
+     * an {@link Error} — go on to the caller.
+     *
+     * <p>The node of an event whose conversion was cancelled or threw is already read: this instance will not
+     * return that event again. The next session reads it from the persisted cursor, which stays before the
+     * event. Do not keep reading through a reader after a raised token or such an exception.
+     *
+     * @param cancellationToken token to signal read cancellation; must not be null
+     * @return the next event, or {@code null} at the end of the file or on cancellation
+     */
     public EventLogItem readNextEventLogItem(@NotNull CancellationToken cancellationToken) {
         Objects.requireNonNull(cancellationToken, "cancellationToken cannot be null");
         long lockStartNanos = System.nanoTime();
@@ -269,6 +331,7 @@ public class LgpReader implements AutoCloseable {
                 bracketsReader = null;
                 closeQuietly(fileStream);
                 fileStream = null;
+                openFileKey = null;
             }
 
             startOffset = position;
@@ -282,7 +345,7 @@ public class LgpReader implements AutoCloseable {
         if (fileStream == null) {
             File file = lgpFilePath.toFile();
             if (!file.exists()) {
-                throw new LogFileNotFoundException("Cannot find lgp file by path " + lgpPath);
+                throw new LogFileNotFoundException("Cannot find lgp file by path " + lgpPath, lgpFilePath);
             }
 
             long fileLength = file.length();
@@ -292,26 +355,21 @@ public class LgpReader implements AutoCloseable {
                 startOffset = 0;
             }
 
-            startFileWatcher();
-
-            openFileStream(file, fileLength);
+            openFileStream(fileLength);
         }
     }
 
-    private void openFileStream(File file, long fileLength) {
-        FileInputStream newStream;
-        try {
-            newStream = new FileInputStream(file);
-        } catch (IOException e) {
-            throw new LogParseException("Failed to open LGP file: " + lgpPath, e);
-        }
+    private void openFileStream(long fileLength) {
+        OpenedFile opened = openWithFileKey();
+        InputStream newStream = opened.stream();
         try {
             if (startOffset > 0) {
-                newStream.getChannel().position(startOffset);
+                skipToOffset(newStream, startOffset);
                 logger.trace("Positioned stream at offset {} for: {}", startOffset, lgpPath);
             }
             bracketsReader = new BracketsListReader(newStream);
             fileStream = newStream;
+            openFileKey = opened.fileKey();
             logger.debug("Opened LGP file: {} (size: {} bytes)", lgpPath, fileLength);
         } catch (IOException e) {
             closeQuietly(newStream);
@@ -322,54 +380,63 @@ public class LgpReader implements AutoCloseable {
         }
     }
 
-    private void startFileWatcher() {
-        if (disposedValue) return;
-        if (fileWatcherThread != null && fileWatcherThread.isAlive()) return;
-
-        logger.trace("Starting file watcher for: {}", lgpPath);
-        fileWatcherThread = Thread.ofVirtual()
-            .name("lgp-watcher-" + lgpFileName)
-            .start(this::watchFile);
-    }
-
-    private void watchFile() {
-        try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
-            Path dir = lgpFilePath.getParent();
-            if (dir == null) return;
-
-            dir.register(watchService, StandardWatchEventKinds.ENTRY_DELETE);
-
-            monitorFileChanges(watchService, lgpFilePath);
-        } catch (InterruptedException _) {
-            logger.debug("File watcher interrupted for: {}", lgpPath);
-            Thread.currentThread().interrupt();
-        } catch (Exception e) {
-            logger.error("Unexpected error in file watcher for: {}", lgpPath, e);
+    /**
+     * Positions the stream at {@code offset} bytes from the start. For {@link Files#newInputStream}
+     * on the default filesystem, {@code ChannelInputStream#skip} uses O(1) {@code SeekableByteChannel#position}
+     * in a single call without reading bytes; the loop guards against partial skips on non-seekable streams.
+     */
+    private static void skipToOffset(InputStream stream, long offset) throws IOException {
+        long remaining = offset;
+        while (remaining > 0) {
+            long skipped = stream.skip(remaining);
+            if (skipped <= 0) {
+                break;
+            }
+            remaining -= skipped;
         }
     }
 
-    private void monitorFileChanges(WatchService watchService, Path path) throws InterruptedException {
-        while (!disposedValue) {
-            WatchKey key = watchService.take();
-            if (isFileDeleted(key, path)) {
-                dispose();
-                return;
+    private record OpenedFile(InputStream stream, @Nullable Object fileKey) {}
+
+    /**
+     * Открывает файл вместе с его ключом: ключ пути читается до и после открытия, совпал — открыт файл с этим
+     * ключом. Разошёлся — путь сменил файл посреди открытия, и файл открывается заново.
+     *
+     * <p>Используется {@link Files#newInputStream} вместо {@code FileInputStream} и голого {@code FileChannel.open}:
+     * на Windows NIO открывает файл с {@code FILE_SHARE_DELETE} (не мешает 1С удалить или переименовать {@code .lgp},
+     * #163), и при этом JDK помечает внутренний канал непрерываемым ({@code setUninterruptible}), поэтому
+     * {@code Thread.interrupt()} во время дренажа ротации или остановки сессии не обрывает чтение с
+     * {@code ClosedByInterruptException}.
+     */
+    private OpenedFile openWithFileKey() {
+        for (int attempt = 1; ; attempt++) {
+            Object keyBefore = readFileKey();
+            InputStream stream;
+            try {
+                stream = Files.newInputStream(lgpFilePath, StandardOpenOption.READ);
+            } catch (IOException e) {
+                throw new LogParseException("Failed to open LGP file: " + lgpPath, e);
             }
-            if (!key.reset()) break;
+            Object keyAfter = readFileKey();
+            if (Objects.equals(keyBefore, keyAfter)) {
+                return new OpenedFile(stream, keyAfter);
+            }
+            if (keyBefore == null || keyAfter == null || attempt == MAX_OPEN_ATTEMPTS) {
+                // Какой файл открыт, не узнать; без ключа замена этого файла не замечается.
+                logger.debug("Could not tell which file {} is open; reading it without its file key", lgpPath);
+                return new OpenedFile(stream, null);
+            }
+            closeQuietly(stream);
         }
     }
 
-    private boolean isFileDeleted(WatchKey key, Path targetFile) {
-        for (WatchEvent<?> event : key.pollEvents()) {
-            if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
-                continue;
-            }
-            Path changed = (Path) event.context();
-            if (targetFile.getFileName().equals(changed)) {
-                return true;
-            }
+    /** @return ключ файла по пути; {@code null}, когда его нет: Windows, файл удалён или атрибуты не прочитать */
+    private @Nullable Object readFileKey() {
+        try {
+            return Files.readAttributes(lgpFilePath, BasicFileAttributes.class).fileKey();
+        } catch (IOException _) {
+            return null;
         }
-        return false;
     }
 
     private record ReadResult(StringBuilder data, long endPosition) {}
@@ -378,6 +445,23 @@ public class LgpReader implements AutoCloseable {
         StringBuilder data;
         try {
             data = bracketsReader.nextNodeAsStringBuilder();
+        } catch (OversizedNodeException e) {
+            // Separated from a plain read failure on purpose: this is data loss, not a transport
+            // error, and reporting both under reason="read" made the two indistinguishable in
+            // metrics. The reader keeps no name for the file, so the enriched message is composed
+            // here, where lgpFileName and parserMetrics live — BracketsListReader has neither.
+            parserMetrics.recordDataDropped(lgpFileName, e.getDroppedChars());
+            parserMetrics.recordParseError(lgpFileName, "oversized");
+            // No "raise the limit" advice here: maxPendingDataSize is a compile-time constant with
+            // no configuration knob, so the operator cannot act on it. The session dies, and the
+            // next one reaches the same node — from the saved cursor, or from the start of the log
+            // in archive mode — and dies again. The only actual procedure is docs/RUNBOOKS.md,
+            // section "onec_log_parser_data_dropped_characters_total > 0".
+            logger.warn("Discarded {} buffered characters in file {} at position {}: a single node "
+                            + "exceeded the pending-data limit. Each following session will reach "
+                            + "this same node and fail again — see the data-dropped runbook.",
+                    e.getDroppedChars(), lgpPath, startOffset + bracketsReader.getPosition());
+            throw new LogParseException("Oversized node in LGP file: " + lgpPath, e);
         } catch (IOException e) {
             parserMetrics.recordParseError(lgpFileName, "read");
             throw new LogParseException("Failed to read next node from LGP file: " + lgpPath, e);
@@ -417,7 +501,15 @@ public class LgpReader implements AutoCloseable {
             prevEndPosition = result.endPosition();
 
             BracketsNode parsedData = BracketsParser.parseBlock(result.data());
-            var eventLogItem = converter.convert(parsedData, lgpFileName, result.endPosition(), lgfReader.getPosition(), cancellationToken);
+            Optional<EventLogItem> eventLogItem;
+            try {
+                eventLogItem = converter.convert(parsedData, lgpFileName, result.endPosition(),
+                        lgfReader.getPosition(), cancellationToken);
+            } catch (ConversionCancelledException _) {
+                // Not an event and not a skipped one: null is "cancelled" in the reader's contract. The event is
+                // not counted anywhere, and the next session reads it again (#148).
+                return null;
+            }
 
             if (eventLogItem.isPresent()) {
                 long durationMs = System.currentTimeMillis() - parseStart;
@@ -456,35 +548,17 @@ public class LgpReader implements AutoCloseable {
             closeQuietly(bracketsReader);
             bracketsReader = null;
 
-            // Double-close is safe: FileInputStream.close() is idempotent.
-            // bracketsReader.close() above already closes the underlying FileInputStream,
+            // Double-close is safe: InputStream.close() from Files.newInputStream is idempotent.
+            // bracketsReader.close() above already closes the underlying stream,
             // but we close fileStream explicitly for clarity and null-safety.
             closeQuietly(fileStream);
             fileStream = null;
-
-            stopFileWatcher();
+            openFileKey = null;
 
             disposedValue = true;
             logger.trace("LgpReader disposed for: {}", lgpPath);
         } finally {
             lock.unlock();
         }
-    }
-
-    private void stopFileWatcher() {
-        if (fileWatcherThread == null) return;
-
-        if (fileWatcherThread != Thread.currentThread()) {
-            fileWatcherThread.interrupt();
-            try {
-                fileWatcherThread.join(2000);
-                if (fileWatcherThread.isAlive()) {
-                    logger.warn("File watcher thread did not terminate in time for: {}", lgpPath);
-                }
-            } catch (InterruptedException _) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        fileWatcherThread = null;
     }
 }

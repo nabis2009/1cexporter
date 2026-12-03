@@ -5,7 +5,7 @@
 	<parent>
 		<groupId>com.onec.log</groupId>
 		<artifactId>onec-log</artifactId>
-		<version>2.8.0</version>
+		<version>2.9.0</version>
 	</parent>
 	<artifactId>onec-log-exporter</artifactId>
 	<name>onec-log-exporter</name>
@@ -95,13 +95,13 @@
 			<scope>provided</scope>
 		</dependency>
 		<dependency>
-			<groupId>org.testcontainers</groupId>
-			<artifactId>testcontainers-junit-jupiter</artifactId>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
 			<scope>test</scope>
 		</dependency>
 		<dependency>
 			<groupId>org.testcontainers</groupId>
-			<artifactId>testcontainers-clickhouse</artifactId>
+			<artifactId>testcontainers-junit-jupiter</artifactId>
 			<scope>test</scope>
 		</dependency>
 		<dependency>
@@ -114,9 +114,27 @@
 			<artifactId>opensearch-testcontainers</artifactId>
 			<scope>test</scope>
 		</dependency>
+		<!-- Test-only: lets tests assert on emitted log lines (ListAppender), the same way the
+		     manager/server/cli modules already do via spring-boot-starter-test. Needed to prove that
+		     credentials embedded in a node URL never reach a log line. Version from the Spring Boot BOM. -->
+		<dependency>
+			<groupId>ch.qos.logback</groupId>
+			<artifactId>logback-classic</artifactId>
+			<scope>test</scope>
+		</dependency>
 		<dependency>
 			<groupId>org.awaitility</groupId>
 			<artifactId>awaitility</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- Test-only: ExportMetricsPrometheusContractTest pins the label sets that
+		     dev/prometheus/rules-onec-log.yml reads, and it asserts on the exposition text rather
+		     than on Micrometer's Meter.Id — the rules read the exposition, and the gap between the
+		     two is exactly where a drifting tag set hides. SimpleMeterRegistry would test the
+		     wrong side of that gap. Version from the Spring Boot BOM. -->
+		<dependency>
+			<groupId>io.micrometer</groupId>
+			<artifactId>micrometer-registry-prometheus</artifactId>
 			<scope>test</scope>
 		</dependency>
 	</dependencies>

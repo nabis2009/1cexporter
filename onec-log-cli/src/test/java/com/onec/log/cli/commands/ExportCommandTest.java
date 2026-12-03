@@ -31,9 +31,12 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.concurrent.CompletionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -86,9 +89,7 @@ class ExportCommandTest {
         int exitCode = cmd.execute("non_existent_file.lgp");
 
         assertThat(exitCode).isEqualTo(1);
-        assertThat(listAppender.list)
-                .anyMatch(event -> event.getFormattedMessage().contains("Source file does not exist")
-                        && event.getLevel().toString().equals("ERROR"));
+        assertOperatorSees("Source file does not exist");
     }
 
     @Test
@@ -100,9 +101,7 @@ class ExportCommandTest {
         int exitCode = cmd.execute(lgpPath.toString());
 
         assertThat(exitCode).isEqualTo(1);
-        assertThat(listAppender.list)
-                .anyMatch(event -> event.getFormattedMessage().contains("Global log format file (1Cv8.lgf) not found")
-                        && event.getLevel().toString().equals("ERROR"));
+        assertOperatorSees("Global log format file (1Cv8.lgf) not found");
     }
 
     @Test
@@ -121,7 +120,7 @@ class ExportCommandTest {
                 .event("TestEvent")
                 .build();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "json");
@@ -151,7 +150,7 @@ class ExportCommandTest {
                 .comment("Comment\nNewLine")
                 .build();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "csv");
@@ -188,7 +187,7 @@ class ExportCommandTest {
                 .data("line1\nline2")
                 .build();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "log");
@@ -225,7 +224,7 @@ class ExportCommandTest {
                 .comment("Value with \"quotes\" inside")
                 .build();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "log");
@@ -253,7 +252,7 @@ class ExportCommandTest {
                 .comment("Path: D:\\Backup\\data")
                 .build();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "log");
@@ -303,7 +302,7 @@ class ExportCommandTest {
                 0L                                 // session
         );
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(item).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(item).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-f", "log");
@@ -328,14 +327,13 @@ class ExportCommandTest {
         EventLogWriter writerMock = mock(EventLogWriter.class);
         doReturn(writerMock).when(exportCommand).createWriter();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenThrow(new RuntimeException("Storage error"));
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenThrow(new RuntimeException("Storage error"));
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-t", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123");
 
         assertThat(exitCode).isEqualTo(1);
-        assertThat(listAppender.list)
-                .anyMatch(event -> event.getFormattedMessage().contains("Export to storage failed"));
+        assertOperatorSees("Export to storage failed");
     }
 
     @Test
@@ -352,8 +350,7 @@ class ExportCommandTest {
         int exitCode = cmd.execute(lgpPath.toString(), "-t", "victorialogs");
 
         assertThat(exitCode).isEqualTo(1);
-        assertThat(listAppender.list)
-                .anyMatch(event -> event.getFormattedMessage().contains("--vl-url is required"));
+        assertOperatorSees("--vl-url is required");
     }
 
     @Test
@@ -368,7 +365,7 @@ class ExportCommandTest {
         EventLogWriter writerMock = mock(EventLogWriter.class);
         doReturn(writerMock).when(exportCommand).createWriter();
 
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "-t", "victorialogs", "--vl-url", "http://localhost:9428");
@@ -414,4 +411,41 @@ class ExportCommandTest {
                 .contains("user-uuid-1");
     }
 
+
+    /**
+     * Asserts that an operator-facing error reached stderr and stayed out of stdout.
+     *
+     * <p>This used to search "stderr plus the log" and assert on the concatenation, which passed
+     * equally on the version where {@code printError} duplicated every message into the logger — and
+     * the logger's default appender wrote to stdout, the data channel a caller pipes into {@code jq}.
+     * All four call sites go through {@code printError}, so stderr alone is the right expectation.
+     */
+    private void assertOperatorSees(String message) {
+        assertThat(errContent.toString(java.nio.charset.StandardCharsets.UTF_8))
+                .as("operator error must reach stderr")
+                .contains(message);
+        assertThat(outContent.toString(java.nio.charset.StandardCharsets.UTF_8))
+                .as("stdout is the data channel and must stay clean")
+                .doesNotContain(message);
+    }
+
+    /**
+     * Кольцо обёрток: {@code initCause} запрещает только прямую самоссылку, а кольцо из двух
+     * {@code CompletionException} собирается штатно. Разворачивание обязано на нём закончиться, а не
+     * повесить команду. Предел времени — чтобы зависание было падением теста.
+     */
+    @Test
+    void unwrapCompletionException_endsOnARingOfWrappers() {
+        // Подклассы — потому что конструкторы CompletionException защищённые, а причина одноаргументного
+        // остаётся открытой для initCause().
+        var first = new CompletionException("first") {};
+        var second = new CompletionException("second") {};
+        first.initCause(second);
+        second.initCause(first);
+
+        RuntimeException unwrapped = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                () -> ExportCommand.unwrapCompletionException(first));
+
+        assertThat(unwrapped).isInstanceOf(ExportCommandException.class).hasCause(first);
+    }
 }

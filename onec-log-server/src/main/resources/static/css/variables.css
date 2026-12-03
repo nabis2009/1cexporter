@@ -84,7 +84,7 @@
   --density-btn-pad: 14px;
   --density-input-h: 36px;
   --density-sidebar-w: 220px;
-  --density-cols-metric: repeat(3, 1fr);
+  --density-metric-min: 220px;
   --density-cols-health: repeat(4, 1fr);
 }
 
@@ -102,7 +102,7 @@
   --density-btn-pad: 10px;
   --density-input-h: 28px;
   --density-sidebar-w: 180px;
-  --density-cols-metric: repeat(6, 1fr);
+  --density-metric-min: 150px;
   --density-cols-health: repeat(6, 1fr);
 }
 

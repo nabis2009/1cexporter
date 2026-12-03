@@ -1,5 +1,6 @@
 package com.onec.log.server.health;
 
+import com.onec.log.core.util.UrlUtils;
 import com.onec.log.exporter.auth.AbstractStorageNode;
 import com.onec.log.starter.OnecLogProperties;
 import jakarta.annotation.PreDestroy;
@@ -43,6 +44,10 @@ abstract class AbstractHttpHealthIndicator<TNode extends AbstractStorageNode> im
     protected final Logger log = LoggerFactory.getLogger(getClass());
     protected final OnecLogProperties properties;
     private final ExecutorService executor;
+    /**
+     * Бюджет одиночной проверки уже подключённой ноды. Перебор нод при инициализации использует не
+     * его, а долю от него — см. {@code attemptBudget}.
+     */
     private final Duration healthCheckTimeout;
     private HttpClient httpClient;
     private String activeNodeHost;
@@ -123,24 +128,30 @@ abstract class AbstractHttpHealthIndicator<TNode extends AbstractStorageNode> im
             return;
         }
 
+        // Бюджет цикла делится на ноды. Раньше каждой доставался весь бюджет, поэтому первая же
+        // нода, упавшая по таймауту, не оставляла времени остальным и результатом всегда был
+        // DOWN(timeout), а не содержательная причина.
+        Duration perNodeTimeout = HealthCheckBudget.perAttempt(
+                healthCheckTimeout.toSeconds(), nodes.size());
+
         for (TNode node : nodes) {
             // Stop probing if the thread was interrupted (e.g. during shutdown): no node was
             // connected, so leave httpClient/activeNodeHost null and let health() report DOWN.
             if (Thread.currentThread().isInterrupted()) {
                 return;
             }
-            if (tryConnectNode(node)) {
+            if (tryConnectNode(node, perNodeTimeout)) {
                 return;
             }
         }
     }
 
-    private boolean tryConnectNode(TNode node) {
+    private boolean tryConnectNode(TNode node, Duration perNodeTimeout) {
         try {
-            HttpClient client = createNodeHttpClient(node, healthCheckTimeout, executor);
+            HttpClient client = createNodeHttpClient(node, perNodeTimeout, executor);
             HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                     .uri(buildHealthCheckUri(node.getHost()))
-                    .timeout(healthCheckTimeout)
+                    .timeout(perNodeTimeout)
                     .GET();
 
             addAuthentication(requestBuilder, node);
@@ -292,14 +303,13 @@ abstract class AbstractHttpHealthIndicator<TNode extends AbstractStorageNode> im
     }
 
     /**
-     * Strips a trailing slash from the host URL and appends the given path suffix.
+     * Strips trailing slashes from the host URL and appends the given path suffix.
      *
      * @param host       the node host URL
      * @param pathSuffix the path to append (e.g. "/ready", "/-/ready")
      * @return the constructed URI
      */
     protected static URI buildUri(String host, String pathSuffix) {
-        String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
-        return URI.create(base + pathSuffix);
+        return URI.create(UrlUtils.join(host, pathSuffix));
     }
 }

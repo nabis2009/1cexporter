@@ -18,7 +18,8 @@ dev/
 ├── prometheus/
 │   ├── prometheus.yml                  # Скрейп /actuator/prometheus приложения
 │   ├── rules-onec-log.yml              # Алерты
-│   └── recording-onec-log.yml          # Recording rules
+│   ├── recording-onec-log.yml          # Recording rules
+│   └── tests/                          # promtool test rules — юнит-тесты правил (гоняются в CI)
 ├── tls/
 │   ├── Dockerfile                      # Образ для генерации сертификатов
 │   ├── entrypoint.sh                   # Скрипт генерации CA + server cert
@@ -294,6 +295,52 @@ open http://localhost:3000
 
 Адрес Prometheus для Grafana берётся из `PROMETHEUS_URL` (см. `.env.example`) — эту переменную
 подставляет docker compose, поэтому её можно переопределить в `dev/.env`.
+
+### 4. Проверка правил Prometheus перед пушем
+
+Правила и recording rules проверяются в CI джобой `lint-prometheus-rules` (стадия `.pre`):
+`promtool check rules`, `promtool test rules` на `prometheus/tests/*_test.yml` и канарейка,
+которая роняет джобу, если тесты перестали ловить семантически мёртвое правило. Локально —
+тот же образ, что и в CI (тег совпадает с `compose-perf.yaml`):
+
+```bash
+cd dev/prometheus
+docker run --rm -v "$PWD:/rules" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+  check rules rules-onec-log.yml recording-onec-log.yml
+docker run --rm -v "$PWD:/rules" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+  test rules tests/*_test.yml
+```
+
+Тесты — не про синтаксис, а про срабатывание: правило, у которого стороны `and` или `/` несут
+разные наборы меток, синтаксически безупречно и при этом никогда не срабатывает. Новый алерт
+или смена тегов метрики — повод добавить кейс в `tests/`; `promtool` сравнивает значения
+`exp_samples` точно, поэтому подбирайте входные ряды с представимым результатом (см. комментарии
+в `tests/recording_test.yml`).
+
+> **Чего эти тесты не ловят.** Входные ряды написаны руками по чтению Java-кода метрик, то есть
+> правила согласованы с тестами, а не с приложением. Коммит, меняющий теги в Java, эту джобу даже
+> не запустит (`rules: changes: dev/prometheus/**`), а если запустит — она останется зелёной.
+> Дрейф со стороны Java ловят контрактные тесты: они ассертят по тексту экспозиции настоящего
+> `PrometheusMeterRegistry` и падают в обычном прогоне тестов.
+>
+> - `ExportMetricsPrometheusContractTest` в `onec-log-exporter` — метрики, чьи наборы меток
+>   читают выражения здесь, метры circuit breaker, которые читает `OnecLogCircuitBreakerRejecting`
+>   (#115), и счётчики потери `onec_log_events_lost_total` и `onec_log_events_rejected_total`, которые
+>   читают `OnecLogEventsLost` и `OnecLogEventsRejected` (#131). Три алерт-метрики
+>   (`events_spilled_total`, `metrics_tracked_exporters`, `spill_buffer_full_total`) вне его —
+>   issue #70.
+> - `ManagerMetricsPrometheusContractTest` в `onec-log-manager` — гейдж отказов
+>   `onec_log_manager_exporters_failing`, который читает `OnecLogExportersFailing`.
+> - `MicrometerParserMetricsPrometheusContractTest` в `onec-log-spring-boot-starter` — счётчик
+>   `onec_log_parser_data_dropped_characters_total`, который читает `OnecLogParserDataDropped`, и
+>   то, что ряд появляется только при первом сбросе.
+> - `MicrometerConverterMetricsPrometheusContractTest` в `onec-log-spring-boot-starter` — счётчики
+>   `onec_log_converter_failures_total` и `onec_log_converter_poison_skipped_total`, которые читают
+>   `OnecLogConverterFailures` и `OnecLogConverterPoisonSkipped` (#136), и то, что оба ряда есть нулём
+>   до первой потери — вместе с прочими метрами файла.
+>
+> Тот же список — в заголовке `rules-onec-log.yml`. Новый алерт по-прежнему повод добавить кейс в
+> `tests/`, а смена набора меток — повод поправить обе стороны.
 
 ## Сценарии тестирования
 

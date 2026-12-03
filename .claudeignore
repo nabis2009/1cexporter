@@ -62,5 +62,5 @@ conductor/archive/
 **/native-image-config/
 
 # --- Release configs (semantic-release) ---
-.releaserc.yml
+.releaserc.cjs
 commitlint.config.js

@@ -30,10 +30,19 @@ public final class SpilledToBufferException extends RuntimeException {
 
     private final transient @Nullable Path spillFile;
 
-    public SpilledToBufferException(int spilledCount, Throwable cause) {
-        this(spilledCount, cause, null);
-    }
-
+    /**
+     * Creates the exception.
+     *
+     * <p>There is deliberately no two-argument overload defaulting the file to {@code null}. A spilled
+     * batch whose file is unknown cannot be registered with the watermark coordinator, so replay can
+     * never resolve its dispatch sequence and the exporter has to account it as loss. Making the
+     * argument mandatory turns that invariant into a compile error instead of a convention; callers
+     * that genuinely have no file must pass {@code null} explicitly and thereby state so.
+     *
+     * @param spilledCount number of items written to the spill buffer
+     * @param cause        the primary-write failure that triggered the spill
+     * @param spillFile    the file the batch landed in; {@code null} only when it is truly unknown
+     */
     public SpilledToBufferException(int spilledCount, Throwable cause, @Nullable Path spillFile) {
         super("Spilled %d items to disk buffer".formatted(spilledCount), cause);
         this.spillFile = spillFile;

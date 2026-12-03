@@ -11,6 +11,7 @@ import com.onec.log.starter.properties.OnecLogLogstashProperties;
 import com.onec.log.starter.properties.OnecLogLokiProperties;
 import com.onec.log.starter.properties.OnecLogMetricsProperties;
 import com.onec.log.starter.properties.OnecLogOpenSearchProperties;
+import com.onec.log.starter.properties.OnecLogParserProperties;
 import com.onec.log.starter.properties.OnecLogQueryProperties;
 import com.onec.log.starter.properties.OnecLogServerProperties;
 import com.onec.log.starter.properties.OnecLogShutdownProperties;
@@ -168,6 +169,10 @@ public class OnecLogProperties {
     @Valid
     @NotNull
     private OnecLogConverterProperties converter = new OnecLogConverterProperties();
+
+    @Valid
+    @NotNull
+    private OnecLogParserProperties parser = new OnecLogParserProperties();
 
     @Valid
     @NotNull

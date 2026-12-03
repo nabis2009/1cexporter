@@ -243,7 +243,8 @@ public class LogstashCursorStorage implements AutoCloseable {
         }
     }
 
-    private void doSavePosition(EventLogPosition position) {
+    // Package-private test seam: allows injecting a write failure or Error on the scheduled flush path.
+    void doSavePosition(EventLogPosition position) {
         lock.writeLock().lock();
         try {
             ensureParentDirectoryExists();
@@ -329,15 +330,33 @@ public class LogstashCursorStorage implements AutoCloseable {
             flushScheduler.shutdownNow();
             Thread.currentThread().interrupt();
         }
-        flushToDisk();
+        flushOnClose();
         if (ownsExecutor) {
             executorService.close();
             logger.debug("LogstashCursorStorage ExecutorService shut down.");
         }
     }
 
+    /**
+     * Writes the pending position to disk now and reports a write that failed.
+     *
+     * <p>Storages call it right after {@link #savePositionAsync} when {@code CursorWatermarkPersister}
+     * saves a watermark, and the persister reads a normal return as "the cursor is on disk": it records
+     * the id as persisted and counts no failure. A failed write therefore throws instead of logging and
+     * returning. Swallowed, it never reached {@code onec.log.cursor.failures} or the persister's retry,
+     * and the failures of every cursor kept here — Logstash, Loki, Alloy, VictoriaLogs and File — went
+     * uncounted (GitLab #138). When this throws the position is back in the pending slot, so the next
+     * flush, the persister's retry or the periodic one, writes it.
+     *
+     * <p>A normal return with nothing written is still a success: the pending slot was empty because an
+     * earlier flush already wrote it, or the position was a straggler the file is already past.
+     *
+     * @throws LogstashStorageException if the write fails on I/O or serialization; any other unchecked
+     *                                  exception of the write passes through as is, the position
+     *                                  restored all the same
+     */
     public void flush() {
-        flushToDisk();
+        flushClaimed();
     }
 
     private void flushPending() {
@@ -353,10 +372,13 @@ public class LogstashCursorStorage implements AutoCloseable {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             logger.warn("Failed to flush cursor position to disk: {}", e.getMessage());
+        } catch (Error e) { // NOSONAR java:S1181 - scheduled task must survive Error instead of cancelling forever (#141)
+            logger.error("Unexpected error flushing cursor position to disk; scheduled flushes will continue", e);
         }
     }
 
-    private void flushToDisk() {
+    /** The final flush on {@link #close}: nobody is left to report a failed write to, so it is logged. */
+    private void flushOnClose() {
         try {
             flushClaimed();
         } catch (Exception e) {
@@ -378,7 +400,24 @@ public class LogstashCursorStorage implements AutoCloseable {
      * {@code compareAndSet(null, position)}: "pending is empty" is not the same question as "is this
      * still the newest position", and answering the first one resurrects superseded positions.
      *
-     * @throws LogstashStorageException if the write fails (after the position has been restored)
+     * <p>The straggler branch below stays even though {@code CursorWatermarkPersister} now hands out
+     * strictly increasing ids (GitLab #48): the persister abandons a save once {@code saveTimeout}
+     * elapses <em>without cancelling it</em>, so an older write can still arrive here after a newer one
+     * — and the flush scheduler races {@code savePositionSync} independently of the persister. It is
+     * this backend's second line of defence, and #50 added the equivalent to Elasticsearch/OpenSearch
+     * (an external-versioned conditional write) rather than removing it here.
+     *
+     * <p>The branch returns silently rather than signalling upwards, and that is deliberate. Nothing
+     * durable is wrong when it fires: the file already holds a <em>newer</em> position than the one
+     * being dropped. Reporting it as a failure would make {@link #flushPending}'s retry wrapper re-run
+     * a write that can only take the same branch again, and would tick {@code onec.log.cursor.failures}
+     * — the metric the runbooks read as "the cursor storage is down". The only cost is that the
+     * persister's {@code lastPersistedId} then records an id it did not actually write; that
+     * diagnostic errs low (the durable cursor is ahead of it), never high.
+     *
+     * @throws LogstashStorageException if the write fails on I/O or serialization; any other unchecked
+     *                                  exception of the write passes through as is, the position
+     *                                  restored all the same
      */
     private void flushClaimed() {
         lock.writeLock().lock();
@@ -394,7 +433,7 @@ public class LogstashCursorStorage implements AutoCloseable {
             try {
                 doSavePosition(position);
                 lastPersistedId = position.getId();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) { // NOSONAR java:S1181 - restore pending position before rethrowing
                 pendingPosition.accumulateAndGet(position, KEEP_NEWER);
                 throw e;
             }

@@ -1,0 +1,334 @@
+# promtool test rules — условие на счётчик ошибок экспортёров для слепого пятна гейджа (#88).
+#
+# Не правило, а условие из docs/RUNBOOKS.md («Слепое пятно гейджа»): отказ спустя заметное время
+# после того, как сессия дошла до работы, повторяющийся в каждой сессии, гейдж
+# onec_log_manager_exporters_failing показывает вспышками, и опорой служит счётчик ошибок —
+#   increase(onec_log_manager_exporters_errors_total[20m]) >= 3
+# Файл закрепляет то, что рунбук про него утверждает. Выражение взято с `>= bool`, чтобы результат
+# был ровно 0 или 1 и сравнивался точно.
+#
+# Ряд — рисунок, замеренный на закрытом порту при разборе #88 у экспортёра в
+# Elasticsearch/OpenSearch, недоступного на старте сессии: до #110 его отказ мигал именно так.
+# Неудачная сессия длится 40,6 с, счётчик растёт на 1 в
+# момент отказа, затем пауза повторной попытки 5, 10, 20, …, 300 с. Скрейп — 15 с; значения —
+# поскрейповые, в записи `значение x повторы`. От условия ряд не зависит: при смене окна или порога
+# меняются выражение и ожидаемые значения, а пересчитывать ряд нужно, только если меняется модель.
+#
+# Точки удержания — каждая минута и, на потолке паузы, последний сэмпл перед каждым новым отказом:
+# там в окне меньше всего отказов, и провал был бы именно там. Последний отказ случая 1 — 55m24s;
+# условие ещё горит в 63m30s и уже погасло в 64m30s, через 8–9 минут после него.
+evaluation_interval: 15s
+
+tests:
+  # Отказ держится 60 минут. Условие загорается к 3-й минуте, держится без провалов и на
+  # потолке паузы (отказ раз в ~340 с) и гаснет через 8–9 минут после последнего отказа.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_errors_total{job="1cexporter",instance="app:8080"}'
+        values: '0x2 1x2 2x3 3x3 4x4 5x7 6x12 7x22 8x22 9x22 10x21 11x22 12x22 13x21 14x22 15x98'
+    promql_expr_test:
+      - expr: &condition 'increase(onec_log_manager_exporters_errors_total[20m]) >= bool 3'
+        eval_time: 1m
+        exp_samples: &zero
+          - labels: '{instance="app:8080", job="1cexporter"}'
+            value: 0
+      - expr: *condition
+        eval_time: 3m
+        exp_samples: &one
+          - labels: '{instance="app:8080", job="1cexporter"}'
+            value: 1
+      - expr: *condition
+        eval_time: 4m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 5m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 6m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 7m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 8m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 9m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 10m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 11m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 12m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 13m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 14m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 15m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 15m30s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 16m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 17m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 18m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 19m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 20m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 21m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 21m15s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 22m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 23m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 24m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 25m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 26m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 27m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 28m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 29m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 30m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 31m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 32m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 32m30s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 33m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 34m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 35m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 36m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 37m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 38m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 38m15s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 39m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 40m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 41m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 42m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 43m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 44m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 45m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 46m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 47m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 48m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 49m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 49m30s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 50m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 51m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 52m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 53m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 54m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 55m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 55m15s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 56m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 57m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 58m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 59m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 60m
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 63m30s
+        exp_samples: *one
+      - expr: *condition
+        eval_time: 64m30s
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 80m
+        exp_samples: *zero
+
+  # Два отказа подряд, затем экспортёр заработал: условие не загорается ни в одной точке.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_manager_exporters_errors_total{job="1cexporter",instance="app:8080"}'
+        values: '0x2 1x2 2x114'
+    promql_expr_test:
+      - expr: *condition
+        eval_time: 1m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 2m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 3m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 4m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 5m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 6m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 7m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 8m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 9m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 10m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 11m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 12m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 13m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 14m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 15m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 16m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 17m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 18m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 19m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 20m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 21m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 22m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 23m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 24m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 25m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 26m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 27m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 28m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 29m
+        exp_samples: *zero
+      - expr: *condition
+        eval_time: 30m
+        exp_samples: *zero

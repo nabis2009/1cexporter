@@ -5,7 +5,7 @@ import com.onec.log.core.EventLogPositionWriter;
 import com.onec.log.core.EventLogWriter;
 import com.onec.log.exporter.MdcContextManager;
 import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
-import com.onec.log.exporter.circuitbreaker.CircuitBreakerAware;
+import com.onec.log.exporter.circuitbreaker.CircuitBreakerOwner;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.exporter.retry.ExponentialBackoffRetry;
@@ -31,7 +31,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader,
-        EventLogPositionWriter, CircuitBreakerAware {
+        EventLogPositionWriter, CircuitBreakerOwner {
 
     private static final String TABLE_NAME = "EventLogItems";
     private static final String CURSOR_TABLE_NAME = "EventLogCursors";
@@ -80,7 +80,6 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
                 .failureThreshold(b.failureThreshold)
                 .waitDurationInOpenState(b.waitDuration)
                 .permittedCallsInHalfOpen(b.permittedCallsInHalfOpen)
-                .meterRegistry(ExportMetrics.registryOf(this.metrics))
                 .build();
         this.readRetry = new ExponentialBackoffRetry(b.readRetryAttempts, b.readRetryDelayMs, this.logger);
         this.storageQualifier = b.storageQualifier != null ? b.storageQualifier : "";
@@ -270,7 +269,7 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
             } catch (CircuitBreakerOpenException e) {
                 int itemCount = entities != null ? entities.size() : 0;
                 String message = String.format(
-                    "Circuit breaker is open, rejecting write of %d items", itemCount);
+                    "Circuit breaker rejected write of %d items: %s", itemCount, e.getMessage());
                 throw new CompletionException(message, e);
             } catch (Exception e) {
                 throw handleWriteException(e, entities);
@@ -420,9 +419,9 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
         ps.setLong(i++, item.getEndPosition());
         ps.setLong(i++, item.getLgfEndPosition());
         ps.setLong(i++, item.getId());
-        ps.setObject(i++, item.getDateTime());
+        ps.setObject(i++, ClickHouseDateTimes.toColumnValue(item.getDateTime()));
         setStringParameter(ps, i++, item.getTransactionStatus().getValue());
-        ps.setObject(i++, getSafeTransactionDateTime(item));
+        ps.setObject(i++, ClickHouseDateTimes.toColumnValue(getSafeTransactionDateTime(item)));
         ps.setLong(i++, item.getTransactionNumber());
         setStringParameter(ps, i++, item.getUserUuid());
         setStringParameter(ps, i++, item.getUser());
@@ -455,13 +454,22 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
         return tranDate;
     }
 
+    /**
+     * Runs the insert, naming the driver's reason if ClickHouse does not accept it.
+     *
+     * <p>The rethrown exception keeps the driver's SQLState and error code and repeats its message:
+     * with the spill buffer on, the batch is logged by the spill's one-line WARN, which prints this
+     * message and no stack trace, so a wrapper without the reason would leave the operator guessing.
+     */
     private void executeBatch(PreparedStatement ps, int batchSize) throws SQLException {
         try {
             ps.executeBatch();
             logger.debug("{} items were being written to {}", batchSize, client.getDatabaseName());
         } catch (SQLException ex) {
-            throw new SQLException("Failed to write %d event log items to ClickHouse database %s"
-                    .formatted(batchSize, client.getDatabaseName()), ex);
+            throw new SQLException("Failed to write %d event log items to ClickHouse database %s: %s (SQLState=%s, ErrorCode=%d)"
+                    .formatted(batchSize, client.getDatabaseName(), ex.getMessage(), ex.getSQLState(),
+                            ex.getErrorCode()),
+                    ex.getSQLState(), ex.getErrorCode(), ex);
         }
     }
 
@@ -520,7 +528,7 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
     }
 
     private String buildInsertSql() {
-        return "INSERT INTO \"%s\".\"%s\" (FileName, EndPosition, LgfEndPosition, Id, DateTime, TransactionStatus, TransactionDate, TransactionNumber, UserUuid, User, Computer, Application, Connection, Event, Severity, Comment, MetadataUuid, Metadata, Data, DataPresentation, Server, MainPort, AddPort, Session, StorageQualifier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        return "INSERT INTO \"%s\".\"%s\" (FileName, EndPosition, LgfEndPosition, Id, DateTime, TransactionStatus, TransactionDate, TransactionNumber, UserUuid, \"User\", Computer, Application, \"Connection\", Event, Severity, Comment, MetadataUuid, Metadata, Data, DataPresentation, Server, MainPort, AddPort, Session, StorageQualifier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 .formatted(client.getDatabaseName(), TABLE_NAME);
     }
 
@@ -552,7 +560,7 @@ public class ClickHouseStorage implements EventLogWriter, EventLogPositionReader
     }
 
     @Override
-    public CircuitBreaker.State getCircuitBreakerState() {
-        return circuitBreaker.getState();
+    public CircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
     }
 }

@@ -1,9 +1,11 @@
 package com.onec.log.exporter.victorialogs;
 
+import com.onec.log.core.util.UrlUtils;
 import com.onec.log.exporter.auth.AbstractHttpStorage;
 import com.onec.log.exporter.logstash.LogstashCursorStorage;
 import com.onec.log.exporter.metrics.ExportMetrics;
 import com.onec.log.model.EventLogItem;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.net.URI;
@@ -160,14 +162,13 @@ public class VictoriaLogsStorage extends AbstractHttpStorage<VictoriaLogsNode, V
     }
 
     private CompletableFuture<Void> sendPayloadAsync(List<EventLogItem> entities, int attempt) {
-        return sendPayload(entities)
-                .handle((response, ex) -> handleResponse(response, ex, entities, attempt))
-                .thenCompose(f -> f);
+        VictoriaLogsConnection connection = connectionManager.getClient();
+        return handleResponseWithMdc(sendPayload(connection, entities),
+                (response, ex) -> handleResponse(response, ex, entities, attempt, connection));
     }
 
-    private CompletableFuture<HttpResponse<String>> sendPayload(List<EventLogItem> entities) {
-        VictoriaLogsConnection connection = connectionManager.getClient();
-
+    private CompletableFuture<HttpResponse<String>> sendPayload(@Nullable VictoriaLogsConnection connection,
+                                                                List<EventLogItem> entities) {
         if (connection == null) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("HTTP client is not connected"));
@@ -180,11 +181,11 @@ public class VictoriaLogsStorage extends AbstractHttpStorage<VictoriaLogsNode, V
                     ? VictoriaLogsPayloadBuilder.compressGzip(payload)
                     : payload;
 
-            String insertUrl = connection.node().getHost() + INSERT_PATH + queryParams;
+            String insertUrl = UrlUtils.join(connection.node().getHost(), INSERT_PATH) + queryParams;
 
             HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(insertUrl))
-                    .timeout(batchTimeout)
+                    .timeout(effectiveRequestTimeout(connection.node().getResponseTimeout()))
                     .header("Content-Type", CONTENT_TYPE_STREAM_JSON)
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body));
 
@@ -202,11 +203,12 @@ public class VictoriaLogsStorage extends AbstractHttpStorage<VictoriaLogsNode, V
     }
 
     private CompletableFuture<Void> handleResponse(HttpResponse<String> response, Throwable ex,
-                                                   List<EventLogItem> entities, int attempt) {
+                                                   List<EventLogItem> entities, int attempt,
+                                                   @Nullable VictoriaLogsConnection connection) {
         if (ex != null) {
             logger.error("Failed to send payload to VictoriaLogs (Attempt {}/{}): {}",
                     attempt + 1, maximumRetries + 1, ex.getMessage());
-            return retryWithStrategy(entities, attempt, ex, true);
+            return retryWithStrategy(entities, attempt, ex, connection);
         }
 
         int statusCode = response.statusCode();
@@ -236,7 +238,7 @@ public class VictoriaLogsStorage extends AbstractHttpStorage<VictoriaLogsNode, V
                     statusCode, response.body());
         }
         return retryWithStrategy(entities, attempt,
-                new VictoriaLogsStorageException("Unexpected HTTP status: " + statusCode), true);
+                new VictoriaLogsStorageException("Unexpected HTTP status: " + statusCode), connection);
     }
 
     private static String buildQueryParams(VictoriaLogsStorageSettings settings) {

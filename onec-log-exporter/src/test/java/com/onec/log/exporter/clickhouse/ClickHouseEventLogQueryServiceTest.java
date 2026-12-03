@@ -23,10 +23,13 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static com.onec.log.exporter.circuitbreaker.CircuitBreakerTestSupport.tripOpen;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -198,9 +201,7 @@ class ClickHouseEventLogQueryServiceTest {
 
     @Test
     void searchEvents_whenCircuitBreakerOpen_shouldThrowStorageUnavailableException() {
-        for (int i = 0; i < 5; i++) {
-            circuitBreaker.recordFailure();
-        }
+        tripOpen(circuitBreaker);
         assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
 
         EventLogSearchCriteria criteria = EventLogSearchCriteria.defaults();
@@ -412,9 +413,10 @@ class ClickHouseEventLogQueryServiceTest {
         when(searchRs.getLong("EndPosition")).thenReturn(100L);
         when(searchRs.getLong("LgfEndPosition")).thenReturn(200L);
         when(searchRs.getLong("Id")).thenReturn(1L);
-        when(searchRs.getObject("DateTime", LocalDateTime.class)).thenReturn(LocalDateTime.of(2024, 1, 15, 10, 30));
+        when(searchRs.getObject("DateTime", OffsetDateTime.class))
+                .thenReturn(LocalDateTime.of(2024, 1, 15, 10, 30).atOffset(ZoneOffset.UTC));
         when(searchRs.getString("TransactionStatus")).thenReturn("Зафиксирована");
-        when(searchRs.getObject("TransactionDate", LocalDateTime.class)).thenReturn(null);
+        when(searchRs.getObject("TransactionDate", OffsetDateTime.class)).thenReturn(null);
         when(searchRs.getLong("TransactionNumber")).thenReturn(0L);
         when(searchRs.getString("UserUuid")).thenReturn("uuid-1");
         when(searchRs.getString("User")).thenReturn("Admin");
@@ -451,6 +453,8 @@ class ClickHouseEventLogQueryServiceTest {
         assertEquals(TransactionStatus.COMMITTED, item.getTransactionStatus());
         assertEquals("Catalog.Products", item.getMetadata());
         assertEquals(999L, item.getSession());
+        assertEquals(LocalDateTime.of(2024, 1, 15, 10, 30), item.getDateTime());
+        assertNull(item.getTransactionDateTime());
     }
 
     @Test
@@ -608,7 +612,7 @@ class ClickHouseEventLogQueryServiceTest {
     }
 
     @Test
-    void searchEvents_withDateTimeFilter_shouldPassLocalDateTimeDirectly() throws Exception {
+    void searchEvents_withDateTimeFilter_shouldBindBoundsAtExplicitUtc() throws Exception {
         Connection conn = mock(Connection.class);
         when(client.getConnection()).thenReturn(conn);
 
@@ -635,10 +639,12 @@ class ClickHouseEventLogQueryServiceTest {
 
         queryService.searchEvents(criteria).join();
 
-        verify(countPs).setObject(1, from);
-        verify(countPs).setObject(2, to);
-        verify(searchPs).setObject(1, from);
-        verify(searchPs).setObject(2, to);
+        // Явный UTC, а не голый LocalDateTime: драйвер 0.9.7+ трактует время без зоны как локальное
+        // для JVM и сдвигает границы диапазона на её offset — см. ClickHouseDateTimes и issue #71.
+        verify(countPs).setObject(1, from.atOffset(ZoneOffset.UTC));
+        verify(countPs).setObject(2, to.atOffset(ZoneOffset.UTC));
+        verify(searchPs).setObject(1, from.atOffset(ZoneOffset.UTC));
+        verify(searchPs).setObject(2, to.atOffset(ZoneOffset.UTC));
 
         verify(countPs, never()).setTimestamp(anyInt(), any(Timestamp.class));
         verify(searchPs, never()).setTimestamp(anyInt(), any(Timestamp.class));

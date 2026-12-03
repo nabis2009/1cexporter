@@ -1,0 +1,57 @@
+# promtool test rules — recording rules (#60).
+#
+# Проверяется, что каждое правило вообще даёт результат на реальном наборе меток: recording rule,
+# у которой стороны деления не сматчились, молча даёт пустой ряд и панель "No data".
+rule_files:
+  - ../recording-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # onec_log:queue_latency_seconds: queue_size несёт только exporter, events_exported —
+  # destination+exporter. Экспорт сворачивается по exporter: 210 событий в очереди при
+  # 10+10 событий/с в два бэкенда → 210 / (20 + 1) = 10 секунд.
+  # Интервал 20s, а не 15s, намеренно: promtool сравнивает значения точно, а rate() с окном
+  # [1m] экстраполирует по краям — при 15s множитель 4/3 даёт 10.000000000000002, при 20s
+  # множитель 3/2 представим точно.
+  - interval: 20s
+    input_series:
+      - series: 'onec_log_queue_size{job="1cexporter",instance="app:8080",exporter="db"}'
+        values: '210x20'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db"}'
+        values: '0+200x20'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '0+200x20'
+    promql_expr_test:
+      - expr: onec_log:queue_latency_seconds
+        eval_time: 5m
+        exp_samples:
+          - labels: 'onec_log:queue_latency_seconds{job="1cexporter",instance="app:8080",exporter="db"}'
+            value: 10
+
+  # onec_log:overflow_ratio: 33 событий/с под _overflow против 99 всего → 33 / (99 + 1) = 0.33.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="_overflow"}'
+        values: '0+495x40'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db"}'
+        values: '0+990x40'
+    promql_expr_test:
+      - expr: onec_log:overflow_ratio
+        eval_time: 6m
+        exp_samples:
+          - labels: 'onec_log:overflow_ratio{destination="clickhouse"}'
+            value: 0.33
+
+  # onec_log:spill_backlog_growth_bps: буфер растёт на 1500 байт каждые 15 с → 100 байт/с,
+  # метки буфера (destination+exporter+qualifier) сохраняются.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_pending_bytes{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+        values: '0+1500x40'
+    promql_expr_test:
+      - expr: onec_log:spill_backlog_growth_bps
+        eval_time: 6m
+        exp_samples:
+          - labels: 'onec_log:spill_backlog_growth_bps{job="1cexporter",instance="app:8080",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718"}'
+            value: 100

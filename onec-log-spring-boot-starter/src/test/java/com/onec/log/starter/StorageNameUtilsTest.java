@@ -2,6 +2,7 @@ package com.onec.log.starter;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -221,5 +222,146 @@ class StorageNameUtilsTest {
         } finally {
             Files.deleteIfExists(target);
         }
+    }
+
+    // --- 2.9: изоляция каталога спилла по storageQualifier (#53). Как и блок выше, top-level @Test:
+    // на JDK 25 вложенные классы surefire локально не отчитывает.
+
+    private static final String DEST = "clickhouse";
+    private static final String QUALIFIER = "a1b2c3d4e5f60718";
+
+    @TempDir
+    Path spillBase;
+
+    private Path legacyDir(String db) {
+        return spillBase.resolve(DEST).resolve(StorageNameUtils.sanitize(db));
+    }
+
+    private static void writeSpillFile(Path dir, String name, String content) throws Exception {
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve(name), content);
+    }
+
+    @Test
+    void spillDirectory_appendsQualifierAsSuffixAtDepthTwo() {
+        Path target = StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "my.db", QUALIFIER);
+
+        assertThat(target).isEqualTo(spillBase.resolve(DEST).resolve("my_db-" + QUALIFIER));
+        assertThat(spillBase.relativize(target).getNameCount())
+                .describedAs("глубина обязана остаться 2 — на неё завязан обход SpillBufferHealthIndicator")
+                .isEqualTo(2);
+    }
+
+    @Test
+    void spillDirectory_nullAndBlankQualifierBothResolveToTheSentinel() {
+        Path expected = spillBase.resolve(DEST).resolve("db-_none");
+
+        assertThat(StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db", null)).isEqualTo(expected);
+        assertThat(StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db", "  ")).isEqualTo(expected);
+        assertThat(expected)
+                .describedAs("сентинел не должен совпадать с легаси-каталогом — иначе он и цель записи, и источник миграции")
+                .isNotEqualTo(legacyDir("db"));
+    }
+
+    /**
+     * Пинит инварианту, на которой держится отсутствие проверки {@code legacy.equals(target)}:
+     * цель всегда несёт суффикс. Краснеет от мутации «не добавлять суффикс при пустом квалификаторе».
+     */
+    @Test
+    void spillDirectory_targetAlwaysCarriesSuffixSoLegacyCanNeverBeTheTarget() {
+        for (String qualifier : new String[] {null, "", "   ", QUALIFIER}) {
+            assertThat(StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db", qualifier))
+                    .describedAs("qualifier=%s", qualifier)
+                    .isNotEqualTo(legacyDir("db"));
+        }
+    }
+
+    @Test
+    void spillDirectory_sanitizesQualifierSoItCannotEscapeTheBase() {
+        Path target = StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db", "../../evil");
+
+        assertThat(target.normalize().startsWith(spillBase.resolve(DEST)))
+                .describedAs("санитизация обязана удержать путь под корнем спилла: %s", target)
+                .isTrue();
+    }
+
+    @Test
+    void spillDirectory_databasesThatSanitizeToTheSameNameStillGetDistinctDirectories() {
+        Path first = StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db:1", QUALIFIER);
+        Path second = StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db 1", "f0e9d8c7b6a51423");
+
+        assertThat(StorageNameUtils.sanitize("db:1")).isEqualTo(StorageNameUtils.sanitize("db 1"));
+        assertThat(first)
+                .describedAs("до 2.9 обе БД делили каталог db_1 и один буфер")
+                .isNotEqualTo(second);
+    }
+
+    @Test
+    void spillMigration_movesLegacyFilesIntoTheQualifiedDirectory() throws Exception {
+        writeSpillFile(legacyDir("db"), "spill-1000-7.jsonl", "payload");
+
+        Path target = StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", QUALIFIER);
+
+        assertThat(target.resolve("spill-1000-7.jsonl")).exists().hasContent("payload");
+        assertThat(legacyDir("db").resolve("spill-1000-7.jsonl"))
+                .describedAs("перенос, а не копия: копия дала бы гарантированные дубли при реплее")
+                .doesNotExist();
+    }
+
+    @Test
+    void spillMigration_unqualifiedTargetAlsoAdoptsTheLegacyDirectory() throws Exception {
+        writeSpillFile(legacyDir("db"), "spill-1000-7.jsonl", "payload");
+
+        Path target = StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", null);
+
+        assertThat(target).isEqualTo(spillBase.resolve(DEST).resolve("db-_none"));
+        assertThat(target.resolve("spill-1000-7.jsonl"))
+                .describedAs("иначе файлы неквалифицированного экспортёра осиротели бы при апгрейде")
+                .exists();
+    }
+
+    @Test
+    void spillMigration_renamesOnNameCollisionAndKeepsTheTimestamp() throws Exception {
+        Path target = StorageNameUtils.resolveSpillDirectory(spillBase, DEST, "db", QUALIFIER);
+        writeSpillFile(target, "spill-1000-7.jsonl", "already-there");
+        writeSpillFile(legacyDir("db"), "spill-1000-7.jsonl", "adopted");
+
+        StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", QUALIFIER);
+
+        assertThat(target.resolve("spill-1000-7.jsonl")).hasContent("already-there");
+        assertThat(target.resolve("spill-1000-8.jsonl"))
+                .describedAs("метка времени сохранена — TTL считается из имени")
+                .exists().hasContent("adopted");
+        try (var entries = Files.list(legacyDir("db"))) {
+            assertThat(entries.toList())
+                    .describedAs("оставленный файл никто и никогда бы не подобрал, а в размере буфера он бы числился")
+                    .isEmpty();
+        }
+    }
+
+    @Test
+    void spillMigration_leavesTempFilesAndNonRegularEntriesBehind() throws Exception {
+        Path legacy = legacyDir("db");
+        writeSpillFile(legacy, "spill-1000-7.jsonl.tmp", "half-written");
+        Files.createDirectories(legacy.resolve("spill-2000-2.jsonl"));
+
+        Path target = StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", QUALIFIER);
+
+        assertThat(legacy.resolve("spill-1000-7.jsonl.tmp")).exists();
+        assertThat(legacy.resolve("spill-2000-2.jsonl")).isDirectory();
+        assertThat(target).doesNotExist();
+    }
+
+    @Test
+    void spillMigration_doesNotCreateTheTargetWhenTheLegacyDirIsEmptyOrAbsent() throws Exception {
+        Path absent = StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", QUALIFIER);
+        assertThat(absent).doesNotExist();
+
+        Files.createDirectories(legacyDir("db"));
+        Path empty = StorageNameUtils.resolveSpillDirectoryWithMigration(spillBase, DEST, "db", QUALIFIER);
+
+        assertThat(empty)
+                .describedAs("каталог создаёт writer лениво под своим локом; пустые каталоги здесь — мусор в дереве")
+                .doesNotExist();
     }
 }

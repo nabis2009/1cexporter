@@ -160,15 +160,19 @@ public class ExporterRegistryService {
         fileLock.writeLock().lock();
         try {
             ExporterRegistrationDto previous = exporters.get(id);
-            ExporterRegistrationDto updated = exporters.computeIfPresent(id,
-                    (key, current) -> current.toBuilder().status(status).build());
-            if (updated != null) {
-                try {
-                    persistToFile();
-                } catch (RuntimeException e) {
-                    exporters.put(id, previous); // previous is non-null when updated != null
-                    throw e;
-                }
+            if (previous == null) {
+                return null;
+            }
+            if (Objects.equals(previous.getStatus(), status)) {
+                return previous;
+            }
+            ExporterRegistrationDto updated = previous.toBuilder().status(status).build();
+            exporters.put(id, updated);
+            try {
+                persistToFile();
+            } catch (RuntimeException e) {
+                exporters.put(id, previous);
+                throw e;
             }
             return updated;
         } finally {
@@ -240,7 +244,12 @@ public class ExporterRegistryService {
         }
     }
 
+    public static String generateIdForType(String type) {
+        Objects.requireNonNull(type, "exporter type must not be null");
+        return type.toLowerCase(Locale.ROOT) + "-" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
     private String generateId(ExporterRegistrationDto dto) {
-        return dto.getType().toLowerCase(Locale.ROOT) + "-" + UUID.randomUUID().toString().substring(0, 8);
+        return generateIdForType(dto.getType());
     }
 }

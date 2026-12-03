@@ -1,7 +1,9 @@
 package com.onec.log.server.service;
 
+import com.onec.log.core.StorageType;
 import com.onec.log.manager.ActiveStorageProvider;
 import com.onec.log.manager.DynamicStorageConfig;
+import com.onec.log.manager.ExporterFailure;
 import com.onec.log.manager.ExportersManager;
 import com.onec.log.server.dto.ExporterStatusDto;
 import com.onec.log.server.dto.StatusDto;
@@ -20,13 +22,18 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -48,6 +55,153 @@ class ExportStatusServiceTest {
         OnecLogProperties properties = createPropertiesWithClickHouse();
         exportStatusService = new ExportStatusService(
                 Optional.of(exportersManager), Optional.empty(), Optional.empty(), meterRegistry, properties);
+    }
+
+    /**
+     * Red without the memoised snapshot: {@code calculateTotalRate} consumes its baseline with
+     * {@code getAndSet}, so two concurrent callers — the 2-second broadcaster and any
+     * {@code GET /api/status} — ate each other's baseline. The second measured a sub-millisecond
+     * window and reported {@code eventsPerSecond ≈ 0}, and the first was left with the same ruined
+     * baseline, so the rate stayed at zero for as long as the dashboard was open.
+     *
+     * <p>{@code @RepeatedTest} because the window is narrow: one pass is not evidence.
+     */
+    @org.junit.jupiter.api.RepeatedTest(20)
+    void getStatus_concurrentCallers_doNotZeroTheRate() throws Exception {
+        when(exportersManager.getActiveExporters()).thenReturn(Collections.emptySet());
+        Counter exported = Counter.builder("onec.log.events.exported")
+                .tag("exporter", "e1")
+                .register(meterRegistry);
+
+        exported.increment(1_000);
+        exportStatusService.getStatus();                 // establishes the baseline
+
+        Thread.sleep(30);                                // a measurable window
+        exported.increment(5_000);
+
+        // Force a recompute: both callers arrive after the cache has expired.
+        Thread.sleep(java.time.Duration.ofNanos(ExportStatusService.CACHE_TTL_NANOS).toMillis() + 20);
+
+        int threads = 4;
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(threads);
+        var rates = new java.util.concurrent.CopyOnWriteArrayList<Double>();
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(threads)) {
+            for (int i = 0; i < threads; i++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        rates.add(exportStatusService.getStatus().getEventsPerSecond());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertTrue(done.await(30, java.util.concurrent.TimeUnit.SECONDS), "потоки не уложились в таймаут");
+        }
+
+        assertEquals(threads, rates.size());
+        assertTrue(rates.stream().allMatch(r -> r > 0.0),
+                "конкурентные вызовы обнулили rate: " + rates);
+    }
+
+    /**
+     * Red before the lock: on a cold cache the CAS loser fell through into {@code computeStatus()}
+     * instead of returning, so every concurrent caller recomputed — the same destructive read of the
+     * rate baseline the cache exists to remove — and each of them cleared, in its {@code finally}, a
+     * flag it had never taken, letting the next caller in while the owner was still computing.
+     *
+     * <p>The window is the cold start specifically, which is the worst possible moment: the broadcaster's
+     * first tick and the operator opening the dashboard arrive together. {@code getStatus_concurrentCallers_doNotZeroTheRate}
+     * does not reach it — it deliberately warms the cache first.
+     *
+     * <p>The seam is {@code getActiveExporters()}: {@code computeStatus()} calls it exactly once, so
+     * counting entries there counts recomputes.
+     */
+    @Test
+    void getStatus_onAColdCache_recomputesOnlyOnce() throws Exception {
+        int threads = 4;
+        var inside = new java.util.concurrent.atomic.AtomicInteger();
+        var maxConcurrent = new java.util.concurrent.atomic.AtomicInteger();
+        var recomputes = new java.util.concurrent.atomic.AtomicInteger();
+        when(exportersManager.getActiveExporters()).thenAnswer(inv -> {
+            recomputes.incrementAndGet();
+            int concurrent = inside.incrementAndGet();
+            maxConcurrent.accumulateAndGet(concurrent, Math::max);
+            try {
+                Thread.sleep(50);           // wide enough for the others to pile up
+                return Collections.emptySet();
+            } finally {
+                inside.decrementAndGet();
+            }
+        });
+
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(threads);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(threads)) {
+            for (int i = 0; i < threads; i++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        exportStatusService.getStatus();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertTrue(done.await(30, java.util.concurrent.TimeUnit.SECONDS), "потоки не уложились в таймаут");
+        }
+
+        assertEquals(1, maxConcurrent.get(),
+                "пересчёт обязан быть взаимно исключающим даже на пустом кэше");
+        assertEquals(1, recomputes.get(),
+                "проигравшие обязаны дождаться снимка, а не считать свой: " + recomputes.get() + " пересчётов");
+    }
+
+    /**
+     * Red with an unbounded {@code lock()} in the cold branch: a caller would park for as long as the
+     * recompute takes, and on a cold cache that is every waiting {@code /api/status}, not just one.
+     * {@code computeStatus()} walks the meter registry and the exporter manager — fast today, but the
+     * endpoint must degrade rather than hang if either ever blocks.
+     *
+     * <p>The first recompute is made to take far longer than {@code COLD_START_WAIT_MS}; the second
+     * caller must come back well before it finishes, having computed its own snapshot instead of
+     * waiting. That is the deliberate trade: a noisy first rate sample beats an unavailable endpoint.
+     */
+    @Test
+    void getStatus_onAColdCache_doesNotParkBehindAStalledRecompute() throws Exception {
+        long stallMs = 3_000;
+        var firstCall = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var ownerEntered = new java.util.concurrent.CountDownLatch(1);
+        when(exportersManager.getActiveExporters()).thenAnswer(inv -> {
+            if (firstCall.compareAndSet(true, false)) {
+                ownerEntered.countDown();
+                Thread.sleep(stallMs);
+            }
+            return Collections.emptySet();
+        });
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            pool.submit(() -> exportStatusService.getStatus());
+            assertTrue(ownerEntered.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "владелец не вошёл в пересчёт");
+
+            long startNanos = System.nanoTime();
+            var second = pool.submit(() -> exportStatusService.getStatus());
+            StatusDto status = second.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            long elapsedMs = java.time.Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
+
+            assertNotNull(status, "второй вызов обязан вернуть снимок, а не null");
+            assertTrue(elapsedMs < stallMs / 2,
+                    "второй вызов ждал застрявший пересчёт " + elapsedMs + " мс вместо деградации после "
+                            + ExportStatusService.COLD_START_WAIT_MS + " мс");
+        }
     }
 
     @Test
@@ -83,6 +237,31 @@ class ExportStatusServiceTest {
         assertEquals(2, status.getActiveExporters());
         assertEquals(2, status.getTotalExporters());
         assertEquals(0, status.getWaitingExporters());
+    }
+
+    /**
+     * Экспортёр, чей цикл вышел, попадает в список и в {@code totalExporters}, но «сервер что-то
+     * экспортирует» от этого правдой не становится: сессии у него нет. Верхнеуровневое поле обязано
+     * остаться тем же, чем было до появления третьего источника, — иначе состояние, дававшее
+     * {@code IDLE}, стало бы зелёным {@code RUNNING} ровно тогда, когда не работает ничего.
+     */
+    @Test
+    void getStatus_ShouldStayIdle_WhenEveryExporterIsFailingWithAnExitedLoop() {
+        Instant now = Instant.now();
+        when(exportersManager.getActiveExporters()).thenReturn(Collections.emptySet());
+        when(exportersManager.getExporterFailures()).thenReturn(Map.of(
+                "/path/to/testdb|S1",
+                new ExporterFailure("testdb", "ConfigurationException: Storage not found: S1", now, now, 1)));
+
+        StatusDto status = exportStatusService.getStatus();
+
+        assertEquals("IDLE", status.getStatus(),
+                "отказавший экспортёр без живой сессии не делает сервер работающим");
+        assertEquals(0.0, status.getProgress());
+        assertEquals(1, status.getTotalExporters(), "но в списке он обязан быть");
+        assertEquals(1, status.getFailingExporters());
+        assertEquals(0, status.getActiveExporters());
+        assertEquals("ERROR", status.getExporters().getFirst().getStatus());
     }
 
     @Test
@@ -334,28 +513,27 @@ class ExportStatusServiceTest {
 
         when(exportersManager.getActiveExporters()).thenReturn(Set.of("/path/to/testdb"));
 
+        Instant before = Instant.now();
         counter.increment(100);
-        exportStatusService.getStatus();
-
-        counter.increment(200);
         StatusDto status = exportStatusService.getStatus();
+        Instant after = Instant.now();
 
         ExporterStatusDto exporterStatus = status.getExporters().getFirst();
-        assertFalse(exporterStatus.getLastExport().isEmpty(),
-                "lastExport should not be empty when events are being exported");
-        assertTrue(exporterStatus.getLastExport().contains("назад"),
-                "lastExport should contain relative time");
+        Instant lastExport = exporterStatus.getLastExport();
+        assertNotNull(lastExport,
+                "lastExport should be populated as Instant when events are exported");
+        assertFalse(lastExport.isBefore(before) || lastExport.isAfter(after),
+                "lastExport should fall within the call window [" + before + ", " + after + "], got: " + lastExport);
     }
 
     @Test
-    void getStatus_ShouldReturnEmptyLastExport_WhenNoEventsExported() {
+    void getStatus_ShouldReturnNullLastExport_WhenNoEventsExported() {
         when(exportersManager.getActiveExporters()).thenReturn(Set.of("/path/to/testdb"));
 
-        exportStatusService.getStatus();
         StatusDto status = exportStatusService.getStatus();
 
         ExporterStatusDto exporterStatus = status.getExporters().getFirst();
-        assertEquals("", exporterStatus.getLastExport());
+        assertNull(exporterStatus.getLastExport());
     }
 
     @Test
@@ -375,12 +553,7 @@ class ExportStatusServiceTest {
         when(exportersManager.getExporterDatabaseNames())
                 .thenReturn(Map.of("/path/to/db1", "db1", "/path/to/db2", "db2"));
 
-        // First call initializes snapshots
         db1Counter.increment(100);
-        exportStatusService.getStatus();
-
-        // Only db1 gets new events
-        db1Counter.increment(200);
         StatusDto status = exportStatusService.getStatus();
 
         ExporterStatusDto exp1 = status.getExporters().stream()
@@ -388,40 +561,12 @@ class ExportStatusServiceTest {
         ExporterStatusDto exp2 = status.getExporters().stream()
                 .filter(e -> "db2".equals(e.getName())).findFirst().orElseThrow();
 
-        // db1 should have non-empty lastExport (had delta > 0)
-        assertFalse(exp1.getLastExport().isEmpty(),
-                "db1 should have non-empty lastExport after exporting events");
-        // db2 should have empty lastExport (no delta)
-        assertEquals("", exp2.getLastExport(),
-                "db2 should have empty lastExport since it exported no events");
-    }
-
-    @Test
-    void formatRelativeTime_ShouldReturnSeconds() {
-        Instant recent = Instant.now().minusSeconds(30);
-        String result = ExportStatusService.formatRelativeTime(recent);
-        assertTrue(result.endsWith("сек назад"), "Expected seconds format, got: " + result);
-    }
-
-    @Test
-    void formatRelativeTime_ShouldReturnMinutes() {
-        Instant fiveMinutesAgo = Instant.now().minus(5, ChronoUnit.MINUTES);
-        String result = ExportStatusService.formatRelativeTime(fiveMinutesAgo);
-        assertTrue(result.endsWith("мин назад"), "Expected minutes format, got: " + result);
-    }
-
-    @Test
-    void formatRelativeTime_ShouldReturnHours() {
-        Instant twoHoursAgo = Instant.now().minus(2, ChronoUnit.HOURS);
-        String result = ExportStatusService.formatRelativeTime(twoHoursAgo);
-        assertTrue(result.endsWith("ч назад"), "Expected hours format, got: " + result);
-    }
-
-    @Test
-    void formatRelativeTime_ShouldReturnDays() {
-        Instant threeDaysAgo = Instant.now().minus(3, ChronoUnit.DAYS);
-        String result = ExportStatusService.formatRelativeTime(threeDaysAgo);
-        assertTrue(result.endsWith("д назад"), "Expected days format, got: " + result);
+        // db1 should have non-null lastExport (exported events > 0)
+        assertNotNull(exp1.getLastExport(),
+                "db1 should have non-null lastExport after exporting events");
+        // db2 should have null lastExport (no events exported)
+        assertNull(exp2.getLastExport(),
+                "db2 should have null lastExport since it exported no events");
     }
 
     @Test
@@ -613,6 +758,178 @@ class ExportStatusServiceTest {
         StatusDto status = service.getStatus();
 
         assertEquals(expectedStorage, status.getExporters().getFirst().getStorage());
+    }
+
+    @Test
+    void getStatus_ShouldExposeRegistrationLaunchFailureOnDashboard() {
+        var launchFailureStore = new RegistrationLaunchFailureStore();
+        launchFailureStore.recordFailure(
+                "folder-abc123",
+                "/mnt/unmounted-cluster",
+                java.util.List.of("clickhouse-aaa"),
+                new com.onec.log.core.exception.ConfigurationException(
+                        "Cluster folder does not exist: /mnt/unmounted-cluster"));
+        when(storageService.findById("clickhouse-aaa"))
+                .thenReturn(Optional.of(StorageDto.builder().id("clickhouse-aaa").name("CH Prod").build()));
+
+        var service = new ExportStatusService(
+                Optional.of(exportersManager), Optional.empty(), Optional.of(storageService),
+                Optional.of(launchFailureStore), meterRegistry, createPropertiesWithClickHouse());
+
+        StatusDto status = service.getStatus();
+
+        assertEquals("IDLE", status.getStatus());
+        assertEquals(1, status.getFailingExporters());
+        assertEquals(1, status.getTotalExporters());
+        assertTrue(status.getLastError().contains("Cluster folder does not exist"));
+        ExporterStatusDto row = status.getExporters().getFirst();
+        assertEquals("folder-abc123", row.getKey());
+        assertEquals("/mnt/unmounted-cluster", row.getName());
+        assertEquals("CH Prod", row.getStorage());
+        assertEquals("ERROR", row.getStatus());
+        assertEquals("ConfigurationException: Cluster folder does not exist: /mnt/unmounted-cluster",
+                row.getLastError());
+        assertNotNull(row.getFailureSince());
+        assertEquals(1, row.getConsecutiveFailures());
+    }
+
+    @Test
+    void getStatus_ShouldExposeFailureSinceAndConsecutiveFailures_andNullWhenHealthy() {
+        Instant since = Instant.parse("2026-09-24T09:05:12Z");
+        Instant lastAttempt = Instant.parse("2026-09-24T09:10:12Z");
+        String failingKey = "/path/failing|s1";
+        String exitedKey = "/path/exited|s1";
+        String healthyKey = "/path/healthy|s1";
+
+        when(exportersManager.getActiveExporters()).thenReturn(Set.of(failingKey, healthyKey));
+        when(exportersManager.getRunningExporterKeys()).thenReturn(Set.of(healthyKey));
+        when(exportersManager.getExporterDatabaseNames()).thenReturn(Map.of(
+                failingKey, "FailingDB", healthyKey, "HealthyDB"));
+        when(exportersManager.getExporterFailures()).thenReturn(Map.of(
+                failingKey, new ExporterFailure("FailingDB", "IllegalArgumentException: bad key", since, lastAttempt, 3),
+                exitedKey, new ExporterFailure("ExitedDB", "ConfigurationException: Storage not found", since, lastAttempt, 5)
+        ));
+
+        StatusDto status = exportStatusService.getStatus();
+
+        ExporterStatusDto failingRow = status.getExporters().stream()
+                .filter(e -> failingKey.equals(e.getKey())).findFirst().orElseThrow();
+        assertEquals(since, failingRow.getFailureSince());
+        assertEquals(3, failingRow.getConsecutiveFailures());
+
+        ExporterStatusDto exitedRow = status.getExporters().stream()
+                .filter(e -> exitedKey.equals(e.getKey())).findFirst().orElseThrow();
+        assertEquals(since, exitedRow.getFailureSince());
+        assertEquals(5, exitedRow.getConsecutiveFailures());
+
+        ExporterStatusDto healthyRow = status.getExporters().stream()
+                .filter(e -> healthyKey.equals(e.getKey())).findFirst().orElseThrow();
+        assertNull(healthyRow.getFailureSince());
+        assertNull(healthyRow.getConsecutiveFailures());
+    }
+
+    @Test
+    void getStatus_ShouldReportWatchersReadFailedCount() {
+        when(exportersManager.getFailingReadWatchersCount()).thenReturn(2);
+
+        var service = new ExportStatusService(
+                Optional.of(exportersManager), Optional.empty(), Optional.empty(),
+                meterRegistry, createPropertiesWithClickHouse());
+
+        StatusDto status = service.getStatus();
+
+        assertEquals(2, status.getWatchersReadFailed());
+    }
+
+    @Test
+    void getStatus_ShouldRespectPreferredStorageFromPropertiesWhenNoMetricsYet() {
+        OnecLogProperties properties = new OnecLogProperties();
+        properties.getClickhouse().setEnabled(true);
+        properties.getElasticsearch().setEnabled(true);
+        properties.getExporter().setPreferredStorage(StorageType.ELASTICSEARCH);
+
+        when(exportersManager.getActiveExporters()).thenReturn(Set.of("/path/to/db"));
+        when(exportersManager.getExporterDatabaseNames()).thenReturn(Map.of("/path/to/db", "db"));
+
+        var service = new ExportStatusService(
+                Optional.of(exportersManager), Optional.empty(), Optional.empty(),
+                meterRegistry, properties);
+
+        StatusDto status = service.getStatus();
+
+        assertEquals("Elasticsearch", status.getExporters().getFirst().getStorage());
+    }
+
+    @Test
+    void getStatus_ShouldFallbackToOrderWhenPreferredStorageIsDisabled() {
+        OnecLogProperties properties = new OnecLogProperties();
+        properties.getClickhouse().setEnabled(true);
+        properties.getExporter().setPreferredStorage(StorageType.OPENSEARCH);
+
+        when(exportersManager.getActiveExporters()).thenReturn(Set.of("/path/to/db"));
+        when(exportersManager.getExporterDatabaseNames()).thenReturn(Map.of("/path/to/db", "db"));
+
+        var service = new ExportStatusService(
+                Optional.of(exportersManager), Optional.empty(), Optional.empty(),
+                meterRegistry, properties);
+
+        StatusDto status = service.getStatus();
+
+        assertEquals("ClickHouse", status.getExporters().getFirst().getStorage());
+    }
+
+    @Test
+    void getStatus_ShouldWalkMeterRegistryOnceRegardlessOfActiveExporterCount() {
+        MeterRegistry spyRegistry = spy(new SimpleMeterRegistry());
+        Set<String> activeKeys = new java.util.LinkedHashSet<>();
+        Map<String, String> dbNames = new java.util.HashMap<>();
+        int count = 20;
+        for (int i = 1; i <= count; i++) {
+            String key = "/opt/1c/bases/db" + i;
+            String name = "db" + i;
+            activeKeys.add(key);
+            dbNames.put(key, name);
+            Counter.builder("onec.log.events.exported")
+                    .tag("destination", "clickhouse")
+                    .tag("exporter", name)
+                    .register(spyRegistry)
+                    .increment(i * 10L);
+            final int filled = i;
+            Gauge.builder("onec.log.queue.size", () -> filled)
+                    .tag("exporter", name)
+                    .register(spyRegistry);
+            Gauge.builder("onec.log.queue.capacity", () -> 100)
+                    .tag("exporter", name)
+                    .register(spyRegistry);
+        }
+        Counter.builder("onec.log.events.lost")
+                .tag("destination", "clickhouse")
+                .register(spyRegistry)
+                .increment(7);
+
+        when(exportersManager.getActiveExporters()).thenReturn(activeKeys);
+        when(exportersManager.getRunningExporterKeys()).thenReturn(activeKeys);
+        when(exportersManager.getRunningExportersCount()).thenReturn(count);
+        when(exportersManager.getExporterDatabaseNames()).thenReturn(dbNames);
+
+        var service = new ExportStatusService(
+                Optional.of(exportersManager), Optional.empty(), Optional.empty(),
+                spyRegistry, createPropertiesWithClickHouse());
+
+        StatusDto status = service.getStatus();
+
+        // Инвариант #95: один проход по реестру независимо от числа строк N, без построчных find().
+        verify(spyRegistry, times(1)).forEachMeter(any());
+        verify(spyRegistry, never()).find(anyString());
+        verify(spyRegistry, never()).getMeters();
+
+        assertEquals(count, status.getExporters().size());
+        assertEquals(2100L, status.getProcessedEvents());
+        assertEquals(7L, status.getLostEvents());
+        ExporterStatusDto db10 = status.getExporters().stream()
+                .filter(e -> "db10".equals(e.getName())).findFirst().orElseThrow();
+        assertEquals(0.10, db10.getQueueFill(), 0.001);
+        assertEquals("ClickHouse", db10.getStorage());
     }
 
     private static OnecLogProperties createPropertiesWithClickHouse() {

@@ -185,6 +185,22 @@ class AbstractClientHealthIndicatorTest {
         assertThat(indicator.snapshotForTest().getStatus()).isEqualTo(Status.UP);
     }
 
+    @Test
+    @DisplayName("Error в витке не убивает цикл обновления (#141)")
+    void errorInRefreshDoesNotKillTheCycle() throws Exception {
+        indicator = new TestIndicator();
+        indicator.failCheckTimes(1);
+        indicator.poisonSanitizeWithError(2);
+        indicator.start();
+
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AWAIT_MS);
+        while (indicator.snapshotForTest().getStatus() != Status.UP && System.nanoTime() < deadline) {
+            TimeUnit.MILLISECONDS.sleep(50);
+        }
+
+        assertThat(indicator.snapshotForTest().getStatus()).isEqualTo(Status.UP);
+    }
+
     /** Индикатор с управляемым поведением: клиент — просто счётчик созданий. */
     private static final class TestIndicator extends AbstractClientHealthIndicator<Object> {
 
@@ -193,6 +209,7 @@ class AbstractClientHealthIndicatorTest {
         private final AtomicBoolean failCreate = new AtomicBoolean();
         private final AtomicInteger failCheckRemaining = new AtomicInteger();
         private final AtomicInteger poisonSanitizeRemaining = new AtomicInteger();
+        private final AtomicInteger poisonSanitizeErrorRemaining = new AtomicInteger();
         private final AtomicReference<String> failCheckMessage = new AtomicReference<>("boom");
         private volatile CountDownLatch checkGate;
 
@@ -224,6 +241,11 @@ class AbstractClientHealthIndicatorTest {
         /** Ломает sanitizeMessage на первые {@code times} вызовов. */
         void poisonSanitize(int times) {
             poisonSanitizeRemaining.set(times);
+        }
+
+        /** Ломает sanitizeMessage через Error на первые {@code times} вызовов (#141). */
+        void poisonSanitizeWithError(int times) {
+            poisonSanitizeErrorRemaining.set(times);
         }
 
         void failCreate() {
@@ -279,6 +301,9 @@ class AbstractClientHealthIndicatorTest {
 
         @Override
         protected String sanitizeMessage(String message) {
+            if (poisonSanitizeErrorRemaining.getAndUpdate(remaining -> remaining > 0 ? remaining - 1 : 0) > 0) {
+                throw new AssertionError("sanitize threw Error");
+            }
             if (poisonSanitizeRemaining.getAndUpdate(remaining -> remaining > 0 ? remaining - 1 : 0) > 0) {
                 throw new IllegalStateException("sanitize blew up");
             }

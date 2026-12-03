@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -148,5 +151,44 @@ class ClickHouseClientTest {
                 () -> ClickHouseClient.validateDatabaseName(""));
         assertThrows(IllegalArgumentException.class,
                 () -> ClickHouseClient.validateDatabaseName("   "));
+    }
+
+    @ParameterizedTest
+    @DisplayName("encodeConnectionStringValue: закодированное значение состоит только из безопасных символов")
+    @ValueSource(strings = {
+            "pass;word", "p=a&s?s", "a%b", "a+b", "a b", "a#b", "a\\b", "a\"b", "a<b>", "a{b}",
+            "a|b", "a^b", "a`b", "пароль", "парольX;1",
+            "C:\\Сертификаты\\ca.p12"
+    })
+    void encodeConnectionStringValue_emitsOnlySafeCharacters(String raw) {
+        String encoded = ClickHouseClient.encodeConnectionStringValue(raw);
+
+        // Разделители нашего парсера, символы, на которых URI-парсер драйвера бросает Invalid URI,
+        // и '#', который молча обрезает значение вместе со всеми параметрами после него.
+        assertTrue(encoded.matches("[A-Za-z0-9\\-._~/:%]*"),
+                "encoded value contains a character that breaks one of the two parsers: " + encoded);
+    }
+
+    @ParameterizedTest
+    @DisplayName("encodeConnectionStringValue: значение восстанавливается UTF-8 percent-декодированием")
+    @ValueSource(strings = {
+            "pass;word", "p;a=s&w%o+r d", "a#b", "a\\b", "a\"b",
+            "пароль", "парольX;1",
+            "C:/Сертификаты/ca.p12"
+    })
+    void encodeConnectionStringValue_isReversible(String raw) {
+        String encoded = ClickHouseClient.encodeConnectionStringValue(raw);
+
+        // Драйвер декодирует параметры именно так (проверено на ClickHouseJdbcUrlParser 0.9.6):
+        // %D0%BF собирается обратно в UTF-8, а сырой '+' превратился бы в пробел.
+        assertEquals(raw, URLDecoder.decode(encoded, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    @DisplayName("encodeConnectionStringValue: обычный путь и пароль остаются читаемыми")
+    void encodeConnectionStringValue_leavesOrdinaryValuesIntact() {
+        assertEquals("/etc/ssl/certs/ca.p12", ClickHouseClient.encodeConnectionStringValue("/etc/ssl/certs/ca.p12"));
+        assertEquals("C:/certs/ca.jks", ClickHouseClient.encodeConnectionStringValue("C:/certs/ca.jks"));
+        assertEquals("Secret-Pass_1.0~x", ClickHouseClient.encodeConnectionStringValue("Secret-Pass_1.0~x"));
     }
 }

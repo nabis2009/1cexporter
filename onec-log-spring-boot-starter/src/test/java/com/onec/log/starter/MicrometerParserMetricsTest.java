@@ -1,5 +1,6 @@
 package com.onec.log.starter;
 
+import com.onec.log.model.ObjectType;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -94,6 +95,24 @@ class MicrometerParserMetricsTest {
                 .counter();
         assertThat(counter).isNotNull();
         assertThat(counter.count()).isEqualTo(2.0);
+    }
+
+    @Test
+    void recordReferenceMissingShouldIncrementCounterTaggedByFileAndType() {
+        String lgf = "/var/1c/srvinfo/reg_1541/uuid/1Cv8Log/1Cv8.lgf";
+        metrics.recordReferenceMissing(lgf, ObjectType.METADATA);
+        metrics.recordReferenceMissing(lgf, ObjectType.METADATA);
+        metrics.recordReferenceMissing(lgf, ObjectType.MAIN_PORTS);
+
+        Counter metadata = registry.find("onec.log.parser.references.missing")
+                .tag("file", lgf).tag("type", "metadata").counter();
+        assertThat(metadata).isNotNull();
+        assertThat(metadata.count()).isEqualTo(2.0);
+
+        Counter mainPorts = registry.find("onec.log.parser.references.missing")
+                .tag("file", lgf).tag("type", "main_ports").counter();
+        assertThat(mainPorts).isNotNull();
+        assertThat(mainPorts.count()).isEqualTo(1.0);
     }
 
     @Test

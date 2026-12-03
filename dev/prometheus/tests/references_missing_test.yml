@@ -1,0 +1,108 @@
+# promtool test rules — алерт на массовые отсутствующие ссылки в 1Cv8.lgf (#154).
+#
+# Ряд моделирует то, что отдаёт /actuator/prometheus: onec_log_parser_references_missing_total{file, type}
+# регистрируется лениво при первом промахе (MicrometerParserMetricsPrometheusContractTest).
+# Порог >= 10 за 15m с for: 5m отсекает редкие промахи исправной ИБ и ловит испорченный/урезанный .lgf.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Редкие промахи в исправной ИБ (1 -> 3) ниже порога 10 — алерт молчит.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="metadata"}'
+        values: '_x10 1x20 3x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+
+  # Всплеск на ленивом появлении ряда (первый сэмпл сразу 15 на 10-й минуте): вторая ветка
+  # «>= 10 и ряд моложе 15m» держит условие 5m -> алерт загорается на 15m и гаснет на 25m.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="metadata"}'
+        values: '_x10 15x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: &firing_meta
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              file: /var/1c/db/1Cv8Log/1Cv8.lgf
+              type: metadata
+            exp_annotations:
+              summary: "Массовые отсутствующие ссылки (metadata) в /var/1c/db/1Cv8Log/1Cv8.lgf"
+              description: "В 1Cv8.lgf не найдены ссылки типа metadata — события пишутся с пустым полем. Детали — WARN «Reference ... is not in»"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogParserReferencesMissing"
+      - eval_time: 24m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: *firing_meta
+      - eval_time: 25m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+
+  # Всплеск на существующем ряду (был 2, на 90-й минуте вырос до 17, +15 за 15m):
+  # срабатывает первая ветка increase(...[15m]) >= 10; после for: 5m (95m) горит, на 105m гаснет.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="metadata"}'
+        values: '2x89 17x30'
+    alert_rule_test:
+      - eval_time: 89m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 94m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: *firing_meta
+      - eval_time: 103m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: *firing_meta
+      - eval_time: 105m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+
+  # Короткий перезапуск Prometheus (дыра 30 минут < 1h) на старом ряду со значением 50:
+  # present_over_time(...[1h] offset 15m) защищает от ложного срабатывания.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="metadata"}'
+        values: '50x100 _x30 50x60'
+    alert_rule_test:
+      - eval_time: 136m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 145m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+      - eval_time: 160m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: []
+
+  # Изоляция по {file, type}: всплеск по metadata не поднимает алерт для users.
+  - interval: 1m
+    input_series:
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="metadata"}'
+        values: '_x10 15x40'
+      - series: 'onec_log_parser_references_missing_total{job="1cexporter",instance="app:8080",file="/var/1c/db/1Cv8Log/1Cv8.lgf",type="users"}'
+        values: '_x10 2x40'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: OnecLogParserReferencesMissing
+        exp_alerts: *firing_meta

@@ -1,3 +1,18 @@
+# Наборы меток, которые читают выражения ниже, закреплены со стороны Java контрактными тестами
+# onec-log-exporter/src/test/java/com/onec/log/exporter/metrics/ExportMetricsPrometheusContractTest.java
+# onec-log-manager/src/test/java/com/onec/log/manager/ManagerMetricsPrometheusContractTest.java
+# onec-log-spring-boot-starter/src/test/java/com/onec/log/starter/MicrometerParserMetricsPrometheusContractTest.java
+# onec-log-spring-boot-starter/src/test/java/com/onec/log/starter/MicrometerConverterMetricsPrometheusContractTest.java
+# Они ассертят по тексту экспозиции и падают, если ExportMetrics, ManagerMetrics,
+# MicrometerParserMetrics или MicrometerConverterMetrics сменит имя или набор тегов, ExportMetrics
+# превратит onec_log_spill_replay_duration_seconds из summary в гистограмму, счётчики потери
+# (events_lost_total, events_rejected_total) перестанут заводиться нулём при регистрации, счётчики
+# сброшенных символов и принудительных ротаций начнут регистрироваться заранее, а не при первом
+# событии, либо счётчики потери конвертера (failures, poison_skipped) — отдельно от прочих метров
+# файла. Тесты в tests/ пиннят правила к рукописным рядам и такой дрейф не ловят, а джоба
+# lint-prometheus-rules на коммит без изменений в dev/prometheus/** вообще не запускается — правя
+# метку здесь, правьте и там.
+
 groups:
   - name: onec-log-spill
     rules:
@@ -11,6 +26,9 @@ groups:
           description: "За последние 5 минут {{ $value | humanize }} событий ушли в disk spill буфер"
           runbook_url: "docs/RUNBOOKS.md#OnecLogSpillStarted"
 
+      # С 2.9 порог считается НА БУФЕР, а не на бэкенд: у каждого экспортёра свой каталог спилла и
+      # свой max-size-mb, поэтому gauge несут теги destination+exporter+qualifier. Прежняя запись
+      # продолжала бы матчиться (новые метки появляются с обеих сторон), но молча сменила бы смысл.
       - alert: OnecLogSpillBacklogGrowing
         expr: |
           deriv(onec_log_spill_pending_bytes[15m]) > 0
@@ -19,8 +37,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Backlog spill {{ $labels.destination }} растёт >15 мин"
-          description: "Pending spill bytes увеличиваются, replay не справляется"
+          summary: "Backlog spill {{ $labels.destination }}/{{ $labels.exporter }} растёт >15 мин"
+          description: "Pending spill bytes буфера увеличиваются, replay не справляется"
           runbook_url: "docs/RUNBOOKS.md#OnecLogSpillBacklogGrowing"
 
       - alert: OnecLogSpillBufferFull
@@ -33,24 +51,220 @@ groups:
           description: "Буфер достиг лимита max-size-mb, новые события DROPPED"
           runbook_url: "docs/RUNBOOKS.md#OnecLogSpillBufferFull"
 
-      - alert: OnecLogSpillReplayFailure
-        expr: |
-          rate(onec_log_events_spill_replayed_total[10m]) == 0
-          and onec_log_spill_pending_files > 0
-        for: 10m
+      # Точка отсчёта бюджета неизвестна: писателю не удалось перечислить свой каталог при
+      # создании, и до первого удачного замера max-size-mb каппирует только то, что он записал сам
+      # (ADR-0006).
+      #
+      # Окно 30m, а не 10m: частота тиков задаётся не только троттлингом досчёта (30 с), но и тем,
+      # кто вообще меряет. У простаивающего писателя досчёта нет — записей нет, — и единственный
+      # источник тиков это recalculateSize() из replay, то есть один тик на
+      # replay-interval-seconds.
+      #
+      # Что происходит, когда интервал догоняет окно, замерено promtool на поминутной сетке, а не
+      # выведено из выражения. Ряд-лесенка с равным шагом, окно 30m, for: 15m, наблюдение до 150-й
+      # минуты:
+      #   шаг 30 мин — одна вспышка, 45..59, дальше тишина;
+      #   шаг 40 мин — одна вспышка около 55-й минуты;
+      #   шаг 60 мин — не сработал ни разу.
+      # То есть алерт не «молчит» и не «мигает» предсказуемо: он даёт короткие вспышки, а может не
+      # дать ни одной, и точные границы зависят от того, как тики легли относительно окна.
+      # Единственное безопасное чтение — в этом режиме молчание алерта не говорит ничего о
+      # состоянии.
+      #
+      # Отсюда граница строгая: окно надёжно только при replay-interval-seconds СТРОГО меньше 1800.
+      # Инсталляциям с интервалом 1800 и выше окно надо поднимать вместе с ним; сама граница
+      # закреплена кейсом «тик ровно раз в 30 минут» в tests/spill_test.yml.
+      #
+      # Оговорка, а не дыра: пока писатель простаивает, бюджету и нечего недосчитывать — перерасход
+      # создаёт запись, а первая же запись даёт тик через досчёт в reserve(). Разреженный режим,
+      # ради которого окно и поднято, закрыт кейсом «тик раз в 15 минут» в tests/spill_test.yml.
+      - alert: OnecLogSpillSizeUnconfirmed
+        expr: increase(onec_log_spill_size_unconfirmed_total[30m]) > 0
+        for: 15m
         labels:
           severity: warning
         annotations:
-          summary: "Replay не прогрессирует для {{ $labels.destination }}"
-          description: "Pending файлы есть, но replay не успевает за 10 минут"
+          summary: "Spill buffer {{ $labels.destination }} не знает точку отсчёта бюджета"
+          description: "max-size-mb каппирует только записанное самим писателем; буфер может перерасти лимит на объём того, что уже лежало в каталоге"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillSizeUnconfirmed"
+
+      # С #112 правило смотрит на возраст самого старого удерживаемого батча, а не на
+      # rate(onec_log_events_spill_replayed_total). Прежняя форма глохла, пока другие буферы того же
+      # destination проигрывались, и не срабатывала вовсе после рестарта, если ни один файл ещё не
+      # проигран: счётчик регистрируется лениво, rate() по отсутствующему ряду пуст, а не ноль.
+      # Gauge регистрируется вместе с буфером и растёт, что бы ни происходило рядом, — отдельный
+      # алерт на каждый буфер. Порог 30 мин: одиночный безнадёжный батч карантин снимает за минуты
+      # (ADR-0008), так что горят долгий сбой хранилища и случаи, которые карантин не снимает быстро, —
+      # список причин в рунбуке. Выражение в одну строку — его подменяет канарейка в CI (форма до #112).
+      # Проверяется tests/spill_test.yml.
+      - alert: OnecLogSpillReplayFailure
+        expr: onec_log_spill_oldest_held_age_seconds > 1800
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replay не прогрессирует для {{ $labels.destination }}/{{ $labels.exporter }}"
+          description: "Батч в буфере спилла держит курсор дольше 30 минут"
           runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplayFailure"
+
+      # Непустой карантин: хранилище раз за разом отвергало батч, принимая другие, и replay отложил
+      # его (ADR-0008). Курсор отпущен, данные на диске до ttl-hours — это задача оператору, а не
+      # сбой, отсюда warning без for:. На gauge, а не на increase() счётчика: ряд есть с регистрации
+      # буфера, и алерт горит, пока карантин не разобран, а не одну вспышку. Файл прошлой сессии
+      # тоже считается — его тоже надо разобрать.
+      - alert: OnecLogSpillQuarantined
+        expr: onec_log_spill_quarantine_files > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Карантин спилла {{ $labels.destination }}/{{ $labels.exporter }} не пуст"
+          description: "Хранилище отвергает батч, принимая другие; курсор отпущен, батч ждёт оператора до ttl-hours"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogSpillQuarantined"
+
+  - name: onec-log-loss
+    rules:
+      # Безвозвратная потеря (#131). Любой рост — настоящая потеря: с 2.9 events.lost растёт, когда
+      # курсор уходит за батч, который не приняли ни хранилище, ни буфер спилла, а то, что следующая
+      # сессия перечитает, идёт в events.discarded (ADR-0012). На 2.8 тот же счётчик рос и на рестарте
+      # посреди сбоя хранилища, и правило горело бы critical на каждом — ставить его вместе с 2.9.
+      #
+      # Порог — любой рост, а не доля от exported: доля прячет потерю большой ИБ и вырождается, когда
+      # хранилище лежит целиком и exported стоит. Без for: потеря уже окончательна, ждать нечего. Окно
+      # 15m держит алерт после последней потери и не даёт ему мигать на пачках потерь раз в несколько
+      # минут. critical — как у OnecLogSpillBufferFull и OnecLogParserDataDropped.
+      #
+      # Ряд заводится нулём при регистрации экспортёра, поэтому increase() видит и первую потерю.
+      # Слепое пятно — одиночная потеря до первого скрейпа экспортёра, которого Prometheus ещё не видел:
+      # такой ряд приходит сразу ненулевым. Ветки «ненулевой ряд моложе окна», как у
+      # OnecLogParserDataDropped, нет намеренно: после простоя Prometheus дольше окна она подняла бы
+      # critical у каждого экспортёра, у которого когда-либо была потеря, — счётчик в процессе монотонен.
+      #
+      # Метки — destination и exporter, без qualifier: ИБ, которая пишет в два хранилища одного типа,
+      # даёт один ряд, и какое из них теряет, видно по журналу.
+      #
+      # Это не вся безвозвратная потеря. Мимо счётчика события теряются после доставки — отклонённые
+      # записи (OnecLogEventsRejected ниже) — и до экспортёра: принудительная ротация читателем
+      # (OnecLogReaderRotationForced ниже), сброс узла парсером (OnecLogParserDataDropped), ошибка
+      # конвертации и пропуск ядовитой записи конвертером (OnecLogConverterFailures и
+      # OnecLogConverterPoisonSkipped ниже). Проверяется tests/loss_test.yml.
+      - alert: OnecLogEventsLost
+        expr: increase(onec_log_events_lost_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Потеряны события {{ $labels.destination }}/{{ $labels.exporter }}"
+          description: "За 15 минут около {{ $value | humanize }} событий не приняли ни хранилище, ни буфер спилла, и курсор ушёл за них — из журнала они не перечитаются"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogEventsLost"
+
+      # Записи, которые OTLP-коллектор принял в запросе и явно отклонил (partial_success): батч доставлен,
+      # курсор ушёл за него, а какие записи отклонены, протокол не говорит — повторять нечего. Это
+      # потеря мимо events.lost, и без этого правила зелёный OnecLogEventsLost на Alloy лгал бы. Коллектор
+      # отклоняет записи по их данным (кривая отметка времени, слишком большой атрибут), и такие записи
+      # идут в каждом батче, пока не поправят данные или лимиты коллектора, — отсюда critical, как у
+      # потери. Окно, порог и отсутствие for — как у OnecLogEventsLost; ряд тоже заводится нулём, для
+      # каждого destination.
+      #
+      # Счётчик ведёт хранилище, а оно экспортёра не знает: метка одна, destination. Причину даёт ERROR
+      # «Alloy rejected N of M log records» с сообщением коллектора. Не путать с
+      # OnecLogCircuitBreakerRejecting: там хранилище вызова не видело. Проверяется tests/loss_test.yml.
+      - alert: OnecLogEventsRejected
+        expr: increase(onec_log_events_rejected_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.destination }} отклонил записи — события потеряны"
+          description: "Хранилище приняло запрос, но за 15 минут отклонило около {{ $value | humanize }} записей; повторить их нечем. Причина — ERROR «Alloy rejected N of M log records»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogEventsRejected"
+
+      # Ошибка конвертации (#136): событие журнала не стало записью, читатель пропустил его, и курсор
+      # ушёл дальше. Это битая или пустая дата, узел короче 17 полей, ошибка разбора и неожиданное
+      # исключение конвертера. Записи из битого .lgp не вернуть ничем, ошибку конвертера — реэкспортом
+      # после исправления, но потеря в любом случае окончательна, отсюда critical, как у
+      # OnecLogEventsLost. Окно, порог и отсутствие for — тоже как у него. Error сюда не входит (#140),
+      # сбой разрешения ссылок — не прочитался .lgf, его нет, поставщик ссылок бросил исключение — тоже
+      # (#147): на них сессия отказывает, событие перечитывается, и в обычном режиме горит
+      # OnecLogExportersFailing (в режиме архива — слепое пятно гейджа, см. комментарий к алерту ниже).
+      #
+      # Ряд по файлу заводится нулём вместе с прочими метрами файла, обычно на первом
+      # сконвертированном событии, поэтому increase() видит первую ошибку
+      # (MicrometerConverterMetricsPrometheusContractTest). Слепое пятно — ошибка на первой же
+      # конвертации файла в процессе: ряд тогда приходит сразу ненулевым. То же после вытеснения
+      # метров файла из кеша (больше тысячи файлов): ряд заводится заново, и ошибка на первом вызове
+      # после вытеснения может пройти мимо. Ветки «ненулевой ряд моложе окна» нет по той же причине,
+      # что у OnecLogEventsLost, и рядов здесь больше — до тысячи файлов.
+      #
+      # Метка file — имя файла без пути, а имена .lgp у разных ИБ совпадают: ряд у них общий, и ИБ
+      # видна только в журнале — в MDC строки конвертера. Счёт — по попыткам: событие, перечитанное
+      # до того, как курсор сохранили за ним, считается снова. Проверяется tests/converter_test.yml.
+      - alert: OnecLogConverterFailures
+        expr: increase(onec_log_converter_failures_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Конвертер потерял события файла {{ $labels.file }}"
+          description: "Событие журнала не сконвертировано и пропущено, курсор ушёл за него. ИБ, позиция и причина — WARN «Failed to convert event» или «Skipping malformed event», ERROR «Unexpected error converting event»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogConverterFailures"
+
+      # Ядовитая запись: разрешение ссылок на этом событии раз за разом упиралось в таймаут, и после
+      # MAX_POISON_RESTARTS перезапусков сессии конвертер пропустил его намеренно, чтобы экспорт не
+      # стоял. Событие потеряно, но, в отличие от битой записи, его можно вернуть ручным реэкспортом,
+      # когда причина таймаута снята. critical, окно, порог, метка file и счёт по попыткам — как у
+      # OnecLogConverterFailures: ядовитую позицию менеджер помнит в памяти, и событие, перечитанное до
+      # того, как курсор сохранили за ним, пропускается и считается снова.
+      #
+      # Слепого пятна первого сэмпла здесь практически нет: пропуску предшествуют таймауты на том же
+      # файле, и каждый заводит его метры, так что ряд к пропуску уже снят нулём
+      # (MicrometerConverterMetricsPrometheusContractTest). Проверяется tests/converter_test.yml.
+      - alert: OnecLogConverterPoisonSkipped
+        expr: increase(onec_log_converter_poison_skipped_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Пропущена ядовитая запись в файле {{ $labels.file }}"
+          description: "Разрешение ссылок на событии раз за разом упиралось в таймаут, и событие пропущено, курсор ушёл за него. ИБ и позиция — ERROR «Skipping poison event»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogConverterPoisonSkipped"
+
+      # Принудительная ротация .lgp (#145): при появлении нового .lgp читатель дочитывает старый до
+      # чистого конца потока, но не дольше onec.log.rotation-drain-timeout-ms (по умолчанию 2000 мс).
+      # Если старый файл всё ещё пишется дольше этого таймаута, читатель переключается принудительно,
+      # и события, дописанные в старый файл после переключения, потеряны безвозвратно. Счётчик
+      # считает переключения, а не события (объём потерь неизвестен), отсюда critical без for — как у
+      # остальных правил группы.
+      #
+      # Ряд по файлу регистрируется лениво, на первом срабатывании (rotationCountersCache), и
+      # принудительная ротация бывает у файла один раз — при уходе с него. Обычный increase() не
+      # увидел бы её никогда: первый и единственный инкремент ловит вторая ветка «ненулевой ряд
+      # моложе 15 минут», по образцу OnecLogParserDataDropped. Окно 15m держит алерт 15 минут с
+      # рождения ряда, как у остальных правил группы; present_over_time(...[1h] offset 15m) защищает
+      # от ложного срабатывания при коротком пропуске скрейпа или перезапуске Prometheus (< 1h).
+      # Если принудительная ротация случится на одноимённом файле другой ИБ, второй инкремент ловит
+      # первая ветка increase(...[15m]) > 0.
+      #
+      # Оговорка: при простое Prometheus на час и больше существующий ненулевой ряд временно выглядит
+      # молодым и поднимает алерт ложно; сверка — WARN «Old .lgp '…' is still being written» в логе.
+      # Метка file — имя файла без пути, ряд общий у одноимённых файлов разных ИБ; ИБ видна в MDC
+      # строки WARN. Счётчики живут в Caffeine-кеше (до 1000 файлов). Проверяется
+      # tests/rotation_test.yml, счётчик — MicrometerParserMetricsPrometheusContractTest.
+      - alert: OnecLogReaderRotationForced
+        expr: |
+          increase(onec_log_reader_rotation_forced_total[15m]) > 0
+          or ((onec_log_reader_rotation_forced_total > 0)
+              unless present_over_time(onec_log_reader_rotation_forced_total[1h] offset 15m))
+        labels:
+          severity: critical
+        annotations:
+          summary: "Принудительная ротация .lgp — хвост файла {{ $labels.file }} потерян"
+          description: "Старый .lgp ещё писался дольше onec.log.rotation-drain-timeout-ms при переключении на новый; события, дописанные после переключения, потеряны. ИБ — WARN «Old .lgp ... is still being written»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogReaderRotationForced"
 
   - name: onec-log-regression
     rules:
+      # Таймер публикуется как summary (publishPercentiles без publishPercentileHistogram):
+      # есть серии {quantile="0.5|0.95|0.99"}, _count и _sum, но НЕТ ни одной _bucket.
+      # histogram_quantile(..._bucket) поэтому никогда ничего не возвращал, и алерт был мёртв.
+      # Читаем уже опубликованный квантиль; гистограмму не включаем — десятки `le`-серий на
+      # таймер ради алерта, которому достаточно p95. Проверяется tests/regression_test.yml.
       - alert: OnecLogSpillReplaySlow
-        expr: |
-          histogram_quantile(0.95,
-            rate(onec_log_spill_replay_duration_seconds_bucket[10m])) > 5
+        expr: onec_log_spill_replay_duration_seconds{quantile="0.95"} > 5
         for: 15m
         labels:
           severity: warning
@@ -69,20 +283,22 @@ groups:
           description: "Увеличить onec.log.metrics.max-tracked-exporters или оптимизировать число экспортёров"
           runbook_url: "docs/RUNBOOKS.md#OnecLogMetricsCardinalityOverflow"
 
-      - alert: OnecLogCircuitBreakerMeterLeak
-        expr: count by(name)(onec_log_circuit_breaker_state) > 1
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "CB '{{ $labels.name }}' имеет >1 Gauge → утечка меток"
-          description: "CircuitBreaker.close() не удалил метрики — регрессия, рассмотреть rollback коммита f55a756b"
-          runbook_url: "docs/RUNBOOKS.md#OnecLogCircuitBreakerMeterLeak"
-
+      # queue_blocked несёт только exporter, events_exported — destination+exporter, поэтому
+      # голый `and` не находил ни одной пары и алерт был мёртв. Обе стороны сворачиваются к
+      # (job, instance, exporter): именно `sum by`, а не только `on` — один exporter может писать
+      # в несколько destination, и без свёртки порог `< 100` считался бы на серию, а не на
+      # экспортёр. Серия events_exported без метки exporter в сервере не появляется: безымянную
+      # ветку ExportMetrics.recordExport(destination, count, durationMs) выбирает только
+      # EventLogExporter с exportContext == null, а ExportersManager всегда передаёт контекст с
+      # databaseName. Полагаться тут на Micrometer нельзя: при расхождении наборов тегов он не
+      # падает и не глушит вторую серию — PrometheusMeterRegistry выкладывает в /actuator/prometheus
+      # обе, и {destination}, и {destination,exporter}, а `sum by (exporter)` просто потеряет
+      # первую. Проверяется tests/regression_test.yml.
       - alert: OnecLogThreadStarvation
         expr: |
-          rate(onec_log_queue_blocked_total[5m]) > 10
-          and rate(onec_log_events_exported_total[5m]) < 100
+          sum by (job, instance, exporter) (rate(onec_log_queue_blocked_total[5m])) > 10
+          and on (job, instance, exporter)
+          sum by (job, instance, exporter) (rate(onec_log_events_exported_total[5m])) < 100
         for: 10m
         labels:
           severity: warning
@@ -90,3 +306,167 @@ groups:
           summary: "Producer blocked, writers idle — возможен pinning на carrier"
           description: "Проверить JFR на jdk.VirtualThreadPinned; при подтверждении — rollback коммита d7fc7e59"
           runbook_url: "docs/RUNBOOKS.md#OnecLogThreadStarvation"
+
+  - name: onec-log-storage
+    rules:
+      # Circuit breaker хранилища отвергает вызовы экспортёра (#115, ADR-0011): батч, который он не
+      # пропустил к хранилищу, уходит в спилл, а без спилла теряется. Сигнал — отвергнутые вызовы, а
+      # не гейдж состояния. Сырой OPEN без вызова не кончается (таймера нет, ADR-0009), и на
+      # простаивающем экспортёре гейдж показывает 1 часами и после того, как хранилище ожило; HALF_OPEN
+      # при ответе 4xx на батч из буфера держится штатно (ADR-0009). Отвергнутых вызовов нет ни там,
+      # ни там: replay не зовёт хранилище, пока проба читает OPEN, и идёт по файлам по одному, —
+      # отвергается свежая запись. exporter!="" отсекает circuit breaker сервисов запросов (*-query):
+      # у них одна метка name. Счётчик регистрируется привязкой сессии до первого вызова, поэтому
+      # increase() видит и первый отвергнутый вызов. Проверяется tests/storage_test.yml.
+      - alert: OnecLogCircuitBreakerRejecting
+        expr: increase(onec_log_circuit_breaker_calls_total{outcome="rejected", exporter!=""}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CB {{ $labels.destination }}/{{ $labels.exporter }} отвергает запись"
+          description: "Circuit breaker хранилища отвергает запись экспортёра: батчи уходят в спилл, а без спилла теряются"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogCircuitBreakerRejecting"
+
+      # Сбои сохранения курсора при живой сессии (#146): CursorWatermarkPersister повторяет
+      # неудачный водяной знак каждые 5 с и считает каждую попытку в onec_log_cursor_failures_total{destination}.
+      # После #138 счётчик работает у всех восьми бэкендов (включая файловые курсоры) и пре-сидится
+      # нулём при старте экспортёра (ExportMetricsPrometheusContractTest), поэтому ветка «молодой ряд»
+      # не нужна. Порог > 0 с for: 5m пропускает одиночный таймаут/сбой сети и будит при устойчивом
+      # росте отставания курсора (после рестарта — дубли, объём которых растёт со временем).
+      # Если вместе с этим горят OnecLogSpillStarted / OnecLogCircuitBreakerRejecting — лежит всё
+      # хранилище; если горит только этот алерт — сломана именно подсистема курсора (таблица/индекс/
+      # каталог курсора). ИБ и причина — в MDC строки WARN персистера. Проверяется tests/cursor_test.yml.
+      - alert: OnecLogCursorFailures
+        expr: increase(onec_log_cursor_failures_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ошибки сохранения курсора для {{ $labels.destination }}"
+          description: "Неудачные попытки сохранения курсора продолжаются больше 5 минут; при рестарте события после последнего курсора будут перечитаны (дубли). ИБ и причина — WARN в журнале"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogCursorFailures"
+
+  - name: onec-log-manager
+    rules:
+      # Экспортёры в отказе: работа есть, не идёт, причина известна (GLOSSARY.md). Кто именно —
+      # дашборд и /api/status; меток у гейджа нет намеренно, имя экспортёра или текст причины в
+      # метке — неограниченная кардинальность (ADR-0004).
+      #
+      # warning, а не critical: при отказе события не теряются — остаются в .lgp и доедут после
+      # починки. for: 5m пережидает правку хранилища оператором.
+      #
+      # Слепое пятно — отказ спустя ЗАМЕТНОЕ время после того, как сессия дошла до работы (прочитала
+      # курсор и открыла журнал), повторяющийся в каждой сессии: такой экспортёр числится в отказе
+      # только до следующей дошедшей до работы сессии, то есть на паузу повторной попытки — от
+      # restart-delay-sec (5 с) до max-restart-delay-sec (300 с). Пока пауза короче `for`, ряд
+      # мигает, `for` не набирается, алерт молчит. На потолке пауза равна `for`, и исход решает фаза
+      # скрейпа (замерено promtool): 20 сэмплов единицы во вспышке — молчит, 21 — загорается на один
+      # тик в конце каждой вспышки, а провал между вспышками, не попавший в скрейп, сливает их, и
+      # алерт горит. Известные пути к такому отказу — узел журнала больше лимита буфера в режиме
+      # архива (onec.log.load-archive), его ловит OnecLogParserDataDropped ниже, и Error конвертера
+      # в режиме архива (#150), у которого отдельного алерта нет и при котором до события повторно
+      # отправляется всё, что лежит перед ним. Опора для случаев без отдельного алерта —
+      # onec_log_manager_exporters_errors_total (держится, пока неудачная сессия короче ~1,5 мин;
+      # условие для неё в рунбуке и в tests/manager_errors_condition_test.yml). Отказы конфигурации, конструктора
+      # хранилища (в том числе при недоступном ClickHouse) и чтения курсора (недоступные
+      # Elasticsearch и OpenSearch) случаются раньше, чем сессия дойдёт до работы, и ряд держится
+      # без провалов. В обычном режиме тот же узел отказывает сразу после этой точки, причина снята
+      # лишь на мгновение, и ряд практически держится (ADR-0004, п. 3). Проверяется
+      # tests/manager_test.yml.
+      #
+      # Разбор — docs/RUNBOOKS.md: раздел по runbook_url и «Данные из информационной базы не
+      # приезжают».
+      - alert: OnecLogExportersFailing
+        expr: onec_log_manager_exporters_failing > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Экспортёры в отказе: {{ $value }}"
+          description: "События из информационных баз не доезжают до хранилища. Имена и причины — дашборд и /api/status"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogExportersFailing"
+
+      # Постоянный сбой чтения или разбора 1CV8Clst.lst (#162): наблюдатель жив, но держит прежний
+      # снимок, и добавленные/удалённые ИБ не подхватываются до починки файла. Отдельно от
+      # watchersDead: наблюдение за каталогом работает и восстановится само при первом успешном чтении.
+      # Тегов нет (путь каталога — высокая кардинальность и утечка путей ФС, #103). Проверяется
+      # tests/manager_test.yml, гейдж — ManagerMetricsPrometheusContractTest.
+      - alert: OnecLogClusterReadFailed
+        expr: onec_log_manager_watchers_read_failed > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Сбой чтения 1CV8Clst.lst у {{ $value }} наблюдателей кластера"
+          description: "Последнее чтение 1CV8Clst.lst завершилось ошибкой; новые и удалённые ИБ не подхватываются до исправления файла. Каталог и причина — ERROR в журнале сервера"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogClusterReadFailed"
+
+  - name: onec-log-parser
+    rules:
+      # Узел журнала больше лимита буфера: парсер сбросил накопленные данные узла, чтобы не уронить
+      # процесс по памяти. Это и потеря данных — символы узла событиями не станут, — и вставший
+      # экспорт: сессия падает на узле в каждой попытке, и события после него не доедут, пока файл
+      # не выведут из работы. Узел бывает и в словаре 1Cv8.lgf (#147): метка file у него — полный
+      # путь к .lgf, а лечится только сам .lgf. Разбор — docs/RUNBOOKS.md, раздел по runbook_url.
+      #
+      # Отдельно от OnecLogExportersFailing, потому что тот такой отказ ловит не всегда. В обычном
+      # режиме узел лежит прямо на курсоре, сессия падает сразу после того, как дошла до работы, и
+      # гейдж причину практически держит. В режиме архива (onec.log.load-archive) сессия читает
+      # журнал с начала и доходит до узла через всё, что перед ним: причина видна лишь на паузу
+      # повторной попытки, гейдж мигает, и тот алерт молчит (ADR-0004, п. 3).
+      #
+      # Счётчик растёт на каждой неудачной попытке. Окно 1h держит алерт между попытками, пока они
+      # чаще раза в час, и гасит его через час после последней — когда файл выведен из работы.
+      # Попытка дольше часа (очень большой архив) гасит алерт до следующей. Рестарт процесса тоже
+      # может оставить незамеченной одну попытку: ряд уходит вместе с реестром, и если до рестарта
+      # сброс был ровно один и больше часа назад, новый процесс заводит ряд с тем же значением —
+      # роста нет, ряд не молодой, и алерт ждёт следующей попытки.
+      #
+      # Вторая ветка выражения — ненулевой ряд моложе часа: счётчик по файлу регистрируется при
+      # первом сбросе и сразу с ненулевым значением, а increase() по одному сэмплу роста не видит,
+      # так что без неё первый сброс остался бы незамеченным до следующей попытки. «> 0» — чтобы
+      # ряд, заведённый с нулём до всякого сброса, critical не поднимал: сегодня так не бывает
+      # (MicrometerParserMetricsPrometheusContractTest), но правило от этого не зависит.
+      #
+      # «Моложе часа» — ни одного сэмпла за час до окна. present_over_time пропускает метки
+      # устаревания, поэтому пропуск скрейпа или короткий перезапуск Prometheus ряд молодым не
+      # делают; сравнение с «X offset 1h» делало — сэмпл часовой давности оно ищет в окне поиска
+      # в 5 минут, и любой провал там через час поднимал critical. Молодым выглядит только ряд,
+      # пропавший из данных Prometheus на час и больше (простой Prometheus, потеря его хранилища):
+      # тогда алерт поднимается ложно, сверка — WARN «Discarded N buffered characters» в логе.
+      # critical — как у OnecLogSpillBufferFull: данные потеряны безвозвратно. Проверяется
+      # tests/parser_test.yml, счётчик — MicrometerParserMetricsPrometheusContractTest.
+      - alert: OnecLogParserDataDropped
+        expr: |
+          increase(onec_log_parser_data_dropped_characters_total[1h]) > 0
+          or ((onec_log_parser_data_dropped_characters_total > 0)
+              unless present_over_time(onec_log_parser_data_dropped_characters_total[1h] offset 1h))
+        labels:
+          severity: critical
+        annotations:
+          summary: "Парсер отбросил узел журнала больше лимита буфера: {{ $labels.file }}"
+          description: "Символы узла потеряны, экспорт после него стоит. Путь и позицию узла даёт WARN «Discarded N buffered characters»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogParserDataDropped"
+
+      # Массовые отсутствующие ссылки в 1Cv8.lgf (#154): события при этом не теряются, но пишутся
+      # с пустыми полями (пользователь, компьютер, метаданные и т. п.). Единичные промахи бывают и
+      # у исправной ИБ (например, после «Сократить журнал»), поэтому порог >= 10 за 15m с for: 5m
+      # (severity: warning) отсекает шум и ловит повреждённый/урезанный .lgf.
+      #
+      # Счётчик регистрируется лениво при первом промахе (MicrometerParserMetricsPrometheusContractTest),
+      # поэтому вторая ветка «ряд >= 10 и моложе 15 минут» ловит всплеск уже с первого скрейпа, а
+      # present_over_time(...[1h] offset 15m) защищает от ложного срабатывания при коротком простое
+      # Prometheus (< 1h). Проверяется tests/references_missing_test.yml.
+      - alert: OnecLogParserReferencesMissing
+        expr: |
+          increase(onec_log_parser_references_missing_total[15m]) >= 10
+          or ((onec_log_parser_references_missing_total >= 10)
+              unless present_over_time(onec_log_parser_references_missing_total[1h] offset 15m))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Массовые отсутствующие ссылки ({{ $labels.type }}) в {{ $labels.file }}"
+          description: "В 1Cv8.lgf не найдены ссылки типа {{ $labels.type }} — события пишутся с пустым полем. Детали — WARN «Reference ... is not in»"
+          runbook_url: "docs/RUNBOOKS.md#OnecLogParserReferencesMissing"

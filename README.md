@@ -128,7 +128,7 @@ services:
 
 | Образ | Dockerfile | Назначение |
 |---|---|---|
-| **Docker Hub** `nabi911/onec-log-server` | генерируется в CI (stage `build-image`) | Готовый серверный образ, публикуется в реестр. Теги: `latest`, `beta`/`develop`, `<version>`. Только `linux/amd64` |
+| **Docker Hub** `nabi911/onec-log-server` | генерируется в CI (stage `build-image`) | Готовый серверный образ, публикуется в Harbor и автоматически реплицируется в Docker Hub вместе с cosign-подписями. Теги: `latest`, `beta`/`develop`, `<version>` (напр. `2.8.0`). Только `linux/amd64` |
 | JVM server | `Dockerfile` | Основной серверный образ (`eclipse-temurin:25-jre`) |
 | Native CLI | `Dockerfile.native-linux` | Нативный CLI-бинарник (`distroless/base-debian12:nonroot`) |
 | CI Release | `Dockerfile.ci-release` | CI-образ для сборки и релиза |
@@ -156,6 +156,20 @@ docker compose -f compose.dev.yaml up -d                      # запуск в�
 *   **Java Runtime Environment (JRE):** Версия 25 или выше.
 *   **1С:Предприятие:** Доступ к файлам журналов (`.lgp`, `.lgf`).
 *   **Docker:** (Опционально) для контейнеризированного запуска.
+
+### Проверенные версии хранилищ
+
+Интеграционные тесты (`TestContainerImages`), smoke-стенд (`smoke-test/compose.smoke-test.yaml`) и dev-стенд (`dev/compose.dev.yaml`) выровнены на один набор версий:
+
+| Хранилище | Проверенная версия | Клиент / протокол |
+|---|---|---|
+| **ClickHouse** | `25.8` | `clickhouse-jdbc` 0.10.0 |
+| **Elasticsearch** | `9.3.1` | `elasticsearch-java` 9.2.4 |
+| **OpenSearch** | `3.5.0` | `opensearch-java` 3.6.0 |
+| **Logstash** | `9.3.1` | TCP JSON Lines |
+| **Grafana Loki** | `3.6.7` | HTTP Push API (`/loki/api/v1/push`) |
+| **Grafana Alloy** | `v1.13.0` | OTLP HTTP Protobuf |
+| **VictoriaLogs** | `v1.48.0` | HTTP JSON Lines (`/insert/jsonline`) |
 
 ## 🛠 Установка
 

@@ -131,8 +131,11 @@ class ElasticSearchStorageFailoverIntegrationTest {
         Throwable cause = ex instanceof ExecutionException ? ex.getCause() : ex;
         assertTrue(cause instanceof ElasticSearchStorageException,
                 "Should throw ElasticSearchStorageException when all nodes are unavailable, got: " + cause.getClass());
-        assertTrue(cause.getMessage().contains("Failed to connect"),
-                "Exception message should mention connection failure");
+        // GitLab #122: connecting is part of each write attempt, so the write fails once its attempts run out,
+        // with the connection failure as the cause.
+        assertNotNull(cause.getCause(), "Exception should carry the connection failure as its cause");
+        assertTrue(cause.getCause().getMessage().contains("Failed to connect"),
+                "Exception cause should mention connection failure, got: " + cause.getCause());
     }
 
     @Test

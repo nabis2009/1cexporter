@@ -200,8 +200,11 @@ class MockLogFileGeneratorTest {
                     .generate(path);
 
             String content = Files.readString(path, StandardCharsets.UTF_8);
-            assertTrue(content.contains("20240115100000"));
-            assertTrue(content.contains("\"Test comment\""));
+            String expectedDateHex = MockLogFileGenerator.toTransactionDateHex(dateTime);
+            String expectedEvent = "{20240115100000,N,{" + expectedDateHex
+                    + ",0},1,2,3,0,4,I,\"Test comment\",0,{},\"\",0,0,0,0}";
+            assertTrue(content.contains(expectedEvent),
+                    "Expected real 1C unquoted scalar fields, got:\n" + content);
         }
     }
 }

@@ -13,4 +13,9 @@ public class PersistenceException extends RuntimeException {
     public PersistenceException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    /** For refusals that have no underlying failure to report — the write was never attempted. */
+    public PersistenceException(String message) {
+        super(message);
+    }
 }

@@ -13,6 +13,13 @@ import java.util.Locale;
  * 2. Environment Variables (ONEC_LOG_...)
  * 3. Configuration File (onec-log-cli.json)
  * 4. Hardcoded Defaults (handled by Picocli if this provider returns null)
+ *
+ * <p>The key is derived from the option name alone, so the mapping is open-ended: every option a
+ * command declares claims an {@code ONEC_LOG_*} name whether or not anyone meant it to. The two
+ * options {@code mixinStandardHelpOptions} adds are therefore excluded — {@code ONEC_LOG_VERSION} is
+ * a plausible variable to meet in a CI environment, and a value like {@code 2.9.0} is not a boolean,
+ * so picocli would reject it during parsing and no command would run. See
+ * {@code StandardHelpOptionsDefaultIsolationTest}.
  */
 @Component
 public class SmartDefaultProvider implements CommandLine.IDefaultValueProvider {
@@ -30,6 +37,10 @@ public class SmartDefaultProvider implements CommandLine.IDefaultValueProvider {
         }
 
         OptionSpec option = (OptionSpec) argSpec;
+        if (option.usageHelp() || option.versionHelp()) {
+            return null;
+        }
+
         // Get the longest name and strip dashes (e.g., "--ch-url" -> "ch-url")
         String optionName = stripPrefix(option.longestName());
 

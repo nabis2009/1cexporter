@@ -6,6 +6,7 @@ import com.onec.log.converter.EventPresentationMapper;
 import com.onec.log.core.CancellationToken;
 import com.onec.log.core.EventLogExporterSettings;
 import com.onec.log.core.EventLogReader;
+import com.onec.log.manager.watch.FolderWatchHub;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.parser.reader.ParserMetrics;
@@ -24,7 +25,7 @@ public class EventLogReaderAdapter implements EventLogReader {
     }
 
     /**
-     * Creates an adapter with all optional dependencies.
+     * Creates an adapter with all optional dependencies; the reader creates its own folder watch.
      *
      * @param settings exporter settings
      * @param position resume position, may be null
@@ -37,6 +38,26 @@ public class EventLogReaderAdapter implements EventLogReader {
                                  @Nullable EventLogConverter converter, @Nullable ParserMetrics parserMetrics,
                                  @Nullable ConverterMetrics converterMetrics,
                                  @Nullable EventPresentationMapper presentationMapper) {
+        this(settings, position, converter, parserMetrics, converterMetrics, presentationMapper, null);
+    }
+
+    /**
+     * Creates an adapter whose reader watches its log folder through a shared folder watch.
+     *
+     * @param settings exporter settings
+     * @param position resume position, may be null
+     * @param converter optional external converter
+     * @param parserMetrics optional parser metrics
+     * @param converterMetrics optional converter metrics
+     * @param presentationMapper optional shared presentation mapper
+     * @param folderWatch the process-wide folder watch, owned by the caller; {@code null} — the reader creates its
+     *                    own
+     */
+    public EventLogReaderAdapter(EventLogExporterSettings settings, EventLogPosition position,
+                                 @Nullable EventLogConverter converter, @Nullable ParserMetrics parserMetrics,
+                                 @Nullable ConverterMetrics converterMetrics,
+                                 @Nullable EventPresentationMapper presentationMapper,
+                                 @Nullable FolderWatchHub folderWatch) {
         EventLogReaderSettings readerSettings = new EventLogReaderSettings();
         readerSettings.setLogFolder(settings.getLogFolder());
         readerSettings.setLiveMode(!settings.isLoadArchive());
@@ -45,6 +66,8 @@ public class EventLogReaderAdapter implements EventLogReader {
         readerSettings.setRotationDrainTimeoutMs(settings.getRotationDrainTimeoutMs());
         readerSettings.setTimeZone(settings.getTimeZone());
         readerSettings.setReferenceResolutionTimeoutSec(settings.getReferenceResolutionTimeoutSec());
+        readerSettings.setLgfCacheMaxSize(settings.getLgfCacheMaxSize());
+        readerSettings.setLgfCacheTtlSec(settings.getLgfCacheTtlSec());
         readerSettings.setPoisonPositions(settings.getPoisonPositions());
 
         if (settings.getSkipEventsBeforeDate() != null) {
@@ -59,7 +82,8 @@ public class EventLogReaderAdapter implements EventLogReader {
             readerSettings.getItemId().set(position.getId());
         }
 
-        this.delegate = new EventLogFileReader(readerSettings, converter, parserMetrics, converterMetrics, presentationMapper);
+        this.delegate = new EventLogFileReader(readerSettings, converter, parserMetrics, converterMetrics,
+                presentationMapper, folderWatch);
     }
 
     @Override

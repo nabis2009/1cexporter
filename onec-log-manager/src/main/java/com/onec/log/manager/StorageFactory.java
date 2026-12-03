@@ -23,7 +23,14 @@ public interface StorageFactory {
      * Creates a storage writer, additionally supplying the per-exporter isolation discriminator
      * (see {@code ExporterKey#storageQualifier()}). Backends thread it into their settings so that
      * several exporters sharing a {@code dataBaseName} stay isolated (cursor id, document id, stream
-     * labels, file name). The default implementation ignores the qualifier for backward compatibility.
+     * labels, file name, <b>spill buffer directory</b>). The default implementation ignores the
+     * qualifier for backward compatibility.
+     *
+     * <p><b>Isolation is a property of this overload only.</b> {@link #createStorage(String)},
+     * {@link #createStorage(String, String)} and {@link #createStorages(String, List)} supply no
+     * qualifier, so every one of their callers shares a single spill buffer per
+     * {@code (backend type, dataBaseName)} pair — {@code storageId} cannot stand in for the qualifier,
+     * because the same id is reused across info bases and that is precisely what breaks the isolation.
      *
      * @param dataBaseName     target database name
      * @param storageId        storage backend configuration id, or {@code null} for the active storage
@@ -46,6 +53,8 @@ public interface StorageFactory {
      * which regresses the per-backend gap-free RPO model introduced in 2.5. Use the singular
      * {@link #createStorage(String, String, String)} instead.
      */
+    // removal: method itself is deprecated for removal in 3.0 together with CompositeEventLogWriter.
+    @SuppressWarnings("removal")
     @Deprecated(since = "2.6.1", forRemoval = true)
     default EventLogWriter createStorages(String dataBaseName, List<String> storageIds) {
         if (storageIds == null || storageIds.size() <= 1) {

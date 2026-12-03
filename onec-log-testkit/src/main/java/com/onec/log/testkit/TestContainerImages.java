@@ -2,18 +2,23 @@ package com.onec.log.testkit;
 
 import org.testcontainers.utility.DockerImageName;
 
+/**
+ * Central catalog of Docker images used by Testcontainers IT/E2E suites.
+ *
+ * <p>Image tags are kept aligned with {@code smoke-test/compose.smoke-test.yaml} and
+ * {@code dev/compose.dev.yaml} (enforced by {@code TestContainerImagesTest}).
+ */
 public final class TestContainerImages {
 
     private static final String CLICKHOUSE_PATH = "clickhouse/clickhouse-server";
-    private static final String CLICKHOUSE_TAG = "23.8";
+    private static final String CLICKHOUSE_TAG = "25.8";
     private static final String ELASTICSEARCH_PATH = "elasticsearch/elasticsearch";
-    private static final String ELASTICSEARCH_TAG = "9.2.2";
-    private static final String ELASTICSEARCH_FAILOVER_TAG = "9.0.2";
+    private static final String ELASTICSEARCH_TAG = "9.3.1";
     private static final String ELASTIC_REGISTRY = "docker.elastic.co";
     private static final String OPENSEARCH_PATH = "opensearchproject/opensearch";
-    private static final String OPENSEARCH_TAG = "3.4.0";
+    private static final String OPENSEARCH_TAG = "3.5.0";
     private static final String LOGSTASH_PATH = "logstash/logstash";
-    private static final String LOGSTASH_TAG = "9.2.5";
+    private static final String LOGSTASH_TAG = "9.3.1";
     private static final String LOKI_PATH = "grafana/loki";
     private static final String LOKI_TAG = "3.6.7";
     private static final String ALLOY_PATH = "grafana/alloy";
@@ -40,7 +45,7 @@ public final class TestContainerImages {
     }
 
     public static DockerImageName elasticsearchFailover() {
-        return resolveImage(PROXY_DOCKER_ELASTIC, ELASTIC_REGISTRY, ELASTICSEARCH_PATH, ELASTICSEARCH_FAILOVER_TAG, null);
+        return elasticsearch();
     }
 
     public static DockerImageName opensearch() {

@@ -1,0 +1,111 @@
+# promtool test rules — алерт на вызовы, отвергнутые circuit breaker хранилища (#115).
+#
+# Ряды моделируют то, что с #115 отдаёт /actuator/prometheus: метры circuit breaker хранилища
+# публикует сессия экспортёра под метками name+destination+exporter+qualifier, а circuit breaker
+# сервисов запросов (*-query) — только под name. Счётчик calls{outcome="rejected"} регистрируется
+# привязкой сессии до первого вызова, поэтому ряд начинается с нуля.
+# Интервал 15s совпадает с evaluation_interval из prometheus.yml.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Отвергнутый вызов каждые 15 с с 1-й по 21-ю минуту: алерт горит с 6:00 (5 мин после первого)
+  # до 25:30, через 4,5 мин после последнего гаснет.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="loki-storage",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718",outcome="rejected"}'
+        values: '0x3 1+1x80 81x80'
+    alert_rule_test:
+      - eval_time: 5m45s
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              name: loki-storage
+              destination: loki
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+              outcome: rejected
+            exp_annotations:
+              summary: "CB loki/db отвергает запись"
+              description: "Circuit breaker хранилища отвергает запись экспортёра: батчи уходят в спилл, а без спилла теряются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogCircuitBreakerRejecting"
+      - eval_time: 25m45s
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+
+  # Отвергает circuit breaker одного экспортёра — алерт ровно на него; сосед того же бэкенда
+  # с тем же name, но другим qualifier, молчит. До #115 их серии были одной.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="clickhouse-storage",destination="clickhouse",exporter="db",qualifier="a1b2c3d4e5f60718",outcome="rejected"}'
+        values: '0+1x80'
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="clickhouse-storage",destination="clickhouse",exporter="db",qualifier="f0e9d8c7b6a51423",outcome="rejected"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              name: clickhouse-storage
+              destination: clickhouse
+              exporter: db
+              qualifier: a1b2c3d4e5f60718
+              outcome: rejected
+            exp_annotations:
+              summary: "CB clickhouse/db отвергает запись"
+              description: "Circuit breaker хранилища отвергает запись экспортёра: батчи уходят в спилл, а без спилла теряются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogCircuitBreakerRejecting"
+
+  # Circuit breaker сервиса запросов: метки exporter нет, это не экспорт — алерт молчит.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="elasticsearch-query",outcome="rejected"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+
+  # Единичный отвергнутый вызов на 1-й минуте алерт не поднимает: условие держится меньше for.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="loki-storage",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718",outcome="rejected"}'
+        values: '0x3 1x76'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+
+  # Отвергнутый вызов раз в 5 минут — запись реже окна: алерт не поднимается вовсе (замер на
+  # сетке 15 с, 0–40 мин). Раз в 4 минуты он горит с 6:00. Граница записана в рунбуке.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_circuit_breaker_calls_total{job="1cexporter",instance="app:8080",name="loki-storage",destination="loki",exporter="db",qualifier="a1b2c3d4e5f60718",outcome="rejected"}'
+        values: '0x3 1 1x18 2 2x18 3 3x18 4 4x18 5 5x18 6 6x18 7 7x18 8 8x18'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: OnecLogCircuitBreakerRejecting
+        exp_alerts: []

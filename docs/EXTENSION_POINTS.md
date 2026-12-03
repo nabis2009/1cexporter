@@ -72,6 +72,16 @@ public EventLogWriter kafkaWriter(KafkaProperties props) {
 > (`AuthenticationType`: NONE/BASIC/API_KEY/BEARER), circuit breaker, retry и
 > управление соединениями.
 
+> **Метрики circuit breaker своего хранилища.** Хранилище, которое реализует `CircuitBreakerOwner`,
+> получает метры `onec_log_circuit_breaker_*` под тегами экспортёра даром: их регистрирует сессия
+> экспортёра, привязывая circuit breaker хранилища к `ExportMetrics` (#115, ADR-0011). Поэтому
+> circuit breaker хранилища строится **без** `meterRegistry` — базовые классы так и делают. Если
+> передать реестр, circuit breaker зарегистрирует ещё и свои метры с одним тегом `name`: имя у всех
+> хранилищ одного типа общее, и такие серии снова станут общими на всех экспортёров этого типа.
+> Имя circuit breaker держите одним и тем же от сессии к сессии: оно входит в метки, и circuit
+> breaker новой сессии с другим `name` перерегистрирует метры экспортёра — вызовы прежней сессии,
+> которая ещё закрывается, в них уже не попадут.
+
 ---
 
 ## 2. `EventLogReader` + `EventLogReaderFactory` — кастомный источник
@@ -114,6 +124,14 @@ public class HttpPullReader implements EventLogReader {
 ```
 
 Эталонная реализация для `.lgp` файлов: `LgpReader` + `LgfReader` в `onec-log-parser`.
+
+`null` из `readNextEventLogItem` — конец данных или отмена. Если `createReader` с позицией бросает
+`LogFileNotFoundException`, экспортёр считает, что файл курсора ротирован, и создаёт ридер заново с
+позицией `null` — с начала журнала. С 2.9 (#153) так — только если исключение не называет файла
+(`getMissingFile()` — `null`) или называет файл курсора (`position.getFileName()`); иначе исключение
+идёт дальше, и сессия отказывает. Называйте недостающий файл конструктором
+`LogFileNotFoundException(String, Path)`, если ваш ридер бросает это исключение не только для файла
+курсора.
 
 ---
 
@@ -178,6 +196,13 @@ public EventLogQueryService kafkaSearch(KafkaStreamsConfig cfg) { ... }
 empty `ReferencedObject`); `token` не должен быть null (для операций без отмены —
 `CancellationToken.NONE`).
 
+Чего нет в источнике, на то тоже отвечают пустым результатом — событие запишется без этой
+ссылки. Исключение реализации — сбой разрешения ссылок, а не битое событие: конвертер бросает
+`ReferenceResolutionException` с файлом и позицией события, сессия отказывает, и следующая
+перечитывает событие (с 2.9, #147, ADR-0017; раньше событие пропускалось). При отмене реализация
+может вернуть пустой результат, не дочитав: ответы, полученные после отмены, конвертер не
+использует — события из них не собирает, и его перечитывает следующая сессия (#148).
+
 ```java
 public interface EventLogReferenceProvider {
     @NotNull ReferencedObject resolveUser(int id, @NotNull CancellationToken token);
@@ -224,6 +249,9 @@ public interface ParserMetrics {
     // default no-op (для обратной совместимости):
     default void recordLockWait(String lgpFileName, long waitMs) {}
     default void recordParseError(String fileName, String reason) {}
+    default void recordRotationForced(String lgpFileName) {}
+    default void recordDataDropped(String fileName, long droppedChars) {}
+    default void recordReferenceMissing(String lgfPath, ObjectType type) {}  // с 2.9, #152
 
     ParserMetrics NOOP = /* no-op implementation */;
 }
@@ -264,32 +292,79 @@ public interface StorageFactory {
 
 ### Переопределение
 
+Точка расширения — **имя бина** `exportStorageFactory` (ADR-0003). У стартерного бина стоит
+`@ConditionalOnMissingBean(name = "exportStorageFactory")`, поэтому ваш занимает его место целиком;
+`@Primary` при этом ставить не нужно — стартер помечает бин с этим именем сам (единственное
+исключение — ниже):
+
+```java
+@Bean("exportStorageFactory")
+public StorageFactory exportStorageFactory(...) { ... } // переопределяйте createStorage(...)
+```
+
+Имя, а не аннотация, потому что у `@Primary` тогда остаётся один владелец — приложение.
+
+Способ через `@Primary` поддержан наравне и остаётся рабочим:
+
 ```java
 @Bean
 @Primary
-public StorageFactory loadBalancingStorageFactory(...) { ... } // переопределяйте createStorage(...)
+public StorageFactory loadBalancingStorageFactory(...) { ... }
 ```
 
-**Важно: `@Primary` не сочетается с включённым ClickHouse.** Стартерная фабрика
-`clickHouseStorageFactory` сама помечена `@Primary`, а два `@Primary`-бина одного типа роняют
-контекст (`NoUniqueBeanDefinitionException: more than one 'primary' bean found`). Это ограничение
-существует с самого начала и не снимается в 2.8.
+Он работает при любых включённых бэкендах, ClickHouse включительно. До 2.9 это было не так:
+стартерная `clickHouseStorageFactory` сама была помечена `@Primary`, и два `@Primary`-бина одного
+типа роняли контекст (`NoUniqueBeanDefinitionException: more than one 'primary' bean found`). Теперь
+единственный `@Primary`-бин стартера — экспортная фабрика `exportStorageFactory`, и она уступает
+флаг вашей фабрике.
 
-Начиная с 2.8 у стартерных фабрик есть `@Order` (ClickHouse 0, Elasticsearch 10, OpenSearch 20,
-Logstash 30, Loki 40, Alloy 50, VictoriaLogs 60, File 70), и при нескольких включённых бэкендах
-**без** `@Primary` экспорт детерминированно берёт фабрику с наименьшим порядком, а не падает.
-Порядок при этом слабее `@Primary`, а не сильнее:
+У стартерных фабрик есть `@Order` (ClickHouse 0, Elasticsearch 10, OpenSearch 20, Logstash 30,
+Loki 40, Alloy 50, VictoriaLogs 60, File 70): при нескольких включённых бэкендах `exportStorageFactory`
+сначала учитывает свойство `onec.log.exporter.preferred-storage` (если указанный бэкенд включён; иначе
+пишется WARN и применяется порядок), а без него берёт фабрику с наименьшим `@Order`. Переопределения
+через `@Bean("exportStorageFactory")` и `@Bean @Primary StorageFactory` по-прежнему имеют приоритет
+выше этого свойства. Ваша фабрика с меньшим `@Order` выигрывает у любого стартерного
+бэкенда — **включая ClickHouse**; до 2.9 `@Primary` у ClickHouse был сильнее порядка (см. раздел
+апгрейда в [RUNBOOKS.md](RUNBOOKS.md)).
 
 | Ваша фабрика | ClickHouse включён | Что выбирается |
 | :--- | :--- | :--- |
-| `@Primary` | да | **отказ старта** — выключите `onec.log.clickhouse.enabled` либо переопределите бин по имени |
+| `@Bean("exportStorageFactory")` | да | ваша фабрика |
+| `@Primary` | да | ваша фабрика |
 | `@Primary` | нет | ваша фабрика |
-| `@Order(-100)`, без `@Primary` | да | ClickHouse — `@Primary` сильнее `@Order` |
+| `@Order(-100)`, без `@Primary` | да | ваша фабрика |
 | `@Order(-100)`, без `@Primary` | нет | ваша фабрика |
-| `@Bean("clickHouseStorageFactory")` | — | ваш бин **заменяет** стартерный (у того стоит `@ConditionalOnMissingBean(name = ...)`); `@Primary` при необходимости ставьте сами |
 
-Если включено больше одного бэкенда, стартер пишет WARN с перечислением кандидатов, именем
-выбранной фабрики и механизмом выбора (`@Primary` или `@Order`).
+Матрица целиком проверяется тестом `StorageFactoryExtensionPointTest` — по строке на кейс.
+
+**Оба способа сразу — единственный случай, когда ваш бин может не выиграть.** Если объявлены и
+`@Bean("exportStorageFactory")` без аннотации, и другая `@Bean @Primary StorageFactory`, то отдать
+флаг имени нельзя — он столкнулся бы с аннотацией, и контекст упал бы. Выигрывает `@Primary`,
+именованный бин остаётся неиспользованным, а стартер пишет об этом WARN:
+
+```
+Bean 'exportStorageFactory' is declared by the application but is not used for export:
+@Primary StorageFactory [yourPrimaryFactory] outranks it. Keep a single override: drop that
+factory, or move its @Primary onto 'exportStorageFactory' — a second @Primary of this type
+would fail the context instead.
+```
+
+Держите один способ из двух: `@Primary` **переносится** на именованный бин, а не добавляется к нему.
+
+Заменить можно и отдельный бэкенд: у каждой per-backend фабрики стоит
+`@ConditionalOnMissingBean(name = "…")`, поэтому `@Bean("clickHouseStorageFactory")` подменяет
+именно её, оставляя выбор между бэкендами стартеру.
+
+`exportStorageFactory` возвращает **сам** выбранный бин, а не обёртку над ним, поэтому
+`getBean(StorageFactory.class)` отдаёт тот же `*StorageFactoryBean`, что и раньше. Spill-буфер
+накладывается **после** выбора фабрики, в `exportersManager`, — фабрика, подменённая любым из
+способов, получает его наравне со стартерными.
+
+Если включено больше одного бэкенда, стартер пишет WARN с перечислением бэкендов и именем класса
+выбранной фабрики. Механизм выбора в этой строке не называется — его объясняют INFO-строки
+`StorageFactoryPrimaryPostProcessor`: одна печатается, когда флаг забирает ваша `@Primary`-фабрика,
+другая — когда бин `exportStorageFactory` пришёл от приложения. Нет ни одной — выбор сделан по
+`@Order`.
 
 ---
 

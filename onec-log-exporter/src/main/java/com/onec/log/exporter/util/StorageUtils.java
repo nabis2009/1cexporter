@@ -4,10 +4,7 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.TimeUnit;
 
 public final class StorageUtils {
 
@@ -42,9 +39,23 @@ public final class StorageUtils {
         }
     }
 
-    public static CompletableFuture<Void> delayedFuture(long millis, Executor executor) {
-        return CompletableFuture.runAsync(() -> {},
-                CompletableFuture.delayedExecutor(millis, TimeUnit.MILLISECONDS, executor));
+    /**
+     * Decides whether a single bulk response entry represents a failure.
+     *
+     * <p>Shared by the Elasticsearch and OpenSearch mappers. Their {@code BulkResponseItem} types come
+     * from different client packages and cannot share a mapper signature, but they must not drift on
+     * what counts as a failure — so the rule itself lives here.
+     *
+     * <p>The status is consulted, not just the error object: an item rejected with 429 or 503 can carry
+     * a status and no {@code error}, and deriving the flag from {@code error != null} alone silently
+     * counted those as successes. {@code status == 0} means the field was never populated (a mock, or a
+     * response we failed to map) and is treated as a failure — the conservative reading.
+     *
+     * @param hasErrorObject whether the response entry carried an error object
+     * @param status         the entry's HTTP status
+     */
+    public static boolean isBulkItemFailure(boolean hasErrorObject, int status) {
+        return hasErrorObject || status == 0 || status >= 300;
     }
 
     /**

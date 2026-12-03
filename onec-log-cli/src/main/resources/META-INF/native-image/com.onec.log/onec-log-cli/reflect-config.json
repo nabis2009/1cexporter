@@ -82,7 +82,6 @@
     "allDeclaredMethods": true,
     "allDeclaredFields": true
   },
-
   {
     "name": "com.fasterxml.jackson.databind.ObjectMapper",
     "allDeclaredConstructors": true,
@@ -174,7 +173,6 @@
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
   },
-
   {
     "name": "com.github.benmanes.caffeine.cache.SSMSA",
     "allDeclaredConstructors": true
@@ -199,7 +197,6 @@
     "name": "com.github.benmanes.caffeine.cache.SSLMSA",
     "allDeclaredConstructors": true
   },
-
   {
     "name": "ch.qos.logback.classic.Logger",
     "allDeclaredConstructors": true,
@@ -220,7 +217,6 @@
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
   },
-
   {
     "name": "com.clickhouse.jdbc.ClickHouseDriver",
     "allDeclaredConstructors": true,
@@ -294,7 +290,6 @@
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
   },
-
   {
     "name": "co.elastic.clients.elasticsearch.core.BulkRequest",
     "allDeclaredConstructors": true,
@@ -427,7 +422,6 @@
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
   },
-
   {
     "name": "com.onec.log.exporter.clickhouse.ClickHouseStorage",
     "allDeclaredConstructors": true,
@@ -440,7 +434,6 @@
     "allDeclaredMethods": true,
     "allDeclaredFields": true
   },
-
   {
     "name": "com.zaxxer.hikari.pool.ProxyConnection",
     "allDeclaredConstructors": true,
@@ -450,5 +443,119 @@
     "name": "com.zaxxer.hikari.util.FastList",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
+  },
+  {
+    "name": "com.onec.log.exporter.opensearch.OpenSearchStorage",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.opensearch.OpenSearchStorageSettings",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.opensearch.OpenSearchNode",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.logstash.LogstashStorage",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.logstash.LogstashStorageSettings",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.logstash.LogstashNode",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.loki.LokiStorage",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.loki.LokiStorageSettings",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.loki.LokiNode",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.alloy.AlloyStorage",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.alloy.AlloyStorageSettings",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.alloy.AlloyNode",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.victorialogs.VictoriaLogsStorage",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.victorialogs.VictoriaLogsStorageSettings",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "com.onec.log.exporter.victorialogs.VictoriaLogsNode",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "tools.jackson.databind.ObjectMapper",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "tools.jackson.databind.json.JsonMapper",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "tools.jackson.databind.ser.std.StdSerializer",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "tools.jackson.datatype.jsr310.JavaTimeModule",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
   }
 ]

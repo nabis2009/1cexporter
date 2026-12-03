@@ -1,0 +1,75 @@
+# promtool test rules — алерт на устойчивые сбои сохранения курсора (#146).
+#
+# Ряд моделирует то, что отдаёт /actuator/prometheus: onec_log_cursor_failures_total{destination}
+# пре-сидится нулём при старте экспортёра (ExportMetricsPrometheusContractTest), а при сбое
+# сохранения CursorWatermarkPersister повторяет попытку каждые 5 с.
+# Интервал 15s совпадает с evaluation_interval из prometheus.yml.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Устойчивые сбои с 1-й по 21-ю минуту: алерт горит с 6:00 (for: 5m после первого сбоя)
+  # и гаснет после восстановления сохранения курсора.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_cursor_failures_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0x3 1+1x80 81x80'
+    alert_rule_test:
+      - eval_time: 5m45s
+        alertname: OnecLogCursorFailures
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: OnecLogCursorFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+            exp_annotations:
+              summary: "Ошибки сохранения курсора для clickhouse"
+              description: "Неудачные попытки сохранения курсора продолжаются больше 5 минут; при рестарте события после последнего курсора будут перечитаны (дубли). ИБ и причина — WARN в журнале"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogCursorFailures"
+      - eval_time: 26m
+        alertname: OnecLogCursorFailures
+        exp_alerts: []
+
+  # Одиночная неудачная попытка (кратковременный таймаут/сбой сети) алерт не поднимает:
+  # условие держится короче for: 5m.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_cursor_failures_total{job="1cexporter",instance="app:8080",destination="elasticsearch"}'
+        values: '0x3 1x76'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OnecLogCursorFailures
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: OnecLogCursorFailures
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OnecLogCursorFailures
+        exp_alerts: []
+
+  # Изоляция по destination: сбои курсора в clickhouse не поднимают алерт для loki.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_cursor_failures_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0+1x80'
+      - series: 'onec_log_cursor_failures_total{job="1cexporter",instance="app:8080",destination="loki"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogCursorFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+            exp_annotations:
+              summary: "Ошибки сохранения курсора для clickhouse"
+              description: "Неудачные попытки сохранения курсора продолжаются больше 5 минут; при рестарте события после последнего курсора будут перечитаны (дубли). ИБ и причина — WARN в журнале"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogCursorFailures"

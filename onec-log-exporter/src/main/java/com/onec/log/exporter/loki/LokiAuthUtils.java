@@ -26,7 +26,8 @@ import java.util.concurrent.Executor;
  *   <li>{@link AuthenticationType#BASIC} -- HTTP Basic with username/password</li>
  *   <li>{@link AuthenticationType#BEARER} -- Bearer token authentication
  *       (standard for Grafana Cloud Loki).
- *       If bearerToken is null/empty, authentication is skipped with a warning
+ *       A BEARER node without a token is rejected at construction, so the header is never
+ *       silently omitted
  *       (defensive behavior to avoid sending malformed headers).</li>
  * </ul>
  */
@@ -47,7 +48,7 @@ public final class LokiAuthUtils {
      *
      * <p>For {@link AuthenticationType#BEARER}, sets the {@code Authorization: Bearer <token>}
      * header. If bearerToken is null or empty, the header is <strong>not</strong> added
-     * and a warning is logged.
+     * and the misconfiguration is reported at construction, not per request.
      *
      * @param builder the HTTP request builder to add the header to; must not be null
      * @param node the Loki node with authentication settings; must not be null
@@ -139,7 +140,10 @@ public final class LokiAuthUtils {
             node.setTenantId(tenantId);
         }
 
-        if (bearerToken != null && !bearerToken.isEmpty()) {
+        // isBlank, not isEmpty: inferring BEARER from a whitespace-only token would build a node
+        // that the storage then rejects at construction — and before that check existed, one that
+        // sent a meaningless Authorization header on every request.
+        if (bearerToken != null && !bearerToken.isBlank()) {
             node.setAuthenticationType(AuthenticationType.BEARER);
         } else if (username != null && !username.isEmpty()) {
             node.setAuthenticationType(AuthenticationType.BASIC);

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!--
+      CLI logging goes to stderr, never stdout.
+
+      stdout is the data channel: exporting to the stdout target writes JSON Lines there and a caller
+      pipes it into jq. With the Spring Boot default (a ConsoleAppender on System.out) the banner, the
+      context startup lines and every application log landed in that same stream, so the first line a
+      pipe received was not JSON.
+
+      Plain logback.xml rather than logback-spring.xml on purpose: this file must apply in the GraalVM
+      native image too, where native-image.properties initialises ch.qos.logback at build time and
+      Spring's LogbackLoggingSystem is the less predictable of the two paths.
+    -->
+    <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <encoder>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="com.onec.log" level="INFO"/>
+    <logger name="org.springframework" level="WARN"/>
+
+    <root level="WARN">
+        <appender-ref ref="STDERR"/>
+    </root>
+</configuration>

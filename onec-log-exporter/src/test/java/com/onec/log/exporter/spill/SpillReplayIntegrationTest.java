@@ -49,6 +49,59 @@ class SpillReplayIntegrationTest {
         diskSpillWriter.close();
     }
 
+    /**
+     * The W-3a interleaving through the real stack: the file is committed, replay delivers and deletes
+     * it, and only then does the exporter bind the dispatch sequence.
+     *
+     * <p>Red without the two-phase protocol: the late {@code register} stored a stale entry, and the
+     * next reconcile — seeing the file gone — charged the batch as a loss even though replay had
+     * delivered it, while the watermark stalled for up to one replay interval.
+     *
+     * <p>Fully deterministic: {@code replayPending()} is package-private and driven synchronously, so
+     * the test itself dictates the order. No sleeps, no threads.
+     */
+    @Test
+    void replayBeforeRegister_doesNotInflateLostMetric() throws Exception {
+        List<long[]> confirmed = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger lost = new java.util.concurrent.atomic.AtomicInteger();
+        SpillWatermarkCoordinator coordinator = new SpillWatermarkCoordinator(
+                (seq, position, lostEvents) -> {
+                    confirmed.add(new long[]{seq, position.getEndPosition()});
+                    lost.addAndGet(lostEvents);
+                },
+                lost::addAndGet);
+
+        try (var replayService = new SpillReplayService(
+                diskSpillWriter, primaryWriter, storageStateSupplier,
+                60, DESTINATION, metrics, NOPLogger.NOP_LOGGER);
+             var fallbackWriter = new FallbackEventLogWriter(
+                     primaryWriter, diskSpillWriter, replayService,
+                     null, null, NOPLogger.NOP_LOGGER)) {
+
+            fallbackWriter.attachSpillCoordinator(coordinator);
+            when(primaryWriter.writeEventLogDataAsync(anyList()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+
+            List<EventLogItem> batch = TestDataGenerator.generateBatch(3);
+            Path spillFile = diskSpillWriter.write(batch);
+            assertNotNull(spillFile);
+
+            // Replay wins the race: the file is delivered and deleted before the bind arrives.
+            replayService.replayPending();
+
+            coordinator.register(spillFile, 42L,
+                    new com.onec.log.model.EventLogPosition("20250101000000.lgp", 500L, 0L, 500L), batch.size());
+
+            // A later cycle reconciles against a directory that no longer holds the file.
+            replayService.replayPending();
+
+            assertEquals(0, lost.get(), "доставленный replay'ем батч не должен считаться потерей");
+            assertEquals(1, confirmed.size(), "seq должен быть подтверждён ровно один раз");
+            assertEquals(42L, confirmed.getFirst()[0]);
+            assertTrue(coordinator.isEmpty(), "координатор не должен удерживать записей");
+        }
+    }
+
     @Test
     void shouldSpillOnFailureThenReplayOnRecovery() throws Exception {
         List<EventLogItem> batch = TestDataGenerator.generateBatch(10);

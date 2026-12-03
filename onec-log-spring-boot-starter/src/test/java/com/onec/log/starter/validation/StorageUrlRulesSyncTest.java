@@ -77,7 +77,7 @@ class StorageUrlRulesSyncTest {
     @org.junit.jupiter.api.Test
     void fileTypeHasNoRule() {
         // url у файлового хранилища не используется; обязательность outputDirectory проверяет
-        // StorageService.validateStorageFields, а не валидация url.
+        // StorageService.validateRequiredFields, а не валидация url.
         assertThat(StorageUrlRules.ruleFor("file")).isNull();
         assertThat(StorageUrlRules.isValid("file", "какой угодно мусор")).isTrue();
     }

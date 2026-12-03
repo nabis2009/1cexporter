@@ -1,5 +1,6 @@
 package com.onec.log.exporter.retry;
 
+import com.onec.log.core.exception.StorageException;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.spill.SpilledToBufferException;
 import org.junit.jupiter.api.Test;
@@ -7,7 +8,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.nio.file.Path;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -16,6 +19,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ExponentialBackoffRetryTest {
+
+    /** Stand-in for the file a real spill always carries; irrelevant to these tests, but the
+     * constructor requires it to be stated rather than defaulted. */
+    private static final Path SPILL_FILE = Path.of("spill-test.jsonl");
 
     private static final Logger logger = LoggerFactory.getLogger(ExponentialBackoffRetryTest.class);
 
@@ -110,19 +117,58 @@ class ExponentialBackoffRetryTest {
     }
 
     @Test
-    void shouldStopWhenThreadIsInterrupted() {
+    void shouldThrowInterruptedExceptionWhenThreadIsAlreadyInterrupted() {
         var retry = new ExponentialBackoffRetry(5, 10, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
 
         Thread.currentThread().interrupt();
 
-        assertThrows(RetryExhaustedException.class, () ->
+        assertThrows(InterruptedException.class, () ->
             retry.execute(() -> {
-                throw new RuntimeException("Should not retry when interrupted");
-            }, () -> false)
+                attempts.incrementAndGet();
+                return "unreachable";
+            }, () -> Thread.currentThread().isInterrupted())
         );
 
-        assertTrue(Thread.currentThread().isInterrupted());
-        Thread.interrupted();
+        assertEquals(0, attempts.get());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void shouldThrowInterruptedExceptionWhenInterruptedBetweenAttempts() {
+        var retry = new ExponentialBackoffRetry(3, 50, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
+
+        assertThrows(InterruptedException.class, () ->
+            retry.execute(() -> {
+                attempts.incrementAndGet();
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Transient failure");
+            }, () -> Thread.currentThread().isInterrupted())
+        );
+
+        assertEquals(1, attempts.get());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void shouldThrowRetryExhaustedWhenLastAttemptFailsEvenIfInterrupted() {
+        var retry = new ExponentialBackoffRetry(1, 10, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
+        try {
+            var ex = assertThrows(RetryExhaustedException.class, () ->
+                retry.execute(() -> {
+                    attempts.incrementAndGet();
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Terminal failure");
+                }, () -> false)
+            );
+
+            assertEquals(1, attempts.get());
+            assertEquals("Terminal failure", ex.getCause().getMessage());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
@@ -196,7 +242,7 @@ class ExponentialBackoffRetryTest {
         var ex = assertThrows(RetryExhaustedException.class, () ->
             retry.execute(() -> {
                 attempts.incrementAndGet();
-                throw new SpilledToBufferException(5, new RuntimeException("storage down"));
+                throw new SpilledToBufferException(5, new RuntimeException("storage down"), SPILL_FILE);
             }, () -> false)
         );
 
@@ -228,7 +274,7 @@ class ExponentialBackoffRetryTest {
         var ex = assertThrows(RetryExhaustedException.class, () ->
             retry.execute(() -> {
                 attempts.incrementAndGet();
-                throw new ExecutionException(new SpilledToBufferException(5, new RuntimeException("down")));
+                throw new ExecutionException(new SpilledToBufferException(5, new RuntimeException("down"), SPILL_FILE));
             }, () -> false)
         );
 
@@ -245,7 +291,66 @@ class ExponentialBackoffRetryTest {
             retry.execute(() -> {
                 attempts.incrementAndGet();
                 throw new ExecutionException(
-                        new CompletionException(new SpilledToBufferException(5, new RuntimeException("down"))));
+                        new CompletionException(new SpilledToBufferException(5, new RuntimeException("down"), SPILL_FILE)));
+            }, () -> false)
+        );
+
+        assertEquals(1, attempts.get());
+    }
+
+    /**
+     * An {@link Error} a failed future reports is not repeated (ADR-0013). Before #134 the
+     * {@code ExecutionException} around it was an ordinary failure, retried {@code maxAttempts} times.
+     */
+    @Test
+    void shouldNotRetryErrorReportedByAFailedFuture() {
+        var retry = new ExponentialBackoffRetry(3, 10, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
+        var error = new NoClassDefFoundError("Could not initialize class org.xerial.snappy.Snappy");
+
+        var thrown = assertThrows(RetryExhaustedException.class, () ->
+            retry.execute(() -> {
+                attempts.incrementAndGet();
+                return CompletableFuture.failedFuture(error).get();
+            }, () -> false)
+        );
+
+        assertEquals(1, attempts.get());
+        assertSame(error, thrown.getCause().getCause(), "the Error stays in the chain for the caller");
+    }
+
+    /**
+     * An {@link Error} a storage wrapped in an exception of its own is that storage's failure, not one
+     * the action reports, and is retried like any other (#129) — the exporter does not fail the session
+     * on it either, since both ask {@link RetryStrategy#reportedError}.
+     */
+    @Test
+    void shouldRetryAnErrorAStorageWrappedInItsOwnException() {
+        var retry = new ExponentialBackoffRetry(3, 10, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
+        var wrapped = new StorageException("Failed to send payload after 3 retries",
+                new NoClassDefFoundError("Could not initialize class org.xerial.snappy.Snappy"));
+
+        assertThrows(RetryExhaustedException.class, () ->
+            retry.execute(() -> {
+                attempts.incrementAndGet();
+                return CompletableFuture.failedFuture(wrapped).get();
+            }, () -> false)
+        );
+
+        assertEquals(3, attempts.get());
+    }
+
+    /** One the action throws itself is not caught at all, let alone repeated. */
+    @Test
+    void shouldPassThroughErrorThrownByTheAction() {
+        var retry = new ExponentialBackoffRetry(3, 10, logger);
+        AtomicInteger attempts = new AtomicInteger(0);
+
+        assertThrows(StackOverflowError.class, () ->
+            retry.execute(() -> {
+                attempts.incrementAndGet();
+                throw new StackOverflowError();
             }, () -> false)
         );
 

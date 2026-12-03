@@ -25,7 +25,8 @@ import java.util.concurrent.Executor;
  *   <li>{@link AuthenticationType#NONE} -- no authentication</li>
  *   <li>{@link AuthenticationType#BASIC} -- HTTP Basic with username/password</li>
  *   <li>{@link AuthenticationType#BEARER} -- Bearer token authentication.
- *       If bearerToken is null/empty, authentication is skipped with a warning.</li>
+ *       A BEARER node without a token is rejected at construction, so the header is never
+ *       silently omitted.</li>
  * </ul>
  */
 public final class AlloyAuthUtils {
@@ -87,7 +88,10 @@ public final class AlloyAuthUtils {
         node.setPassword(password);
         node.setBearerToken(bearerToken);
 
-        if (bearerToken != null && !bearerToken.isEmpty()) {
+        // isBlank, not isEmpty: inferring BEARER from a whitespace-only token would build a node
+        // that the storage then rejects at construction — and before that check existed, one that
+        // sent a meaningless Authorization header on every request.
+        if (bearerToken != null && !bearerToken.isBlank()) {
             node.setAuthenticationType(AuthenticationType.BEARER);
         } else if (username != null && !username.isEmpty()) {
             node.setAuthenticationType(AuthenticationType.BASIC);

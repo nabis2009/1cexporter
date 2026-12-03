@@ -381,6 +381,35 @@ class OnecLogPropertiesValidationTest {
                 });
     }
 
+    /** Потолок ниже базы сделал бы первую же паузу короче restart-delay-sec — это ошибка настройки. */
+    @Test
+    void maxRestartDelayBelowRestartDelayFailsValidation() {
+        this.contextRunner
+                .withPropertyValues(
+                        "onec.log.exporter.restart-delay-sec=10",
+                        "onec.log.exporter.max-restart-delay-sec=5")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .rootCause()
+                            .hasMessageContaining("maxRestartDelaySec must not be less than restartDelaySec");
+                });
+    }
+
+    /** Потолок, равный базе, — законный способ выключить рост паузы. */
+    @Test
+    void maxRestartDelayEqualToRestartDelayPassesValidation() {
+        this.contextRunner
+                .withPropertyValues(
+                        "onec.log.exporter.restart-delay-sec=10",
+                        "onec.log.exporter.max-restart-delay-sec=10")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    OnecLogProperties props = context.getBean(OnecLogProperties.class);
+                    assertThat(props.getExporter().getMaxRestartDelaySec()).isEqualTo(10);
+                });
+    }
+
     @Test
     void validPropertiesPassValidation() {
         this.contextRunner
@@ -403,6 +432,32 @@ class OnecLogPropertiesValidationTest {
                     assertThat(props.getClickhouse().getMaxConcurrentWrites()).isEqualTo(10);
                     assertThat(props.getElasticsearch().getMaximumRetries()).isEqualTo(3);
                     assertThat(props.getElasticsearch().getMaxRetryTimeoutSec()).isEqualTo(30);
+                });
+    }
+
+    @ParameterizedTest(name = "parser.lgfCacheMaxSize={0} should fail validation")
+    @CsvSource({"0", "-1", "-100"})
+    void lgfCacheMaxSizeMustBeAtLeastOne(String maxSize) {
+        this.contextRunner
+                .withPropertyValues("onec.log.parser.lgf-cache-max-size=" + maxSize)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .rootCause()
+                            .hasMessageContaining("lgfCacheMaxSize must be at least 1");
+                });
+    }
+
+    @ParameterizedTest(name = "parser.lgfCacheTtlSec={0} should fail validation")
+    @CsvSource({"0", "-1", "-60"})
+    void lgfCacheTtlSecMustBeAtLeastOne(String ttlSec) {
+        this.contextRunner
+                .withPropertyValues("onec.log.parser.lgf-cache-ttl-sec=" + ttlSec)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .rootCause()
+                            .hasMessageContaining("lgfCacheTtlSec must be at least 1");
                 });
     }
 }

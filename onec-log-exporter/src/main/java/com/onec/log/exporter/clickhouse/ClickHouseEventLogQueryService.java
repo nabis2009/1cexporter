@@ -133,7 +133,7 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
         String countSql = "SELECT COUNT(*) FROM " + qualifiedTableName + whereClause;
 
         String selectSql = "SELECT FileName, EndPosition, LgfEndPosition, Id, DateTime, TransactionStatus, "
-                + "TransactionDate, TransactionNumber, UserUuid, \"User\", Computer, Application, Connection, "
+                + "TransactionDate, TransactionNumber, UserUuid, \"User\", Computer, Application, \"Connection\", "
                 + "Event, Severity, Comment, MetadataUuid, Metadata, Data, DataPresentation, Server, "
                 + "MainPort, AddPort, Session"
                 + " FROM " + qualifiedTableName
@@ -312,7 +312,7 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
                 case String s -> ps.setString(i + 1, s);
                 case Long l -> ps.setLong(i + 1, l);
                 case Integer n -> ps.setInt(i + 1, n);
-                case LocalDateTime ldt -> ps.setObject(i + 1, ldt);
+                case LocalDateTime ldt -> ps.setObject(i + 1, ClickHouseDateTimes.toColumnValue(ldt));
                 default -> ps.setObject(i + 1, param);
             }
         }
@@ -320,7 +320,7 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
 
     private EventLogItem mapRow(ResultSet rs) throws SQLException {
         String fileName = rs.getString("FileName");
-        LocalDateTime dateTime = rs.getObject("DateTime", LocalDateTime.class);
+        LocalDateTime dateTime = ClickHouseDateTimes.fromColumn(rs, "DateTime");
 
         return new EventLogItem(
                 fileName != null ? fileName : "",
@@ -329,7 +329,7 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
                 rs.getLong("Id"),
                 dateTime != null ? dateTime : LocalDateTime.MIN,
                 TransactionStatus.fromValue(rs.getString("TransactionStatus")).orElse(TransactionStatus.NONE),
-                rs.getObject("TransactionDate", LocalDateTime.class),
+                ClickHouseDateTimes.fromColumn(rs, "TransactionDate"),
                 rs.getLong("TransactionNumber"),
                 rs.getString("UserUuid"),
                 rs.getString("User"),

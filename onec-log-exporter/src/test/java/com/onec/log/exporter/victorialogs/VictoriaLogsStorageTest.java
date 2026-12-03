@@ -1,5 +1,10 @@
 package com.onec.log.exporter.victorialogs;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import com.onec.log.core.ExportContext;
+import com.onec.log.core.StorageType;
+import com.onec.log.exporter.MdcContextManager;
 import com.onec.log.exporter.auth.AuthenticationType;
 import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
@@ -9,6 +14,7 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.EventLogPosition;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
+import com.onec.log.testkit.CapturedLog;
 import com.onec.log.testkit.TestDataGenerator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -761,6 +767,33 @@ class VictoriaLogsStorageTest {
             } catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
                 fail("Interrupted");
+            }
+        }
+    }
+
+    @Test
+    void asyncClientErrorOnForeignThreadCarriesSessionMdc() {
+        when(httpResponse.statusCode()).thenReturn(400);
+        when(httpResponse.body()).thenReturn("invalid json");
+
+        try (var foreignPool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            when(httpClient.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenAnswer(_ -> CompletableFuture.supplyAsync(() -> httpResponse, foreignPool));
+
+            storage = createTestStorage();
+            var ctx = new ExportContext("exp-vl", "db_vl", null, StorageType.VICTORIALOGS);
+
+            try (CapturedLog log = CapturedLog.of(VictoriaLogsStorage.class)) {
+                MdcContextManager.runWithContext(ctx, () -> {
+                    CompletableFuture<Void> result = storage.writeEventLogDataAsync(List.of(createTestEvent(1L)));
+                    assertTrue(result.isCompletedExceptionally());
+                });
+
+                List<ILoggingEvent> errors = log.events(Level.ERROR, "Non-retryable client error 400");
+                assertEquals(1, errors.size());
+                assertEquals("exp-vl", errors.getFirst().getMDCPropertyMap().get(MdcContextManager.KEY_EXPORTER_ID));
+                assertEquals("db_vl", errors.getFirst().getMDCPropertyMap().get(MdcContextManager.KEY_DATABASE_NAME));
+                assertEquals("victorialogs", errors.getFirst().getMDCPropertyMap().get(MdcContextManager.KEY_STORAGE_TYPE));
             }
         }
     }

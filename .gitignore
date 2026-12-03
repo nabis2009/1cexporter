@@ -96,6 +96,11 @@ dev/prometheus/scrape_password
 .release-version
 .release-notes.md
 
+# Agent task scratch state (shared across worktrees, #167)
+.scratch/
+__pycache__/
+*.py[cod]
+
 # GitHub publishing (ci/github-snapshot.sh, ci/github-release.sh)
 snapshot.env
 notes.github.md

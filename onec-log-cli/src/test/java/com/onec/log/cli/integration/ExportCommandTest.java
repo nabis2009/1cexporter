@@ -27,13 +27,17 @@ class ExportCommandTest {
     Path tempDir;
 
     private ByteArrayOutputStream outContent;
+    private ByteArrayOutputStream errContent;
     private final PrintStream originalOut = System.out;
+    private final PrintStream originalErr = System.err;
     private ListAppender<ILoggingEvent> listAppender;
 
     @BeforeEach
     void setUp() {
         outContent = new ByteArrayOutputStream();
         System.setOut(new PrintStream(outContent));
+        errContent = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(errContent));
         
         Logger logger = (Logger) LoggerFactory.getLogger(ExportCommand.class);
         listAppender = new ListAppender<>();
@@ -44,6 +48,7 @@ class ExportCommandTest {
     @AfterEach
     void tearDown() {
         System.setOut(originalOut);
+        System.setErr(originalErr);
         
         Logger logger = (Logger) LoggerFactory.getLogger(ExportCommand.class);
         logger.detachAppender(listAppender);
@@ -102,9 +107,8 @@ class ExportCommandTest {
         int exitCode = cmd.execute("nonexistent.lgp");
         
         assertThat(exitCode).isEqualTo(1);
-        boolean found = listAppender.list.stream()
-                .anyMatch(event -> event.getFormattedMessage().contains("Source file does not exist")
-                        && event.getLevel().toString().equals("ERROR"));
-        assertThat(found).withFailMessage("Expected error log not found").isTrue();
+        // stderr only: accepting "stderr or log" would pass just as well on the version that sent the
+        // message to both, and that copy went to stdout — the data channel.
+        assertThat(errContent.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("does not exist");
     }
 }

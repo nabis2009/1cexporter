@@ -1,5 +1,7 @@
 package com.onec.log.core;
 
+import java.util.Locale;
+
 /**
  * Supported storage backend types for event log export.
  *
@@ -73,7 +75,7 @@ public enum StorageType {
             throw new IllegalArgumentException("Storage type name must not be null or empty");
         }
         try {
-            return StorageType.valueOf(name.toUpperCase());
+            return StorageType.valueOf(name.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unknown storage type: " + name, e);
         }

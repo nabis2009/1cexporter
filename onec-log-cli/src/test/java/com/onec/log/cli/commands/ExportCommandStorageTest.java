@@ -68,7 +68,7 @@ class ExportCommandStorageTest {
         doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
         when(eventLogWriterMock.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "--target", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123");
@@ -87,7 +87,7 @@ class ExportCommandStorageTest {
         doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
         when(eventLogWriterMock.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "--target", "elasticsearch", "--es-hosts", "http://localhost:9200", "--es-index", "idx");
@@ -106,7 +106,7 @@ class ExportCommandStorageTest {
         doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
         when(eventLogWriterMock.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "--target", "opensearch", "--os-hosts", "https://localhost:9200", "--os-index", "idx");
@@ -152,7 +152,7 @@ class ExportCommandStorageTest {
         doReturn(eventLogWriterMock).when(exportCommand).createWriter();
 
         when(eventLogWriterMock.writeEventLogDataAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(lgpReaderMock.readNextEventLogItem(CancellationToken.NONE)).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
+        when(lgpReaderMock.readNextEventLogItem(any(CancellationToken.class))).thenReturn(TestDataGenerator.createMinimal()).thenReturn(null);
 
         CommandLine cmd = new CommandLine(exportCommand, new PicocliTestFactory());
         int exitCode = cmd.execute(lgpPath.toString(), "--target", "clickhouse", "--ch-url", "jdbc:clickhouse://localhost:8123", "--write-timeout", "120");

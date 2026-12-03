@@ -1,5 +1,6 @@
 package com.onec.log.server.dto;
 
+import com.onec.log.server.validation.ValidStorageIds;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Pattern;
@@ -20,10 +21,38 @@ import java.util.List;
 @AllArgsConstructor
 public class ExporterRegistrationDto {
 
+    /** Регистрация папки кластера: все базы из её {@code 1CV8Clst.lst}. */
+    public static final String TYPE_FOLDER = "folder";
+
+    /** Прямая регистрация: одна база по пути. */
+    public static final String TYPE_DIRECT = "direct";
+
+    /*
+     * Статус регистрации (термин в GLOSSARY.md) — словарь регистрации, а не строки экспортёра. Токены
+     * RUNNING и ERROR совпадают со статусами строки в /api/status намеренно: фронтенд рисует их одной
+     * картой бейджей. Остальных у экспортёра не бывает.
+     */
+
+    /** Добавлена, но не запущена: выключена при добавлении или запуск ничего не поднял. */
+    public static final String STATUS_REGISTERED = "REGISTERED";
+
+    /** Хотя бы один экспортёр регистрации выполняется или ждёт очереди. */
+    public static final String STATUS_RUNNING = "RUNNING";
+
+    /** Отказ хотя бы одного экспортёра регистрации — или несостоявшийся запуск самой регистрации. */
+    public static final String STATUS_ERROR = "ERROR";
+
+    /** Регистрация выключена оператором ({@code enabled: false}). */
+    public static final String STATUS_DISABLED = "DISABLED";
+
+    /** У регистрации нет хранилищ — запускать нечего. */
+    public static final String STATUS_NO_STORAGE = "NO_STORAGE";
+
     private String id;
 
     @NotBlank(message = "Exporter type is required")
-    @Pattern(regexp = "^(folder|direct)$", message = "Type must be 'folder' or 'direct'")
+    @Pattern(regexp = "^(" + TYPE_FOLDER + "|" + TYPE_DIRECT + ")$",
+            message = "Type must be '" + TYPE_FOLDER + "' or '" + TYPE_DIRECT + "'")
     private String type;
 
     private String folder;
@@ -37,13 +66,14 @@ public class ExporterRegistrationDto {
     private String template;
 
     @NotEmpty(message = "At least one storage ID is required")
+    @ValidStorageIds
     private List<String> storageIds;
 
     @Builder.Default
     private Boolean enabled = true;
 
     @Builder.Default
-    private String status = "REGISTERED";
+    private String status = STATUS_REGISTERED;
 
     @Builder.Default
     private Instant createdAt = Instant.now();

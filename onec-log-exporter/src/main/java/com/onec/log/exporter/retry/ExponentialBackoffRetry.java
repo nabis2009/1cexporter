@@ -52,7 +52,13 @@ public final class ExponentialBackoffRetry implements RetryStrategy {
         int attempt = 0;
         Exception lastException = null;
 
-        while (shouldContinue(attempt, shouldCancel)) {
+        while (attempt < maxAttempts) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException("Retry interrupted before attempt " + (attempt + 1));
+            }
+            if (shouldCancel.getAsBoolean()) {
+                break;
+            }
             try {
                 return action.call();
             } catch (InterruptedException e) {
@@ -65,7 +71,15 @@ public final class ExponentialBackoffRetry implements RetryStrategy {
                 }
                 lastException = e;
                 attempt++;
-                waitBeforeRetry(attempt, e, shouldCancel);
+                if (attempt < maxAttempts) {
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException("Retry interrupted after attempt " + attempt);
+                    }
+                    if (shouldCancel.getAsBoolean()) {
+                        break;
+                    }
+                    waitBeforeRetry(attempt, e);
+                }
             }
         }
 
@@ -75,19 +89,13 @@ public final class ExponentialBackoffRetry implements RetryStrategy {
         );
     }
 
-    private boolean shouldContinue(int attempt, BooleanSupplier shouldCancel) {
-        return attempt < maxAttempts && !shouldCancel.getAsBoolean() && !Thread.currentThread().isInterrupted();
-    }
-
-    private void waitBeforeRetry(int attempt, Exception e, BooleanSupplier shouldCancel) throws InterruptedException {
-        if (attempt < maxAttempts && !shouldCancel.getAsBoolean()) {
-            long delay = calculateDelay(attempt);
-            if (logger.isWarnEnabled()) {
-                logger.warn("Operation failed (attempt {}/{}), retrying in {}ms: {}",
-                        attempt, maxAttempts, delay, extractMessage(e));
-            }
-            Thread.sleep(delay);
+    private void waitBeforeRetry(int attempt, Exception e) throws InterruptedException {
+        long delay = calculateDelay(attempt);
+        if (logger.isWarnEnabled()) {
+            logger.warn("Operation failed (attempt {}/{}), retrying in {}ms: {}",
+                    attempt, maxAttempts, delay, extractMessage(e));
         }
+        Thread.sleep(delay);
     }
 
     private long calculateDelay(int attempt) {
@@ -113,10 +121,17 @@ public final class ExponentialBackoffRetry implements RetryStrategy {
         return baseDelayMs;
     }
 
+    /**
+     * An {@link Error} a failed future reports is not repeated: an {@code ExecutionException} is an
+     * {@code Exception}, and without this check the retries would rerun a broken JVM or broken code
+     * {@code maxAttempts} times (ADR-0013). One the action throws itself is not caught at all. What
+     * counts as reported is {@link RetryStrategy#reportedError}'s call, shared with the exporter.
+     */
     private static boolean isNonRetryable(Exception e) {
         Throwable cause = ExceptionUtils.unwrapCompletion(e);
         return cause instanceof CircuitBreakerOpenException
                 || cause instanceof RetryExhaustedException
-                || cause instanceof SpilledToBufferException;
+                || cause instanceof SpilledToBufferException
+                || RetryStrategy.reportedError(e) != null;
     }
 }

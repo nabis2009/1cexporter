@@ -11,9 +11,11 @@ import com.onec.log.exporter.circuitbreaker.CircuitBreaker;
 import com.onec.log.exporter.circuitbreaker.CircuitBreakerOpenException;
 import com.onec.log.exporter.connection.ConnectionManager;
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.util.ExceptionUtils;
 import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
+import java.util.Locale;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.opensearch.client.json.JsonData;
@@ -39,7 +41,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -49,8 +51,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * against rotation-based indices. Query execution is wrapped in a {@link CircuitBreaker}
  * to prevent cascading failures when OpenSearch is unavailable.
  *
- * <p>Connection management is delegated to {@link OpenSearchClientFactory} which implements
- * round-robin node selection with exponential backoff on failure.
+ * <p>Connection management is delegated to {@link OpenSearchClientFactory}: one connection attempt, a single
+ * round-robin pass over the nodes. A failed attempt fails the query; the next query makes a new one
+ * (GitLab #122).
  *
  * @see EventLogQueryService
  * @see EventLogSearchCriteria
@@ -84,28 +87,30 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
     private final String eventLogItemsIndex;
     private final String separation;
     private final List<OpenSearchNode> nodes;
-    private final Duration maxRetryTimeout;
     private final CircuitBreaker circuitBreaker;
     private final ExportMetrics metrics;
 
-    private final boolean ownsExecutor;
-    private final ExecutorService ownedExecutor;
     private final AtomicInteger currentNodeIndex = new AtomicInteger(0);
+    private final @Nullable ExecutorService resetExecutor;
     private final ConnectionManager<OpenSearchClientFactory.ConnectedClient> connectionManager;
 
+    /**
+     * Creates a query service that connects on the given executor.
+     *
+     * @param executor runs the connection attempt; {@code null} — the connection manager runs it on an executor
+     *                 of its own and stops that executor on close
+     */
     public OpenSearchEventLogQueryService(OpenSearchStorageSettings settings,
                                           CircuitBreaker circuitBreaker,
                                           @Nullable ExportMetrics metrics,
-                                          ExecutorService executor) {
+                                          @Nullable ExecutorService executor) {
         Objects.requireNonNull(settings, "settings must not be null");
         this.nodes = new ArrayList<>(settings.getNodes());
-        this.eventLogItemsIndex = OpenSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase());
+        this.eventLogItemsIndex = OpenSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase(Locale.ROOT));
         this.separation = settings.getSeparation();
-        this.maxRetryTimeout = settings.getMaxRetryTimeout();
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         this.metrics = metrics;
-        this.ownsExecutor = (executor == null);
-        this.ownedExecutor = ownsExecutor ? Executors.newVirtualThreadPerTaskExecutor() : executor;
+        this.resetExecutor = executor;
 
         if (nodes.isEmpty()) {
             throw new IllegalArgumentException("OpenSearch nodes must not be empty");
@@ -114,12 +119,7 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
             throw new IllegalArgumentException("OpenSearch index name must not be empty");
         }
 
-        this.connectionManager = ConnectionManager.<OpenSearchClientFactory.ConnectedClient>builder(CIRCUIT_BREAKER_NAME)
-                .connectFactory(() -> OpenSearchClientFactory.connect(nodes, maxRetryTimeout, currentNodeIndex, "Query service"))
-                .closeAction(OpenSearchEventLogQueryService::closeConnectedClient)
-                .closedExceptionSupplier(() -> new OpenSearchStorageException("Query service is closed"))
-                .asyncExecutor(this.ownedExecutor)
-                .build();
+        this.connectionManager = buildConnectionManager(executor, null);
     }
 
     public OpenSearchEventLogQueryService(OpenSearchStorageSettings settings,
@@ -149,21 +149,28 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
                                    OpenSearchTransport transport) {
         Objects.requireNonNull(settings, "settings must not be null");
         this.nodes = new ArrayList<>(settings.getNodes());
-        this.eventLogItemsIndex = OpenSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase());
+        this.eventLogItemsIndex = OpenSearchClientFactory.fixIndexName(settings.getIndex().toLowerCase(Locale.ROOT));
         this.separation = settings.getSeparation();
-        this.maxRetryTimeout = settings.getMaxRetryTimeout();
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         this.metrics = metrics;
-        this.ownsExecutor = true;
-        this.ownedExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        this.resetExecutor = null;
 
-        this.connectionManager = ConnectionManager.<OpenSearchClientFactory.ConnectedClient>builder(CIRCUIT_BREAKER_NAME)
-                .connectFactory(() -> OpenSearchClientFactory.connect(nodes, maxRetryTimeout, currentNodeIndex, "Query service"))
+        this.connectionManager = buildConnectionManager(null,
+                new OpenSearchClientFactory.ConnectedClient(client, null, transport));
+    }
+
+    private ConnectionManager<OpenSearchClientFactory.ConnectedClient> buildConnectionManager(
+            @Nullable ExecutorService executor,
+            @Nullable OpenSearchClientFactory.ConnectedClient preConnected) {
+        var builder = ConnectionManager.<OpenSearchClientFactory.ConnectedClient>builder(CIRCUIT_BREAKER_NAME)
+                .connectFactory(() -> OpenSearchClientFactory.connect(nodes, currentNodeIndex, "Query service"))
                 .closeAction(OpenSearchEventLogQueryService::closeConnectedClient)
                 .closedExceptionSupplier(() -> new OpenSearchStorageException("Query service is closed"))
-                .asyncExecutor(this.ownedExecutor)
-                .preConnectedClient(new OpenSearchClientFactory.ConnectedClient(client, null, transport))
-                .build();
+                .asyncExecutor(executor);
+        if (preConnected != null) {
+            builder.preConnectedClient(preConnected);
+        }
+        return builder.build();
     }
 
     private static void closeConnectedClient(OpenSearchClientFactory.ConnectedClient cc) {
@@ -188,41 +195,30 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
 
     private CompletableFuture<EventLogSearchResult> executeSearch(EventLogSearchCriteria criteria) {
         long startTime = System.currentTimeMillis();
-        OpenSearchAsyncClient currentClient = getClientOrFail();
+        OpenSearchClientFactory.ConnectedClient connected = connectedOrFail();
+        OpenSearchAsyncClient currentClient = connected.asyncClient();
 
         SearchRequest searchRequest = buildSearchRequest(criteria);
 
-        CompletableFuture<EventLogSearchResult> rejected = rejectIfCircuitBreakerOpen("Search");
-        if (rejected != null) {
-            return rejected;
-        }
-
-        try {
-            return currentClient.search(searchRequest, ObjectNode.class)
-                    .thenApply(response -> {
-                        circuitBreaker.recordSuccess();
-                        var totalHits = response.hits().total();
-                        long totalCount = totalHits != null ? totalHits.value() : 0L;
-                        List<EventLogItem> items = response.hits().hits().stream()
-                                .map(this::mapHitToEventLogItem)
-                                .filter(Objects::nonNull)
-                                .toList();
-                        recordQueryMetrics(System.currentTimeMillis() - startTime);
-                        return new EventLogSearchResult(items, totalCount, criteria.offset(), criteria.limit());
-                    }).exceptionally(ex -> {
-                        handleQueryFailure(ex);
-                        throw wrapException("Search query failed", ex);
-                    });
-        } catch (IOException e) {
-            handleQueryFailure(e);
-            return CompletableFuture.failedFuture(
-                    new OpenSearchStorageException("Search query failed", e));
-        }
+        return circuitBreaker.executeAsync(() -> start(() -> currentClient.search(searchRequest, ObjectNode.class))
+                .thenApply(response -> {
+                    var totalHits = response.hits().total();
+                    long totalCount = totalHits != null ? totalHits.value() : 0L;
+                    List<EventLogItem> items = response.hits().hits().stream()
+                            .map(this::mapHitToEventLogItem)
+                            .filter(Objects::nonNull)
+                            .toList();
+                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    return new EventLogSearchResult(items, totalCount, criteria.offset(), criteria.limit());
+                })).exceptionally(ex -> {
+                    throw queryFailure("Search", ex, connected);
+                });
     }
 
     private CompletableFuture<Long> executeCount(EventLogSearchCriteria criteria) {
         long startTime = System.currentTimeMillis();
-        OpenSearchAsyncClient currentClient = getClientOrFail();
+        OpenSearchClientFactory.ConnectedClient connected = connectedOrFail();
+        OpenSearchAsyncClient currentClient = connected.asyncClient();
 
         String indexPattern = buildIndexPattern();
         BoolQuery boolQuery = buildBoolQuery(criteria);
@@ -231,34 +227,36 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
                 .index(indexPattern)
                 .query(q -> q.bool(boolQuery)));
 
-        CompletableFuture<Long> rejected = rejectIfCircuitBreakerOpen("Count");
-        if (rejected != null) {
-            return rejected;
-        }
+        return circuitBreaker.executeAsync(() -> start(() -> currentClient.count(countRequest))
+                .thenApply(response -> {
+                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    return response.count();
+                })).exceptionally(ex -> {
+                    throw queryFailure("Count", ex, connected);
+                });
+    }
 
+    /** A query start that the OpenSearch async client may refuse with a checked {@link IOException}. */
+    @FunctionalInterface
+    private interface QueryStart<T> {
+        CompletableFuture<T> start() throws IOException;
+    }
+
+    /** Starts the query, turning a refused start into a failed future so that it ends like any failure. */
+    private static <T> CompletableFuture<T> start(QueryStart<T> query) {
         try {
-            return currentClient.count(countRequest)
-                    .thenApply(response -> {
-                        circuitBreaker.recordSuccess();
-                        recordQueryMetrics(System.currentTimeMillis() - startTime);
-                        return response.count();
-                    }).exceptionally(ex -> {
-                        handleQueryFailure(ex);
-                        throw wrapException("Count query failed", ex);
-                    });
+            return query.start();
         } catch (IOException e) {
-            handleQueryFailure(e);
-            return CompletableFuture.failedFuture(
-                    new OpenSearchStorageException("Count query failed", e));
+            return CompletableFuture.failedFuture(e);
         }
     }
 
-    private OpenSearchAsyncClient getClientOrFail() {
+    private OpenSearchClientFactory.ConnectedClient connectedOrFail() {
         var connected = connectionManager.getClient();
         if (connected == null) {
             throw new OpenSearchStorageException("OpenSearch client is not connected");
         }
-        return connected.asyncClient();
+        return connected;
     }
 
     private SearchRequest buildSearchRequest(EventLogSearchCriteria criteria) {
@@ -281,27 +279,38 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
         });
     }
 
-    // NOTE: TOCTOU race condition exists between isCallPermitted() and the actual request.
-    // This is an architectural limitation of the async API — the circuit breaker check and
-    // the request execution cannot be performed atomically. The window is small and acceptable:
-    // in the worst case, a request may be sent right after the circuit breaker opens, which
-    // aligns with the at-least-once delivery semantics of the system.
-    @Nullable
-    private <T> CompletableFuture<T> rejectIfCircuitBreakerOpen(String queryType) {
-        if (!circuitBreaker.isCallPermitted()) {
-            recordQueryErrorMetrics();
-            log.warn("{} query rejected: circuit breaker is open", queryType);
-            return CompletableFuture.failedFuture(
-                    new StorageUnavailableException(UNAVAILABLE_MESSAGE,
-                            new CircuitBreakerOpenException(circuitBreaker.getName(), Duration.ZERO)));
+    /**
+     * Turns a failed query into what the caller gets: a rejection by the circuit breaker into
+     * {@link StorageUnavailableException}, anything else into a storage exception. The breaker has already
+     * recorded the outcome — {@link CircuitBreaker#executeAsync} does it once, when the query completes.
+     *
+     * <p>A connection error resets the client the query used, and only that one (GitLab #122): a query that
+     * failed late must not close the client another query has just connected.
+     */
+    private RuntimeException queryFailure(String queryType, Throwable ex,
+                                          OpenSearchClientFactory.ConnectedClient connected) {
+        recordQueryErrorMetrics();
+        if (ExceptionUtils.unwrapCompletion(ex) instanceof CircuitBreakerOpenException rejected) {
+            log.warn("{} query rejected: {}", queryType, rejected.getMessage());
+            return new StorageUnavailableException(UNAVAILABLE_MESSAGE, rejected);
         }
-        return null;
+        if (OpenSearchClientFactory.isConnectionError(ex)) {
+            resetClientOffIoThread(connected);
+        }
+        return wrapException(queryType + " query failed", ex);
     }
 
-    private void handleQueryFailure(Throwable ex) {
-        circuitBreaker.recordFailure();
-        recordQueryErrorMetrics();
-        connectionManager.resetOnConnectionError(ex, OpenSearchClientFactory::isConnectionError);
+    private void resetClientOffIoThread(OpenSearchClientFactory.ConnectedClient connected) {
+        Runnable reset = () -> connectionManager.resetClient(connected);
+        if (resetExecutor != null) {
+            try {
+                CompletableFuture.runAsync(reset, resetExecutor);
+            } catch (RejectedExecutionException _) {
+                // Executor is shutting down; close() closes the client directly.
+            }
+            return;
+        }
+        Thread.ofVirtual().name("opensearch-query-reset").start(reset);
     }
 
     private String buildIndexPattern() {
@@ -503,9 +512,6 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
     @Override
     public void close() {
         connectionManager.close();
-        if (ownsExecutor) {
-            ownedExecutor.close();
-        }
         circuitBreaker.close();
     }
 

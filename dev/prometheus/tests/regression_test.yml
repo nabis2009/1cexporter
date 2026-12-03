@@ -1,0 +1,72 @@
+# promtool test rules — регрессионные алерты (#60).
+#
+# Оба правила ниже были мертвы до этого теста: одно ссылалось на histogram-серии, которых
+# приложение не публикует, второе соединяло голым `and` метрики с разными наборами меток.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # OnecLogSpillReplaySlow: таймер публикуется как summary (publishPercentiles), то есть
+  # серии {quantile="0.95"}, _count и _sum — и НИКАКИХ _bucket. Правило обязано читать квантиль.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_spill_replay_duration_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",quantile="0.95"}'
+        values: '7x120'
+      - series: 'onec_log_spill_replay_duration_seconds{job="1cexporter",instance="app:8080",destination="clickhouse",quantile="0.5"}'
+        values: '1x120'
+      - series: 'onec_log_spill_replay_duration_seconds_count{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: OnecLogSpillReplaySlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              destination: clickhouse
+              quantile: "0.95"
+            exp_annotations:
+              summary: "p95 replay latency для clickhouse > 5s"
+              description: "Проигрывание spill-файлов стало медленным, может накапливаться backlog"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogSpillReplaySlow"
+
+  # OnecLogThreadStarvation: queue_blocked несёт только exporter, events_exported —
+  # destination+exporter, причём один exporter может писать в несколько destination.
+  # Обе стороны сворачиваются к (job, instance, exporter): producer блокируется 15 раз/с,
+  # суммарный экспорт по двум бэкендам — 20 событий/с (< 100).
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_queue_blocked_total{job="1cexporter",instance="app:8080",exporter="db"}'
+        values: '0+225x160'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db"}'
+        values: '0+150x160'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '0+150x160'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: OnecLogThreadStarvation
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: 1cexporter
+              instance: app:8080
+              exporter: db
+            exp_annotations:
+              summary: "Producer blocked, writers idle — возможен pinning на carrier"
+              description: "Проверить JFR на jdk.VirtualThreadPinned; при подтверждении — rollback коммита d7fc7e59"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogThreadStarvation"
+
+  # Негатив: producer блокируется, но writers успевают (200 событий/с) — алерта нет.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_queue_blocked_total{job="1cexporter",instance="app:8080",exporter="db"}'
+        values: '0+225x160'
+      - series: 'onec_log_events_exported_total{job="1cexporter",instance="app:8080",destination="clickhouse",exporter="db"}'
+        values: '0+3000x160'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: OnecLogThreadStarvation
+        exp_alerts: []

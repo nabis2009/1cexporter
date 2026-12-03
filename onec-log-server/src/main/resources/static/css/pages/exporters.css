@@ -78,4 +78,45 @@
 
 .exp-card-alert {
   margin: 0 var(--density-pad-card) var(--density-pad-card);
+  /* Несколько групп отказов — несколько строк: иконка встаёт к первой, а не в середину блока. */
+  align-items: flex-start;
+}
+
+/* --- Отказы экспортёров регистрации, сгруппированные по причине --- */
+
+.exp-failure + .exp-failure {
+  margin-top: calc(var(--density-gap) / 2);
+}
+
+.exp-failure__bases {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.exp-failure__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.exp-failure__meta {
+  font-weight: 400;
+  font-size: var(--density-font-xs);
+  color: var(--foreground-muted);
+}
+
+.exp-failure__more summary {
+  cursor: pointer;
+  font-weight: 400;
+  font-size: var(--density-font-xs);
+  color: var(--foreground-muted);
+}
+
+.exp-failure__reason {
+  font-size: var(--density-font-xs);
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }

@@ -38,16 +38,21 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
             return null;
         }
 
+        // Бюджет делится на ноды: раньше каждой доставался весь бюджет цикла, поэтому первая же
+        // нода, упавшая по таймауту, не оставляла времени остальным.
+        long perNodeTimeoutMs = attemptBudget(nodes.size()).toMillis();
+
         for (OpenSearchNode node : nodes) {
+            OpenSearchTransport transport = null;
             try {
                 HttpHost httpHost = HttpHost.create(node.getHost());
                 ApacheHttpClient5TransportBuilder builder = ApacheHttpClient5TransportBuilder.builder(httpHost);
                 configureAuthentication(builder, node);
                 // Явные таймауты обязательны: бюджет цикла соблюдается пропуском, а не прерыванием,
                 // поэтому зависший узел иначе заморозил бы обновление health до таймаута сокета ОС.
-                builder.setRequestConfigCallback(this::applyTimeouts);
+                builder.setRequestConfigCallback(cfg -> applyTimeouts(cfg, perNodeTimeoutMs));
 
-                OpenSearchTransport transport = builder.build();
+                transport = builder.build();
                 OpenSearchClient client = new OpenSearchClient(transport);
 
                 boolean alive = client.ping().value();
@@ -55,9 +60,12 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
                     log.info("OpenSearch health indicator initialized with node: {}", node.getHost());
                     return new ClientHolder(transport, client, node.getHost());
                 }
-                transport.close();
+                closeTransportAsync(transport);
             } catch (Exception e) {
                 log.warn("Failed to connect to OpenSearch node {}: {}", node.getHost(), e.getMessage());
+                // Раньше транспорт забракованной ноды здесь просто терялся — утечка на каждом цикле
+                // проверки, пока бэкенд лежит.
+                closeTransportAsync(transport);
             }
         }
         return null;
@@ -83,12 +91,30 @@ public class OpenSearchHealthIndicator extends AbstractClientHealthIndicator<Ope
     }
 
     private org.apache.hc.client5.http.config.RequestConfig.Builder applyTimeouts(
-            org.apache.hc.client5.http.config.RequestConfig.Builder builder) {
-        long timeoutSec = properties.getServer().getHealthCheckTimeoutSec();
+            org.apache.hc.client5.http.config.RequestConfig.Builder builder, long timeoutMs) {
         return builder
-                .setConnectTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec))
-                .setResponseTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec))
-                .setConnectionRequestTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(timeoutSec));
+                .setConnectTimeout(org.apache.hc.core5.util.Timeout.ofMilliseconds(timeoutMs))
+                .setResponseTimeout(org.apache.hc.core5.util.Timeout.ofMilliseconds(timeoutMs))
+                .setConnectionRequestTimeout(org.apache.hc.core5.util.Timeout.ofMilliseconds(timeoutMs));
+    }
+
+    /**
+     * Закрывает забракованный транспорт вне критического пути — см.
+     * {@code ElasticSearchHealthIndicator#closeRestClientAsync}: закрытие async-клиента ждёт
+     * остановки I/O-реактора и ничем не ограничено, а внутри цикла оно съедает бюджет уже после
+     * того, как все ноды отказали.
+     */
+    private void closeTransportAsync(OpenSearchTransport transport) {
+        if (transport == null) {
+            return;
+        }
+        Thread.ofVirtual().name("opensearch-health-close").start(() -> {
+            try {
+                transport.close();
+            } catch (Exception e) {
+                log.debug("Error closing OpenSearch transport during node probe: {}", e.getMessage());
+            }
+        });
     }
 
     private List<OpenSearchNode> resolveNodes() {

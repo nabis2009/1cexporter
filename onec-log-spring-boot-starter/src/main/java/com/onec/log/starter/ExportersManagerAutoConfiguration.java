@@ -3,7 +3,9 @@ package com.onec.log.starter;
 import com.onec.log.converter.ConverterMetrics;
 import com.onec.log.converter.EventLogConverter;
 import com.onec.log.converter.EventPresentationMapper;
+import com.onec.log.core.StorageType;
 import com.onec.log.exporter.metrics.ExportMetrics;
+import com.onec.log.exporter.spill.SpillTempFileSweeper;
 import com.onec.log.manager.ActiveStorageProvider;
 import com.onec.log.manager.Configuration;
 import com.onec.log.manager.ExportersManager;
@@ -11,11 +13,14 @@ import com.onec.log.manager.ManagerMetrics;
 import com.onec.log.manager.NoneStorageFactory;
 import com.onec.log.manager.StorageFactory;
 import com.onec.log.parser.reader.ParserMetrics;
+import com.onec.log.starter.properties.OnecLogSpillProperties;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -23,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import jakarta.annotation.PreDestroy;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -33,6 +39,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 
 /**
@@ -75,6 +82,9 @@ public class ExportersManagerAutoConfiguration {
     private static final int ORDER_VICTORIALOGS = 60;
     private static final int ORDER_FILE = 70;
 
+    /** Name of the export factory bean — the documented extension point (docs/EXTENSION_POINTS.md). */
+    static final String EXPORT_STORAGE_FACTORY = "exportStorageFactory";
+
     private final OnecLogProperties properties;
     private final AtomicReference<ExecutorService> storageExecutor = new AtomicReference<>();
 
@@ -104,12 +114,15 @@ public class ExportersManagerAutoConfiguration {
         config.setShutdownGracefulTimeoutSec(properties.getShutdown().getGracefulTimeoutSec());
         config.setShutdownForceTimeoutSec(properties.getShutdown().getForceTimeoutSec());
         config.setRestartDelaySec(properties.getExporter().getRestartDelaySec());
+        config.setMaxRestartDelaySec(properties.getExporter().getMaxRestartDelaySec());
         config.setRetryAttempts(properties.getExporter().getRetryAttempts());
         config.setRetryBaseDelayMs(properties.getExporter().getRetryBaseDelayMs());
         config.setIdlePauseMs(properties.getExporter().getIdlePauseMs());
         config.setMaxConcurrentExporters(properties.getExporter().getMaxConcurrentExporters());
         config.setBusyLeaseMs(properties.getExporter().getBusyLeaseMs());
         config.setReferenceResolutionTimeoutSec(properties.getConverter().getReferenceResolutionTimeoutSec());
+        config.setLgfCacheMaxSize(properties.getParser().getLgfCacheMaxSize());
+        config.setLgfCacheTtlSec(properties.getParser().getLgfCacheTtlSec());
         return config;
     }
 
@@ -205,15 +218,19 @@ public class ExportersManagerAutoConfiguration {
      * Creates a ClickHouse storage factory when ClickHouse is enabled.
      *
      * <p>Enabled via {@code onec.log.clickhouse.enabled=true}.
-     * Marked as {@code @Primary} to resolve ambiguity when both ClickHouse
-     * and Elasticsearch are enabled simultaneously.
+     *
+     * <p>Deliberately not {@code @Primary}: ambiguity between simultaneously enabled backends is
+     * resolved by {@link #exportStorageFactory(ObjectProvider, Map)}, which picks by
+     * {@code onec.log.exporter.preferred-storage} and then by {@link Order}, returning this very
+     * bean when ClickHouse is selected. {@code @Primary} here used to collide with
+     * the {@code @Bean @Primary StorageFactory} extension point documented in
+     * docs/EXTENSION_POINTS.md — see ADR-0003.
      *
      * @param metricsOptional optional export metrics for monitoring
      * @param storageExecutorService executor for storage I/O operations
      * @return factory for creating ClickHouse storage instances
      */
     @Bean
-    @Primary
     @ConditionalOnMissingBean(name = "clickHouseStorageFactory")
     @Order(ORDER_CLICKHOUSE)
     @ConditionalOnProperty(prefix = "onec.log.clickhouse", name = "enabled", havingValue = "true")
@@ -351,7 +368,6 @@ public class ExportersManagerAutoConfiguration {
      *
      * <p>Enabled via {@code onec.log.file.enabled=true}.
      *
-     * @param metricsOptional optional export metrics for monitoring
      * @return factory for creating File storage instances
      */
     @Bean
@@ -400,6 +416,97 @@ public class ExportersManagerAutoConfiguration {
     }
 
     /**
+     * The export factory: a single, stably named bean the application can replace, declared after every
+     * backend factory so that their {@code @ConditionalOnMissingBean(StorageFactory.class)} conditions
+     * are evaluated without it.
+     *
+     * <p>Selection strategy:
+     * <ol>
+     *   <li>If {@code onec.log.exporter.preferred-storage} is set and the matching backend bean is
+     *       registered, that bean is returned.</li>
+     *   <li>If the preferred backend is unavailable (disabled, {@code NONE}, or {@code PENDING}),
+     *       a warning is logged and the {@link Order} fallback applies — matching
+     *       {@code onec.log.query.preferred-storage}.</li>
+     *   <li>Otherwise the candidate with the lowest {@link Order} value is returned.</li>
+     * </ol>
+     *
+     * <p>It returns the chosen per-backend bean <em>itself</em> rather than a
+     * wrapper around it (the same shape as {@code QueryServiceAutoConfiguration#primaryEventLogQueryService}), so
+     * {@code getBean(StorageFactory.class)} keeps yielding the very {@code *StorageFactoryBean} it
+     * yielded before ADR-0003 in every backend combination — this bean is a second name for
+     * an existing instance, not a new implementation on the export path.
+     *
+     * <p>Being the only {@code @Primary} factory of the starter is what frees {@code @Primary} for the
+     * application; {@link StorageFactoryPrimaryPostProcessor} hands the flag over when the application
+     * declares its own factory. {@code destroyMethod = ""} because the returned instance is destroyed
+     * under its own bean name.
+     *
+     * <p>{@code @Order(HIGHEST_PRECEDENCE)} is about that shared instance, not about precedence among
+     * backends — this bean excludes itself when picking. Spring resolves the order of a streamed
+     * bean through an identity lookup instance → bean name, and the chosen factory is now reachable
+     * under two names; without an order here the alias could answer that lookup and sort the elected
+     * factory <em>last</em> in every {@code orderedStream()} of {@link StorageFactory}. Whichever name
+     * answers it now, the elected factory comes first.
+     *
+     * <p>The spill decorator is deliberately not applied here but in
+     * {@link #exportersManager}: replacing this bean by name must not silently cost
+     * the application its disk spill buffer.
+     *
+     * @param storageFactories       the per-backend candidates; excludes this bean, as Spring never injects a
+     *                               bean into its own multi-element dependency
+     * @param storageFactoriesByName the same candidates keyed by bean name, used to resolve
+     *                               {@code onec.log.exporter.preferred-storage}
+     * @return the storage factory export will use
+     */
+    @Bean(name = EXPORT_STORAGE_FACTORY, destroyMethod = "")
+    @Primary
+    @Order(Ordered.HIGHEST_PRECEDENCE)
+    @ConditionalOnMissingBean(name = EXPORT_STORAGE_FACTORY)
+    StorageFactory exportStorageFactory(ObjectProvider<StorageFactory> storageFactories,
+                                        Map<String, StorageFactory> storageFactoriesByName) {
+        StorageType preferredStorage = properties.getExporter().getPreferredStorage();
+        if (preferredStorage != null) {
+            StorageFactory preferred = findExportFactoryByStorageType(preferredStorage, storageFactoriesByName);
+            if (preferred != null) {
+                log.info("Export: using preferred storage backend: {}", preferredStorage);
+                return preferred;
+            }
+            log.warn("Export: preferred storage {} is not available, falling back to default @Order precedence",
+                    preferredStorage);
+        }
+        return storageFactories.orderedStream()
+                .findFirst()
+                .orElseThrow(ExportersManagerAutoConfiguration::noFactoryAvailable);
+    }
+
+    private static @Nullable StorageFactory findExportFactoryByStorageType(
+            StorageType storageType, Map<String, StorageFactory> storageFactoriesByName) {
+        String beanName = switch (storageType) {
+            case CLICKHOUSE -> "clickHouseStorageFactory";
+            case ELASTICSEARCH -> "elasticSearchStorageFactory";
+            case OPENSEARCH -> "openSearchStorageFactory";
+            case LOGSTASH -> "logstashStorageFactory";
+            case LOKI -> "lokiStorageFactory";
+            case ALLOY -> "alloyStorageFactory";
+            case VICTORIALOGS -> "victoriaLogsStorageFactory";
+            case FILE -> "fileStorageFactory";
+            case PENDING, NONE -> null;
+        };
+        return beanName != null ? storageFactoriesByName.get(beanName) : null;
+    }
+
+    /**
+     * Static, as {@link org.springframework.beans.factory.config.BeanFactoryPostProcessor}s are created
+     * very early and a non-static factory method would instantiate this configuration class with them.
+     *
+     * @return post-processor keeping a single primary {@link StorageFactory} definition
+     */
+    @Bean
+    static StorageFactoryPrimaryPostProcessor storageFactoryPrimaryPostProcessor() {
+        return new StorageFactoryPrimaryPostProcessor();
+    }
+
+    /**
      * Creates the main exporters manager that orchestrates all export processes.
      *
      * <p>The manager implements {@link org.springframework.context.SmartLifecycle}
@@ -410,27 +517,22 @@ public class ExportersManagerAutoConfiguration {
      * provides graceful degradation by spilling events to disk when the primary
      * storage is unavailable.
      *
-     * <p><strong>Choosing the factory.</strong> {@code @Primary} stays the primary mechanism and
-     * {@code @Order} is only a tie-breaker: {@link ObjectProvider#getIfUnique()} returns the single
-     * candidate, or the {@code @Primary} one when several match, and {@code null} only when the choice
-     * is genuinely ambiguous — which is exactly the ES+OS-without-ClickHouse case that used to fail with
-     * {@code NoUniqueBeanDefinitionException}. Resolving by order alone would silently outrank a user
-     * factory declared as {@code @Bean @Primary StorageFactory}, the extension point documented in
-     * docs/EXTENSION_POINTS.md.
+     * <p><strong>Choosing the factory.</strong> There is exactly one primary {@link StorageFactory} in
+     * the context — {@link #exportStorageFactory(ObjectProvider, Map)}, or the application's own factory
+     * once {@link StorageFactoryPrimaryPostProcessor} has handed the flag over — so
+     * {@link ObjectProvider#getIfUnique()} resolves it in a single step. The {@code @Order} fallback
+     * below stays as a safety net for a context whose primary was cleared without a replacement.
      *
-     * <p>Note that {@code getIfUnique()} does not always return {@code null}: with two {@code @Primary}
-     * beans of this type Spring throws {@code NoUniqueBeanDefinitionException: more than one 'primary'}
-     * before {@code resolveNotUnique} is ever consulted. That exception is deliberately <em>not</em>
-     * caught — wrapping this call in a catch-and-fall-back would turn an honest startup failure into a
-     * silent pick of ClickHouse.
-     *
-     * <p>The precedent in {@code QueryServiceAutoConfiguration} (concrete bean types plus a
-     * {@code @Primary} aggregator) is deliberately not copied here: an aggregator marked {@code @Primary}
-     * would collide with the documented user-declared {@code @Primary} factory and break the extension
-     * point outright.
+     * <p>Resolving by order alone instead would silently outrank a user factory declared as
+     * {@code @Bean @Primary StorageFactory}, the extension point documented in
+     * docs/EXTENSION_POINTS.md; leaving {@code @Primary} on a backend factory, as the starter did
+     * before ADR-0003, made that same extension point fail the context outright (issue #43).
      *
      * @param configuration exporter settings
-     * @param storageFactories all storage factory candidates
+     * @param storageFactories all storage factory candidates, for choosing the one export uses —
+     *                         only the provider knows which of them is primary
+     * @param storageFactoriesByName the same candidates keyed by bean name, for the diagnostics below —
+     *                               only the names tell a backend from the export factory
      * @param metricsOptional optional export metrics for spill monitoring
      * @param converterOptional optional event log converter for DI
      * @return the exporters lifecycle manager
@@ -439,6 +541,7 @@ public class ExportersManagerAutoConfiguration {
     @ConditionalOnMissingBean
     ExportersManager exportersManager(Configuration configuration,
                                       ObjectProvider<StorageFactory> storageFactories,
+                                      Map<String, StorageFactory> storageFactoriesByName,
                                       Optional<ExportMetrics> metricsOptional,
                                       Optional<EventLogConverter> converterOptional,
                                       Optional<MeterRegistry> registryOptional,
@@ -446,24 +549,33 @@ public class ExportersManagerAutoConfiguration {
                                       Optional<ParserMetrics> parserMetricsOptional,
                                       Optional<ConverterMetrics> converterMetricsOptional,
                                       EventPresentationMapper eventPresentationMapper) {
-        List<StorageFactory> allStorageFactories = storageFactories.orderedStream().toList();
         StorageFactory primaryFactory = storageFactories.getIfUnique();
         StorageFactory storageFactory = primaryFactory != null
                 ? primaryFactory
-                : allStorageFactories.stream()
+                : storageFactories.orderedStream()
                         .findFirst()
-                        .orElseThrow(() -> new IllegalStateException(
-                                "No StorageFactory bean is available; noneStorageFactory should have been "
-                                        + "registered as a fallback"));
+                        .orElseThrow(ExportersManagerAutoConfiguration::noFactoryAvailable);
 
-        if (allStorageFactories.size() > 1) {
-            log.warn("Multiple storage backends enabled ({}); export will use {} (chosen by {}). "
-                    + "Disable unused backends to avoid confusion.",
-                    allStorageFactories.stream()
-                            .map(f -> f.getClass().getSimpleName())
-                            .toList(),
-                    storageFactory.getClass().getSimpleName(),
-                    primaryFactory != null ? "@Primary" : "@Order");
+        // Counted by bean name, not by instance: exportStorageFactory is a second name for the elected
+        // per-backend bean when the starter declares it, and a wholly separate instance when the
+        // application replaces it by name. Either way it is not a backend of its own, and either way
+        // counting it would announce a multi-backend setup to someone running a single backend.
+        // An application factory declared under any other name does count here — it is a candidate the
+        // operator should know about, even though "backends" is a loose word for it.
+        List<String> enabledBackends = storageFactoriesByName.entrySet().stream()
+                .filter(entry -> !EXPORT_STORAGE_FACTORY.equals(entry.getKey()))
+                .map(entry -> entry.getValue().getClass().getSimpleName())
+                .toList();
+
+        if (enabledBackends.size() > 1) {
+            // The mechanism behind the choice is not named here: the primary bean is the export factory,
+            // which itself picks by @Order, so "the primary bean won" no longer means @Primary decided.
+            // What moved the primary flag is logged, once, by StorageFactoryPrimaryPostProcessor.
+            log.warn("Multiple storage backends enabled ({}); export will use {}. "
+                    + "Disable the unused ones — or drop the extra factory, if one of these is yours — "
+                    + "to avoid confusion.",
+                    enabledBackends,
+                    storageFactory.getClass().getSimpleName());
         }
 
         StorageFactory effectiveFactory = storageFactory;
@@ -488,8 +600,7 @@ public class ExportersManagerAutoConfiguration {
         observationRegistryOptional.ifPresent(manager::setObservationRegistry);
 
         registryOptional.ifPresent(registry -> {
-            ManagerMetrics metrics = new ManagerMetrics(registry, manager::getActiveExportersCount,
-                    manager::getAdmissionWaitingCount);
+            ManagerMetrics metrics = new ManagerMetrics(registry, manager);
             manager.setMetrics(metrics);
         });
 
@@ -497,5 +608,19 @@ public class ExportersManagerAutoConfiguration {
         converterMetricsOptional.ifPresent(manager::setConverterMetrics);
 
         return manager;
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "onec.log.spill", name = "enabled", havingValue = "true", matchIfMissing = true)
+    SpillTempFileSweeper spillTempFileSweeper() {
+        Path baseDir = OnecLogSpillProperties.resolveBaseDirectory(properties.getSpill().getDirectory());
+        return SpillTempFileSweeper.startScheduled(baseDir);
+    }
+
+    // Both callers state the same impossibility: noneStorageFactory registers whenever nothing else did.
+    private static IllegalStateException noFactoryAvailable() {
+        return new IllegalStateException("No StorageFactory bean is available; noneStorageFactory should "
+                + "have been registered as a fallback");
     }
 }

@@ -15,6 +15,7 @@ import com.onec.log.exporter.spill.DiskSpillWriter;
 import com.onec.log.exporter.spill.FallbackEventLogWriter;
 import com.onec.log.exporter.spill.SpillReplayService;
 import com.onec.log.testkit.TestDataGenerator;
+import com.onec.log.testkit.TestPorts;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -106,7 +106,7 @@ class RealStorageOutcomeAccountingTest {
     void realStorageFailureUnderSpillCountsSpilledNotLost() throws Exception {
         Path spillDir = tempDir.resolve("spill");
 
-        try (LogstashStorage storage = deadPortStorage("spill-cursor.json");
+        try (LogstashStorage storage = closedPortStorage("spill-cursor.json");
              var spillWriter = new DiskSpillWriter(spillDir, 100, DESTINATION, metrics);
              // Circuit breaker pinned OPEN so the replay service never drains the spill: the files
              // must stay on disk for us to count, and a running replay would drag in the unrelated
@@ -133,7 +133,7 @@ class RealStorageOutcomeAccountingTest {
     @Test
     @Timeout(60)
     void realStorageFailureWithoutSpillCountsLostExactlyOnce() throws Exception {
-        try (LogstashStorage storage = deadPortStorage("plain-cursor.json")) {
+        try (LogstashStorage storage = closedPortStorage("plain-cursor.json")) {
             runExporter(storage, () -> counterTotal("onec.log.events.lost") >= TOTAL_ITEMS);
         }
 
@@ -150,10 +150,11 @@ class RealStorageOutcomeAccountingTest {
      * <p>That rejection is an {@link IllegalStateException}, a {@code RuntimeException}, and it used
      * to escape {@code FallbackEventLogWriter.trySpillToDisk} past both {@code recordLostItems}
      * calls. The exporter did not make up for it either: {@code classifyFailure}'s
-     * {@code instanceof FallbackEventLogWriter} branch returns {@code LOST} <em>without</em>
+     * {@code instanceof FallbackEventLogWriter} branch returned {@code LOST} <em>without</em>
      * counting, on the assumption that the decorator already did. So both counters stayed at zero
      * while {@code LOST} confirmed the watermark and moved the cursor past the batch — the data was
-     * gone and no metric said so.
+     * gone and no metric said so. Since #126 the decorator counts nothing and the exporter accounts
+     * every {@code LOST} batch itself, once the cursor moves past it.
      *
      * <p>This is the case where the buffer is genuinely unavailable, and it stays a loss after issue
      * #38: the buffer here is closed by hand before the first write, so no ordering or drain inside
@@ -166,7 +167,7 @@ class RealStorageOutcomeAccountingTest {
     void closedSpillBufferCountsLostInsteadOfSilentlyDropping() throws Exception {
         Path spillDir = tempDir.resolve("spill-closed");
 
-        try (LogstashStorage storage = deadPortStorage("closed-spill-cursor.json");
+        try (LogstashStorage storage = closedPortStorage("closed-spill-cursor.json");
              var spillWriter = new DiskSpillWriter(spillDir, 100, DESTINATION, metrics);
              var replayService = new SpillReplayService(spillWriter, storage,
                      () -> CircuitBreaker.State.OPEN, 1, DESTINATION, metrics);
@@ -193,15 +194,10 @@ class RealStorageOutcomeAccountingTest {
      * {@code LogstashStorageException} on the first attempt, so every write fails fast and
      * deterministically.
      */
-    private LogstashStorage deadPortStorage(String cursorFile) throws IOException {
-        int deadPort;
-        try (ServerSocket probe = new ServerSocket(0)) {
-            deadPort = probe.getLocalPort();
-        }
-
+    private LogstashStorage closedPortStorage(String cursorFile) throws IOException {
         var storageSettings = new LogstashStorageSettings();
         storageSettings.setNodes(List.of(LogstashNode.builder()
-                .host("localhost:" + deadPort)
+                .host("localhost:" + TestPorts.closedPort())
                 .build()));
         storageSettings.setIndex("eventlog");
         storageSettings.setSeparation("");

@@ -84,18 +84,22 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
 
     @Override
     public EventLogWriter createStorage(String databaseName) {
-        return wrapWithSpill(delegate.createStorage(databaseName), databaseName);
+        return wrapWithSpill(delegate.createStorage(databaseName), databaseName, null);
     }
 
     @Override
     public EventLogWriter createStorage(String databaseName, @Nullable String storageId) {
-        return wrapWithSpill(delegate.createStorage(databaseName, storageId), databaseName);
+        // storageId is deliberately NOT passed as a qualifier: it is shared across info bases, which
+        // is the very root of the isolation defect this class had. An unqualified caller lands in the
+        // shared sentinel directory instead — honest, and no worse than before.
+        return wrapWithSpill(delegate.createStorage(databaseName, storageId), databaseName, null);
     }
 
     @Override
     public EventLogWriter createStorage(String databaseName, @Nullable String storageId,
                                         @Nullable String storageQualifier) {
-        return wrapWithSpill(delegate.createStorage(databaseName, storageId, storageQualifier), databaseName);
+        return wrapWithSpill(delegate.createStorage(databaseName, storageId, storageQualifier),
+                databaseName, storageQualifier);
     }
 
     /**
@@ -105,6 +109,9 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
      * {@link StorageFactory#createStorages(String, java.util.List)} — no production caller; multi-storage
      * uses one isolated exporter per {@code storageId}.
      */
+    // removal: overrides and delegates to the deprecated-for-removal StorageFactory#createStorages
+    // and CompositeEventLogWriter until both are removed in the 3.0 sweep.
+    @SuppressWarnings("removal")
     @Deprecated(since = "2.6.1", forRemoval = true)
     @Override
     public EventLogWriter createStorages(String databaseName, List<String> storageIds) {
@@ -113,13 +120,14 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
                     storageIds != null && !storageIds.isEmpty() ? storageIds.getFirst() : null);
         }
         List<EventLogWriter> writers = storageIds.stream()
-                .map(id -> wrapWithSpill(delegate.createStorage(databaseName, id), databaseName))
+                .map(id -> wrapWithSpill(delegate.createStorage(databaseName, id), databaseName, null))
                 .toList();
         return new CompositeEventLogWriter(writers);
     }
 
     @SuppressWarnings("java:S2095") // SpillReplayService lifecycle managed by FallbackEventLogWriter
-    private EventLogWriter wrapWithSpill(EventLogWriter primaryWriter, String databaseName) {
+    private EventLogWriter wrapWithSpill(EventLogWriter primaryWriter, String databaseName,
+                                         @Nullable String storageQualifier) {
         // File storage writes to the local disk — the same failure point as the spill buffer. Wrapping it
         // would add no durability (a disk loss takes out both) while doubling writes and advancing the
         // cursor on a false "durable" signal. Hard-disable spill for it and tell the operator why.
@@ -132,8 +140,12 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
         }
 
         String destination = StorageDestinationResolver.resolve(primaryWriter);
-        String safeName = StorageNameUtils.sanitize(databaseName);
-        Path spillDirectory = resolveSpillDirectory(destination, safeName);
+        // Adoption of a pre-isolation directory has to happen BEFORE the writer is built: its
+        // constructor seeds both the size budget and the file-name sequence from one directory
+        // listing, and anything adopted later would be invisible to both.
+        Path spillDirectory = StorageNameUtils.resolveSpillDirectoryWithMigration(
+                OnecLogSpillProperties.resolveBaseDirectory(spillConfig.getDirectory()),
+                destination, databaseName, storageQualifier);
 
         DiskSpillWriter spillWriter = new DiskSpillWriter(
                 spillDirectory, spillConfig.getMaxSizeMb(), destination, metrics);
@@ -147,18 +159,24 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
         Supplier<CircuitBreaker.State> storageStateSupplier = resolveStorageStateSupplier(primaryWriter);
 
         SpillReplayService replayService = new SpillReplayService(
-                spillWriter, primaryWriter, storageStateSupplier,
-                spillConfig.getReplayIntervalSeconds(), destination, metrics,
-                spillConfig.getTtlHours(), spillConfig.isEvictionEnabled(), null);
+                spillWriter, primaryWriter, storageStateSupplier, destination, metrics, null,
+                new SpillReplayService.Settings(spillConfig.getReplayIntervalSeconds(),
+                        spillConfig.getTtlHours(), spillConfig.isEvictionEnabled(),
+                        spillConfig.getQuarantineAfterFailures(), databaseName, storageQualifier));
 
         if (metrics != null) {
-            metrics.registerSpillGauges(destination,
-                    spillWriter::getPendingFileCount,
-                    spillWriter::getPendingBytes);
+            metrics.registerSpillGauges(destination, databaseName, storageQualifier,
+                    new ExportMetrics.SpillGaugeSources(
+                            spillWriter::getPendingFileCount,
+                            spillWriter::getPendingBytes,
+                            spillWriter::getTempFileBytes,
+                            spillWriter::getQuarantineFileCount,
+                            spillWriter::getQuarantineBytes,
+                            replayService::oldestHeldAgeSeconds));
         }
 
-        LOGGER.info("Spill buffer enabled for {} (database: {}, directory: {}, maxSize: {}MB)",
-                destination, databaseName, spillDirectory, spillConfig.getMaxSizeMb());
+        LOGGER.info("Spill buffer enabled for {} (database: {}, qualifier: {}, directory: {}, maxSize: {}MB)",
+                destination, databaseName, storageQualifier, spillDirectory, spillConfig.getMaxSizeMb());
 
         return new FallbackEventLogWriter(primaryWriter, spillWriter, replayService, metrics, destination,
                 null, closeBudget);
@@ -173,9 +191,4 @@ final class SpillStorageFactoryDecorator implements StorageFactory {
         return () -> CircuitBreaker.State.CLOSED;
     }
 
-    private Path resolveSpillDirectory(String destination, String safeDatabaseName) {
-        return OnecLogSpillProperties.resolveBaseDirectory(spillConfig.getDirectory())
-                .resolve(destination)
-                .resolve(safeDatabaseName);
-    }
 }

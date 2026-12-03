@@ -1,0 +1,181 @@
+# promtool test rules — алерты на безвозвратную потерю событий (#131).
+#
+# Ряды моделируют то, что отдаёт /actuator/prometheus: onec_log_events_lost_total{destination, exporter}
+# заводится нулём при регистрации экспортёра, onec_log_events_rejected_total{destination} — нулём для
+# destination экспортёра; растут оба на событие. Наборы меток со стороны Java закреплены
+# ExportMetricsPrometheusContractTest. Интервал 15s совпадает с evaluation_interval из prometheus.yml.
+#
+# В description стоит {{ $value | humanize }} — increase() с экстраполяцией к краям окна. На этой сетке
+# скрейп совпадает с моментом оценки, а первый сэмпл в окне — ноль, к которому increase() значение не
+# тянет, поэтому одиночная потеря в одно событие даёт ровно 1. В проде скрейп и оценка не совпадают, и
+# значение чуть больше 1 — отсюда порог > 0: порог > 1 здесь молчал бы, а в проде горел бы почти всегда.
+# Ожидаемые значения сняты прогоном.
+rule_files:
+  - ../rules-onec-log.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Потеря одного события на 10:15. Алерт горит с того же сэмпла — for нет — и гаснет, когда ноль
+  # 10:00 уходит из окна 15m: последний сэмпл с ним в окне — 24:45. Одно событие — чтобы порог выше
+  # малой потери этот кейс краснил.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '0x40 1x200'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+      - eval_time: 10m15s
+        alertname: OnecLogEventsLost
+        exp_alerts: &lost_db_one
+          - exp_labels: &loki_db
+              severity: critical
+              job: 1cexporter
+              instance: app:8080
+              destination: loki
+              exporter: db
+            exp_annotations:
+              summary: "Потеряны события loki/db"
+              description: "За 15 минут около 1 событий не приняли ни хранилище, ни буфер спилла, и курсор ушёл за них — из журнала они не перечитаются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogEventsLost"
+      - eval_time: 24m45s
+        alertname: OnecLogEventsLost
+        exp_alerts: *lost_db_one
+      - eval_time: 25m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+
+  # Потери раз в 14 мин 45 с — 10:15, 25:00, 39:45: каждая успевает до того, как предыдущая уйдёт из
+  # окна, и алерт горит без перерыва. Раз в 15 минут и реже он распадается на вспышки: каждая гаснет
+  # через 14 мин 45 с после своей потери, когда из окна уходит сэмпл перед ней.
+  # Точки — последний сэмпл перед следующей потерей и сама потеря.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '0x40 1000x58 2000x58 3000x80'
+    alert_rule_test:
+      - eval_time: 24m45s
+        alertname: OnecLogEventsLost
+        exp_alerts:
+          - exp_labels: *loki_db
+            exp_annotations:
+              summary: "Потеряны события loki/db"
+              description: "За 15 минут около 1k событий не приняли ни хранилище, ни буфер спилла, и курсор ушёл за них — из журнала они не перечитаются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogEventsLost"
+      - eval_time: 25m
+        alertname: OnecLogEventsLost
+        exp_alerts: &lost_db_two
+          - exp_labels: *loki_db
+            exp_annotations:
+              summary: "Потеряны события loki/db"
+              description: "За 15 минут около 1.017k событий не приняли ни хранилище, ни буфер спилла, и курсор ушёл за них — из журнала они не перечитаются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogEventsLost"
+      - eval_time: 39m30s
+        alertname: OnecLogEventsLost
+        exp_alerts: *lost_db_two
+      - eval_time: 39m45s
+        alertname: OnecLogEventsLost
+        exp_alerts: *lost_db_two
+
+  # Потерь нет — нулевой ряд с регистрации алерт не поднимает.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+
+  # Рестарт процесса: счётчик начинается заново с нуля, после минуты без скрейпов. Сброс — не потеря,
+  # increase() его не считает, алерт молчит.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '500x40 _x4 0x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+
+  # Рестарт, затем потеря на 14:00: она видна через сброс.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '500x40 _x4 0x10 1000x80'
+    alert_rule_test:
+      - eval_time: 13m45s
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: OnecLogEventsLost
+        exp_alerts:
+          - exp_labels: *loki_db
+            exp_annotations:
+              summary: "Потеряны события loki/db"
+              description: "За 15 минут около 1.01k событий не приняли ни хранилище, ни буфер спилла, и курсор ушёл за них — из журнала они не перечитаются"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogEventsLost"
+
+  # Слепое пятно, а не требование: ряд, который Prometheus впервые видит уже ненулевым (потеря до
+  # первого скрейпа нового экспортёра), алерт не поднимает — у increase() нет нуля для сравнения.
+  # Ветки «ненулевой ряд моложе окна» нет намеренно (комментарий правила); этот кейс держит описание
+  # честным: если ветку добавят, его надо будет перевернуть вместе с рунбуком.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_lost_total{job="1cexporter",instance="app:8080",destination="loki",exporter="db"}'
+        values: '_x40 1000x80'
+    alert_rule_test:
+      - eval_time: 10m15s
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OnecLogEventsLost
+        exp_alerts: []
+
+  # Коллектор отклонил одну запись на 10:15: горит так же, как потеря, — до 24:45, с одной меткой
+  # destination. Нулевые ряды всех остальных destination — каждый экспортёр заводит свой — молчат.
+  - interval: 15s
+    input_series:
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="alloy"}'
+        values: '0x40 1x200'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="clickhouse"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="elasticsearch"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="opensearch"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="logstash"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="loki"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="victorialogs"}'
+        values: '0x240'
+      - series: 'onec_log_events_rejected_total{job="1cexporter",instance="app:8080",destination="file"}'
+        values: '0x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OnecLogEventsRejected
+        exp_alerts: []
+      - eval_time: 10m15s
+        alertname: OnecLogEventsRejected
+        exp_alerts: &rejected_alloy
+          - exp_labels:
+              severity: critical
+              job: 1cexporter
+              instance: app:8080
+              destination: alloy
+            exp_annotations:
+              summary: "alloy отклонил записи — события потеряны"
+              description: "Хранилище приняло запрос, но за 15 минут отклонило около 1 записей; повторить их нечем. Причина — ERROR «Alloy rejected N of M log records»"
+              runbook_url: "docs/RUNBOOKS.md#OnecLogEventsRejected"
+      - eval_time: 24m45s
+        alertname: OnecLogEventsRejected
+        exp_alerts: *rejected_alloy
+      - eval_time: 25m
+        alertname: OnecLogEventsRejected
+        exp_alerts: []

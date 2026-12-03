@@ -12,7 +12,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -135,6 +137,96 @@ class FieldEncryptorTest {
         FieldEncryptor enc = newEncryptor();
         // {enc} prefix but payload too short to contain IV + ciphertext.
         assertThrows(IllegalStateException.class, () -> enc.decrypt("{enc}AAAA"));
+    }
+
+    /**
+     * Red without the fix on {@code FieldEncryptor.encrypt}: it returned any value starting with the
+     * {@code {enc}} literal unchanged, so a real password of that shape was persisted in clear text.
+     */
+    @Test
+    void encryptsPlainTextThatMerelyStartsWithThePrefix() {
+        FieldEncryptor enc = newEncryptor();
+        String plain = "{enc}mypass";
+
+        String encrypted = enc.encrypt(plain);
+
+        assertNotEquals(plain, encrypted);
+        assertEquals(plain, enc.decrypt(encrypted));
+    }
+
+    /**
+     * Red with a bound of {@code IV + 1}: AES-GCM appends a 16-byte tag, so the real minimum is
+     * {@code 12 + 1 + 16 = 29} bytes. A bound of 13 waved through every {@code {enc}} password whose
+     * Base64 payload lands in 13..28 bytes — i.e. most passwords of ordinary length — and encrypt()
+     * then stored them in clear text.
+     */
+    @Test
+    void isEncryptedRejectsPrefixedPlainTextOfCipherTextLikeLength() {
+        // Base64 payloads of 18 and 24 decoded bytes: both sit in the 13..28 gap.
+        assertFalse(FieldEncryptor.isEncrypted("{enc}ThisIsMyVeryLongPassword"));
+        assertFalse(FieldEncryptor.isEncrypted("{enc}Passw0rdPassw0rdPassw0rd"));
+    }
+
+    @Test
+    void encryptsPrefixedPlainTextOfCipherTextLikeLength() {
+        FieldEncryptor enc = newEncryptor();
+        String plain = "{enc}ThisIsMyVeryLongPassword";
+
+        String encrypted = enc.encrypt(plain);
+
+        assertNotEquals(plain, encrypted);
+        assertEquals(plain, enc.decrypt(encrypted));
+    }
+
+    @Test
+    void isEncryptedRejectsPrefixedPlainTextAndAcceptsRealCipherText() {
+        FieldEncryptor enc = newEncryptor();
+
+        assertFalse(FieldEncryptor.isEncrypted("{enc}mypass"));
+        assertFalse(FieldEncryptor.isEncrypted("{enc}!!!"));
+        assertFalse(FieldEncryptor.isEncrypted("plain"));
+        assertFalse(FieldEncryptor.isEncrypted(null));
+        assertTrue(FieldEncryptor.isEncrypted(enc.encrypt("secret")));
+    }
+
+    /**
+     * Red without the fix on {@code FieldEncryptor.forStoragesFile}: a missing key file was silently
+     * replaced by a fresh one (INFO only), and the loss surfaced much later as a decrypt failure.
+     */
+    @Test
+    void refusesToRegenerateKeyWhileEncryptedValuesRemain() throws Exception {
+        Path storages = tempDir.resolve("storages.json");
+        FieldEncryptor first = FieldEncryptor.forStoragesFile(storages);
+        Files.writeString(storages, "[{\"password\":\"" + first.encrypt("secret") + "\"}]");
+        Files.delete(tempDir.resolve(".storages.key"));
+
+        IllegalStateException failure =
+                assertThrows(IllegalStateException.class, () -> FieldEncryptor.forStoragesFile(storages));
+
+        assertTrue(failure.getMessage().contains("1 encrypted field"), failure.getMessage());
+    }
+
+    @Test
+    void allowsKeyRegenerationWhenExplicitlyRequested() throws Exception {
+        Path storages = tempDir.resolve("storages.json");
+        FieldEncryptor first = FieldEncryptor.forStoragesFile(storages);
+        Files.writeString(storages, "[{\"password\":\"" + first.encrypt("secret") + "\"}]");
+        Files.delete(tempDir.resolve(".storages.key"));
+
+        System.setProperty(FieldEncryptor.ALLOW_KEY_REGENERATION_PROPERTY, "true");
+        try {
+            assertNotNull(FieldEncryptor.forStoragesFile(storages));
+        } finally {
+            System.clearProperty(FieldEncryptor.ALLOW_KEY_REGENERATION_PROPERTY);
+        }
+    }
+
+    @Test
+    void generatesKeyOnFirstStartWhenStoragesFileHasNoSecrets() throws Exception {
+        Path storages = tempDir.resolve("storages.json");
+        Files.writeString(storages, "[{\"name\":\"ch\"}]");
+
+        assertNotNull(FieldEncryptor.forStoragesFile(storages));
     }
 
     @Test
