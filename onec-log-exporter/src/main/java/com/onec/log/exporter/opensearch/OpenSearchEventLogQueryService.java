@@ -16,6 +16,7 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.opensearch.client.json.JsonData;
@@ -194,7 +195,7 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
     }
 
     private CompletableFuture<EventLogSearchResult> executeSearch(EventLogSearchCriteria criteria) {
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
         OpenSearchClientFactory.ConnectedClient connected = connectedOrFail();
         OpenSearchAsyncClient currentClient = connected.asyncClient();
 
@@ -208,7 +209,7 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
                             .map(this::mapHitToEventLogItem)
                             .filter(Objects::nonNull)
                             .toList();
-                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                     return new EventLogSearchResult(items, totalCount, criteria.offset(), criteria.limit());
                 })).exceptionally(ex -> {
                     throw queryFailure("Search", ex, connected);
@@ -216,7 +217,7 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
     }
 
     private CompletableFuture<Long> executeCount(EventLogSearchCriteria criteria) {
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
         OpenSearchClientFactory.ConnectedClient connected = connectedOrFail();
         OpenSearchAsyncClient currentClient = connected.asyncClient();
 
@@ -229,7 +230,7 @@ public class OpenSearchEventLogQueryService implements EventLogQueryService, Aut
 
         return circuitBreaker.executeAsync(() -> start(() -> currentClient.count(countRequest))
                 .thenApply(response -> {
-                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                     return response.count();
                 })).exceptionally(ex -> {
                     throw queryFailure("Count", ex, connected);

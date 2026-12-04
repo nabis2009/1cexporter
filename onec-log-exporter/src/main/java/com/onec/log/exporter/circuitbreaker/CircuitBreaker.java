@@ -396,7 +396,7 @@ public final class CircuitBreaker implements AutoCloseable {
     private void transitionToOpenLocked() {
         State previous = state.get();
         if (previous == State.CLOSED || previous == State.HALF_OPEN) {
-            openedAt.set(System.currentTimeMillis());
+            openedAt.set(System.nanoTime());
             failureCount.set(0);
             state.set(State.OPEN);
             recordStateTransition(previous, State.OPEN);
@@ -433,9 +433,9 @@ public final class CircuitBreaker implements AutoCloseable {
     }
 
     private Duration getRemainingWaitDuration() {
-        long elapsed = System.currentTimeMillis() - openedAt.get();
-        long remaining = waitDurationInOpenState.toMillis() - elapsed;
-        return Duration.ofMillis(Math.max(0, remaining));
+        long elapsedNanos = System.nanoTime() - openedAt.get();
+        long remainingNanos = waitDurationInOpenState.toNanos() - elapsedNanos;
+        return Duration.ofNanos(Math.max(0L, remainingNanos));
     }
 
     public State getState() {

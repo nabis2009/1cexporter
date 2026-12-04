@@ -24,6 +24,7 @@ import com.onec.log.model.EventLogItem;
 import com.onec.log.model.Severity;
 import com.onec.log.model.TransactionStatus;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import org.elasticsearch.client.RestClient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -200,7 +201,7 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     }
 
     private CompletableFuture<EventLogSearchResult> executeSearch(EventLogSearchCriteria criteria) {
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
 
         ElasticSearchClientFactory.ConnectedClient connected;
         try {
@@ -221,7 +222,7 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
                             .map(this::mapHitToEventLogItem)
                             .filter(Objects::nonNull)
                             .toList();
-                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                     return new EventLogSearchResult(items, totalCount, criteria.offset(), criteria.limit());
                 })).exceptionally(ex -> {
                     throw queryFailure("Search", ex, connected);
@@ -229,7 +230,7 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
     }
 
     private CompletableFuture<Long> executeCount(EventLogSearchCriteria criteria) {
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
 
         ElasticSearchClientFactory.ConnectedClient connected;
         try {
@@ -248,7 +249,7 @@ public class ElasticSearchEventLogQueryService implements EventLogQueryService, 
 
         return circuitBreaker.executeAsync(() -> currentClient.count(countRequest)
                 .thenApply(response -> {
-                    recordQueryMetrics(System.currentTimeMillis() - startTime);
+                    recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                     return response.count();
                 })).exceptionally(ex -> {
                     throw queryFailure("Count", ex, connected);

@@ -2,6 +2,7 @@ package com.onec.log.starter.properties;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.onec.log.exporter.loki.LokiNode;
+import com.onec.log.exporter.loki.LokiStorageSettings;
 import com.onec.log.starter.validation.NodeAwareStorageConfig;
 import com.onec.log.starter.validation.ValidStorageConfig;
 import jakarta.validation.constraints.Min;
@@ -110,6 +111,18 @@ public class OnecLogLokiProperties implements NodeAwareStorageConfig<LokiNode> {
 
     @Min(value = 1, message = "circuitBreakerPermittedCallsInHalfOpen must be at least 1")
     private int circuitBreakerPermittedCallsInHalfOpen = 2;
+
+    /**
+     * Maximum UTF-8 byte length of a single serialized Loki log line (0 = unlimited).
+     */
+    @Min(value = 0, message = "maxLineBytes must be non-negative")
+    private int maxLineBytes = LokiStorageSettings.DEFAULT_MAX_LINE_BYTES;
+
+    /**
+     * Maximum estimated uncompressed payload bytes per Loki HTTP push request (0 = unlimited).
+     */
+    @Min(value = 0, message = "maxBatchBytes must be non-negative")
+    private int maxBatchBytes = LokiStorageSettings.DEFAULT_MAX_BATCH_BYTES;
 
     /**
      * List of Loki Push API nodes for cluster connection.

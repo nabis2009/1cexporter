@@ -29,13 +29,18 @@ public final class LokiPayloadBuilder {
 
     public static byte[] buildPushPayload(List<EventLogItem> items, String databaseName,
                                           String storageQualifier) {
+        return buildPushPayload(items, databaseName, storageQualifier, 0);
+    }
+
+    public static byte[] buildPushPayload(List<EventLogItem> items, String databaseName,
+                                          String storageQualifier, int maxLineBytes) {
         Objects.requireNonNull(items, "items must not be null");
 
         var sanitizedDb = LokiPayloadUtils.nullOrEmptyToUnknown(databaseName);
         var baos = new ByteArrayOutputStream(Math.max(64, items.size() * 512));
 
         try (var gen = OBJECT_MAPPER.createGenerator(baos)) {
-            writeStreams(gen, items, sanitizedDb, storageQualifier);
+            writeStreams(gen, items, sanitizedDb, storageQualifier, maxLineBytes);
         } catch (JacksonException e) {
             throw new LokiStorageException("Failed to serialize Loki push payload", e);
         }
@@ -45,31 +50,38 @@ public final class LokiPayloadBuilder {
 
     public static byte[] buildCompressedPushPayload(List<EventLogItem> items, String databaseName,
                                                     CompressionType compressionType) {
-        return buildCompressedPushPayload(items, databaseName, null, compressionType);
+        return buildCompressedPushPayload(items, databaseName, null, compressionType, 0);
     }
 
     public static byte[] buildCompressedPushPayload(List<EventLogItem> items, String databaseName,
                                                     String storageQualifier,
                                                     CompressionType compressionType) {
+        return buildCompressedPushPayload(items, databaseName, storageQualifier, compressionType, 0);
+    }
+
+    public static byte[] buildCompressedPushPayload(List<EventLogItem> items, String databaseName,
+                                                    String storageQualifier,
+                                                    CompressionType compressionType,
+                                                    int maxLineBytes) {
         Objects.requireNonNull(items, "items must not be null");
         Objects.requireNonNull(compressionType, "compressionType must not be null");
 
         return switch (compressionType) {
-            case NONE -> buildPushPayload(items, databaseName, storageQualifier);
-            case SNAPPY -> compressSnappy(buildPushPayload(items, databaseName, storageQualifier));
-            case GZIP -> buildGzipCompressedPayload(items, databaseName, storageQualifier);
+            case NONE -> buildPushPayload(items, databaseName, storageQualifier, maxLineBytes);
+            case SNAPPY -> compressSnappy(buildPushPayload(items, databaseName, storageQualifier, maxLineBytes));
+            case GZIP -> buildGzipCompressedPayload(items, databaseName, storageQualifier, maxLineBytes);
         };
     }
 
     private static byte[] buildGzipCompressedPayload(List<EventLogItem> items, String databaseName,
-                                                     String storageQualifier) {
+                                                     String storageQualifier, int maxLineBytes) {
         var sanitizedDb = LokiPayloadUtils.nullOrEmptyToUnknown(databaseName);
         var baos = new ByteArrayOutputStream(Math.max(64, items.size() * 256));
 
         try {
             var gzipStream = new GZIPOutputStream(baos);
             try (gzipStream; var gen = OBJECT_MAPPER.createGenerator(gzipStream)) {
-                writeStreams(gen, items, sanitizedDb, storageQualifier);
+                writeStreams(gen, items, sanitizedDb, storageQualifier, maxLineBytes);
             }
         } catch (IOException e) {
             throw new LokiStorageException("Failed to serialize and compress Loki push payload", e);
@@ -101,7 +113,7 @@ public final class LokiPayloadBuilder {
     }
 
     private static void writeStreams(JsonGenerator gen, List<EventLogItem> items,
-                                     String sanitizedDb, String storageQualifier) {
+                                     String sanitizedDb, String storageQualifier, int maxLineBytes) {
         boolean hasQualifier = storageQualifier != null && !storageQualifier.isBlank();
         gen.writeStartObject();
         gen.writeArrayPropertyStart("streams");
@@ -132,7 +144,7 @@ public final class LokiPayloadBuilder {
                 for (var item : groupItems) {
                     gen.writeStartArray();
                     gen.writeString(toTimestampNanos(item.getDateTime()));
-                    writeLogLineAsString(gen, item, logLineBuf);
+                    writeLogLineAsString(gen, item, logLineBuf, maxLineBytes);
                     writeStructuredMetadata(gen, item);
                     gen.writeEndArray();
                 }
@@ -147,24 +159,8 @@ public final class LokiPayloadBuilder {
     }
 
     private static void writeLogLineAsString(JsonGenerator gen, EventLogItem item,
-                                              ByteArrayOutputStream buf) {
-        buf.reset();
-        try (var inner = OBJECT_MAPPER.createGenerator(buf)) {
-            inner.writeStartObject();
-            inner.writeNumberProperty("id", item.getId());
-            writeIfNotNull(inner, "comment", item.getComment());
-            writeIfNotNull(inner, "data", item.getData());
-            writeIfNotNull(inner, "dataPresentation", item.getDataPresentation());
-            inner.writeNumberProperty("transactionNumber", item.getTransactionNumber());
-            if (item.getTransactionDateTime() != null) {
-                inner.writeStringProperty("transactionDateTime", item.getTransactionDateTime().toString());
-            } else {
-                inner.writeNullProperty("transactionDateTime");
-            }
-            inner.writeNumberProperty("mainPort", item.getMainPort());
-            inner.writeNumberProperty("addPort", item.getAddPort());
-            inner.writeEndObject();
-        }
+                                              ByteArrayOutputStream buf, int maxLineBytes) {
+        LokiPayloadUtils.serializeLogLine(OBJECT_MAPPER, item, buf, maxLineBytes);
         gen.writeString(buf.toString(StandardCharsets.UTF_8));
     }
 

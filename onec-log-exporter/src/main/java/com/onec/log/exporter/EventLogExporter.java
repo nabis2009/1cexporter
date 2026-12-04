@@ -587,7 +587,7 @@ public class EventLogExporter implements AutoCloseable {
      */
     private static final class AdmissionState {
         boolean held;
-        long sinceMs;
+        long sinceNanos;
     }
 
     private void processEventLoop(AtomicBoolean cancellationToken) throws InterruptedException {
@@ -621,7 +621,7 @@ public class EventLogExporter implements AutoCloseable {
         EventLogItem item = null;
         boolean timedOut = false;
 
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
         try {
             item = eventLogReader.get().readNextEventLogItem(stop);
         } catch (EventLogReaderTimeoutException _) {
@@ -632,7 +632,7 @@ public class EventLogExporter implements AutoCloseable {
             if (!ensureAdmitted(admission, stop)) {
                 return false;
             }
-            dispatchReadItem(item, startTime, stop);
+            dispatchReadItem(item, startNanos, stop);
             return true;
         }
 
@@ -662,15 +662,16 @@ public class EventLogExporter implements AutoCloseable {
                 return false;
             }
             admission.held = true;
-            admission.sinceMs = System.currentTimeMillis();
-        } else if (busyLeaseMs > 0 && System.currentTimeMillis() - admission.sinceMs > busyLeaseMs) {
+            admission.sinceNanos = System.nanoTime();
+        } else if (busyLeaseMs > 0
+                && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - admission.sinceNanos) > busyLeaseMs) {
             workAdmission.get().release();
             admission.held = false;
             if (!workAdmission.get().acquire(token)) {
                 return false;
             }
             admission.held = true;
-            admission.sinceMs = System.currentTimeMillis();
+            admission.sinceNanos = System.nanoTime();
         }
         return true;
     }
@@ -683,9 +684,9 @@ public class EventLogExporter implements AutoCloseable {
     }
 
     /** Records read metrics and enqueues a successfully read item, honouring in-flight cancellation. */
-    private void dispatchReadItem(EventLogItem item, long startTime, CancellationToken stop)
+    private void dispatchReadItem(EventLogItem item, long startNanos, CancellationToken stop)
             throws InterruptedException {
-        recordReadMetric(startTime);
+        recordReadMetric(startNanos);
         if (metrics != null) {
             metrics.recordIngestLag(destination, lagFrom(item.getDateTime()));
         }
@@ -716,11 +717,11 @@ public class EventLogExporter implements AutoCloseable {
         recordUnconfirmed(1, ExportMetrics.DISCARD_REASON_QUEUE_FULL_ON_CANCEL);
     }
 
-    private void recordReadMetric(long startTime) {
+    private void recordReadMetric(long startNanos) {
         String lgpFile = currentLgpFile.get();
         if (metrics != null && lgpFile != null) {
-            long duration = System.currentTimeMillis() - startTime;
-            metrics.recordRead(lgpFile, 1, duration);
+            long durationMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+            metrics.recordRead(lgpFile, 1, durationMs);
         }
     }
 
@@ -1308,10 +1309,10 @@ public class EventLogExporter implements AutoCloseable {
             LocalDateTime lastEventTime = lastItem.getDateTime();
             WriteResult result = null;
             try {
-                long writeStart = System.currentTimeMillis();
+                long writeStartNanos = System.nanoTime();
                 result = observeWrite(batch);
                 if (result.outcome() == WriteOutcome.WRITTEN) {
-                    recordWriteMetric(batch.size(), writeStart);
+                    recordWriteMetric(batch.size(), writeStartNanos);
                     if (metrics != null) {
                         metrics.recordDeliveryLag(destination, lagFrom(lastEventTime));
                     }
@@ -1375,12 +1376,12 @@ public class EventLogExporter implements AutoCloseable {
                 boolean stoppedOnError = false;
                 WriteResult result = null;
                 try {
-                    long writeStart = System.currentTimeMillis();
+                    long writeStartNanos = System.nanoTime();
                     result = budgetMs == Long.MAX_VALUE
                             ? observeWrite(batch)
                             : writeBatchOnce(batch, budgetMs);
                     if (result.outcome() == WriteOutcome.WRITTEN) {
-                        recordWriteMetric(batch.size(), writeStart);
+                        recordWriteMetric(batch.size(), writeStartNanos);
                     }
                 } catch (InterruptedException _) {
                     Thread.currentThread().interrupt();
@@ -1700,14 +1701,14 @@ public class EventLogExporter implements AutoCloseable {
             }
         }
 
-        private void recordWriteMetric(int batchSize, long startTime) {
+        private void recordWriteMetric(int batchSize, long startNanos) {
             if (metrics != null) {
-                long duration = System.currentTimeMillis() - startTime;
+                long durationMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
                 if (exporterName != null) {
-                    metrics.recordExport(destination, exporterName, storageQualifier, batchSize, duration);
+                    metrics.recordExport(destination, exporterName, storageQualifier, batchSize, durationMs);
                     metrics.recordBatchSize(exporterName, storageQualifier, batchSize);
                 } else {
-                    metrics.recordExport(destination, batchSize, duration);
+                    metrics.recordExport(destination, batchSize, durationMs);
                     metrics.recordBatchSize(destination, null, batchSize);
                 }
             }

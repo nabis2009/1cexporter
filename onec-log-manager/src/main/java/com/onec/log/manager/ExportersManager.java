@@ -95,6 +95,9 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable, ManagerG
     private final Map<String, AtomicBoolean> runningExporterLoops = new ConcurrentHashMap<>();
     private final Set<StorageBinding> activeStorageBindings = ConcurrentHashMap.newKeySet();
     private final Map<String, Set<StorageBinding>> compositeKeyToBindings = new ConcurrentHashMap<>();
+    // Keys whose binding conflict was already logged at WARN; suppresses repeated per-minute WARN spam
+    // from reviveExporters while the duplicate infobase remains blocked by the active holder.
+    private final Set<String> loggedBindingConflicts = ConcurrentHashMap.newKeySet();
     // Ключи, которые оператор остановил явно и которые запрещено поднимать до явного старта.
     // Проверяются в startSingleExporter — единственной точке, через которую проходят и ревайвал, и
     // автостарт, и обработчики состава watcher'а, поэтому подавление не нужно дублировать в каждом
@@ -1548,7 +1551,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable, ManagerG
         }
 
         StorageBinding binding = storageId == null ? null : new StorageBinding(storageId, dataBaseName);
-        if (!acquireBinding(binding)) {
+        if (!acquireBinding(compositeKey, binding)) {
             return DirectStartResult.Outcome.BINDING_CONFLICT;
         }
 
@@ -1608,15 +1611,21 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable, ManagerG
      * @param binding the claim to acquire, or {@code null} when no storage is bound and no claim is needed
      * @return {@code true} when the caller may proceed, {@code false} when another exporter holds the claim
      */
-    private boolean acquireBinding(@Nullable StorageBinding binding) {
+    private boolean acquireBinding(String compositeKey, @Nullable StorageBinding binding) {
         if (binding == null) {
             return true;
         }
         if (activeStorageBindings.add(binding)) {
+            loggedBindingConflicts.remove(compositeKey);
             return true;
         }
-        logger.warn("Conflict: database '{}' is already being exported to storage '{}'",
-                binding.dataBaseName(), binding.storageId());
+        if (loggedBindingConflicts.add(compositeKey)) {
+            logger.warn("Conflict: database '{}' is already being exported to storage '{}'",
+                    binding.dataBaseName(), binding.storageId());
+        } else {
+            logger.debug("Conflict persists: database '{}' is already being exported to storage '{}' (key: {})",
+                    binding.dataBaseName(), binding.storageId(), compositeKey);
+        }
         return false;
     }
 
@@ -1627,6 +1636,7 @@ public class ExportersManager implements SmartLifecycle, AutoCloseable, ManagerG
     }
 
     private void releaseBindings(String compositeKey) {
+        loggedBindingConflicts.remove(compositeKey);
         Set<StorageBinding> bindings = compositeKeyToBindings.remove(compositeKey);
         if (bindings != null) {
             activeStorageBindings.removeAll(bindings);

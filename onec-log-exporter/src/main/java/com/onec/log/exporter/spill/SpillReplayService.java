@@ -491,7 +491,7 @@ public final class SpillReplayService implements AutoCloseable {
      *         the call through
      */
     private boolean replayFile(Path spillFile) {
-        long start = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
         List<EventLogItem> items = null;
         try {
             items = spillWriter.read(spillFile);
@@ -547,7 +547,8 @@ public final class SpillReplayService implements AutoCloseable {
         if (metrics != null) {
             try {
                 metrics.recordSpillReplayed(destination, items.size());
-                metrics.recordSpillReplayDuration(destination, System.currentTimeMillis() - start);
+                long durationMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+                metrics.recordSpillReplayDuration(destination, durationMs);
             } catch (Exception | Error e) { // NOSONAR java:S1181 - batch is already delivered (#143)
                 logger.error("Failed to record metrics after replaying spill file {} for {}: {}",
                         spillFile.getFileName(), destination, e.toString(), e);

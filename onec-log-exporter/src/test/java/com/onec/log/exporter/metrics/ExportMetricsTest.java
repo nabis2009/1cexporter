@@ -801,6 +801,27 @@ class ExportMetricsTest {
                 "the gauge reads the new session's breaker, CLOSED");
     }
 
+    @Test
+    void negativeDurationsAreClampedToZero() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        ExportMetrics metrics = new ExportMetrics(registry);
+
+        metrics.recordRead("20250714000000.lgp", 1, -4L);
+        metrics.recordExport("loki", "db", QA, 10, -2L);
+        metrics.recordExport("loki", 5, -1L);
+        metrics.recordQuery("clickhouse", -5L);
+        metrics.recordSpillReplayDuration("loki", -3L);
+
+        Assertions.assertEquals(1L, registry.get("onec.log.read.duration")
+                .tag("source", "20250714000000.lgp").timer().count());
+        Assertions.assertEquals(1L, registry.get("onec.log.export.duration")
+                .tags("destination", "loki", "exporter", "db").timer().count());
+        Assertions.assertEquals(1L, registry.get("onec.log.query.duration")
+                .tag("destination", "clickhouse").timer().count());
+        Assertions.assertEquals(1L, registry.get("onec.log.spill.replay.duration")
+                .tag("destination", "loki").timer().count());
+    }
+
     private static List<Meter.Id> breakerMetersNamed(MeterRegistry registry, String name) {
         return registry.getMeters().stream()
                 .map(Meter::getId)

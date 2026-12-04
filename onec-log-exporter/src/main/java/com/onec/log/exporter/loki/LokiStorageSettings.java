@@ -26,6 +26,22 @@ public class LokiStorageSettings extends AbstractStorageSettings {
 
     public static final int DEFAULT_BATCH_TIMEOUT_SEC = 60;
 
+    /**
+     * Default maximum serialized UTF-8 byte length of a single Loki log line.
+     * Kept safely below Loki's default {@code max_line_size} (256 KiB = 262 144 bytes)
+     * so one oversized 1C event does not cause Loki to reject an entire batch with HTTP 400.
+     * Set to {@code 0} to disable truncation.
+     */
+    public static final int DEFAULT_MAX_LINE_BYTES = 240 * 1024;
+
+    /**
+     * Default maximum estimated uncompressed payload size (in bytes) per Loki HTTP push request.
+     * Kept safely below Loki's default 4 MiB gRPC internal message limit (4 194 304 bytes)
+     * so large batches are split into sequential in-order chunks rather than failing with
+     * {@code ResourceExhausted}. Set to {@code 0} to disable chunking.
+     */
+    public static final int DEFAULT_MAX_BATCH_BYTES = 2 * 1024 * 1024;
+
     private List<LokiNode> nodes = new ArrayList<>();
 
     /**
@@ -78,4 +94,18 @@ public class LokiStorageSettings extends AbstractStorageSettings {
 
     private int cursorRetryAttempts = 2;
     private long cursorRetryDelayMs = 500;
+
+    /**
+     * Maximum UTF-8 byte length of a single serialized log line sent to Loki.
+     * Oversized text fields are truncated with {@code "truncated": true} to prevent HTTP 400
+     * ({@code max entry size exceeded}) from failing the whole batch. {@code 0} disables truncation.
+     */
+    private int maxLineBytes = DEFAULT_MAX_LINE_BYTES;
+
+    /**
+     * Maximum estimated uncompressed byte size per Loki push request.
+     * Larger batches are split sequentially in timestamp order to stay under Loki's gRPC limit.
+     * {@code 0} disables chunking.
+     */
+    private int maxBatchBytes = DEFAULT_MAX_BATCH_BYTES;
 }

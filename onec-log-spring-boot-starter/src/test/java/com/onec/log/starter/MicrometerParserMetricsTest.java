@@ -187,6 +187,21 @@ class MicrometerParserMetricsTest {
     }
 
     @Test
+    void registerCacheGaugesForSamePathUpdatesSuppliersWithoutDuplicateRegistration() {
+        metrics.registerCacheGauges("/shared/1Cv8.lgf", () -> 0.25, () -> 10, () -> 1);
+        metrics.registerCacheGauges("/shared/1Cv8.lgf", () -> 0.90, () -> 250, () -> 5);
+
+        assertThat(registry.find("onec.log.parser.cache.hit.rate").tag("lgf_path", "/shared/1Cv8.lgf").gauges())
+                .hasSize(1);
+        assertThat(registry.find("onec.log.parser.cache.hit.rate").tag("lgf_path", "/shared/1Cv8.lgf").gauge().value())
+                .isEqualTo(0.90);
+        assertThat(registry.find("onec.log.parser.cache.size").tag("lgf_path", "/shared/1Cv8.lgf").gauge().value())
+                .isEqualTo(250.0);
+        assertThat(registry.find("onec.log.parser.cache.evictions").tag("lgf_path", "/shared/1Cv8.lgf").gauge().value())
+                .isEqualTo(5.0);
+    }
+
+    @Test
     void cacheShouldBoundMetersCardinality() {
         int maxFiles = 5;
         var bounded = new MicrometerParserMetrics(registry, maxFiles, Runnable::run);

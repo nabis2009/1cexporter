@@ -245,7 +245,7 @@ public class ExportMetrics {
         ExporterMeterKey key = ExporterMeterKey.ofDestination(destination);
         counters.computeIfAbsent(key, _ -> createCounter(destination)).increment(count);
         timers.computeIfAbsent(key, _ -> createTimer(destination))
-                .record(durationMs, TimeUnit.MILLISECONDS);
+                .record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -272,7 +272,7 @@ public class ExportMetrics {
         counters.computeIfAbsent(key, _ -> createCounterWithExporter(destination, effectiveName))
                 .increment(count);
         timers.computeIfAbsent(key, _ -> createTimerWithExporter(destination, effectiveName))
-                .record(durationMs, TimeUnit.MILLISECONDS);
+                .record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     private Counter createCounter(String destination) {
@@ -509,7 +509,7 @@ public class ExportMetrics {
         counter.increment(count);
 
         Timer timer = readTimers.computeIfAbsent(source, this::createReadTimer);
-        timer.record(durationMs, TimeUnit.MILLISECONDS);
+        timer.record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     private Counter createReadCounter(String source) {
@@ -537,7 +537,7 @@ public class ExportMetrics {
         counter.increment();
 
         Timer timer = queryTimers.computeIfAbsent(destination, this::createQueryTimer);
-        timer.record(durationMs, TimeUnit.MILLISECONDS);
+        timer.record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -887,7 +887,7 @@ public class ExportMetrics {
                         .tag(TAG_DESTINATION, d)
                         .publishPercentiles(0.5, 0.95, 0.99)
                         .register(registry));
-        timer.record(durationMs, TimeUnit.MILLISECONDS);
+        timer.record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -1037,14 +1037,18 @@ public class ExportMetrics {
             removeMeter(registry.find("onec.log.queue.capacity").tag(TAG_EXPORTER, exporterName).gauge());
             return;
         }
-        Gauge.builder("onec.log.queue.size", () -> sumOverOwners(exporterName, QueueGaugeBinding::size))
-                .description("Current queue size")
-                .tag(TAG_EXPORTER, exporterName)
-                .register(registry);
-        Gauge.builder("onec.log.queue.capacity", () -> sumOverOwners(exporterName, QueueGaugeBinding::capacity))
-                .description("Queue capacity")
-                .tag(TAG_EXPORTER, exporterName)
-                .register(registry);
+        if (registry.find("onec.log.queue.size").tag(TAG_EXPORTER, exporterName).gauge() == null) {
+            Gauge.builder("onec.log.queue.size", () -> sumOverOwners(exporterName, QueueGaugeBinding::size))
+                    .description("Current queue size")
+                    .tag(TAG_EXPORTER, exporterName)
+                    .register(registry);
+        }
+        if (registry.find("onec.log.queue.capacity").tag(TAG_EXPORTER, exporterName).gauge() == null) {
+            Gauge.builder("onec.log.queue.capacity", () -> sumOverOwners(exporterName, QueueGaugeBinding::capacity))
+                    .description("Queue capacity")
+                    .tag(TAG_EXPORTER, exporterName)
+                    .register(registry);
+        }
     }
 
     /** Sums one supplier across every live owner of {@code exporterName}; read on scrape. */

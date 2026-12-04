@@ -214,7 +214,9 @@ class StorageConnectionTesterTest {
         @ParameterizedTest(name = "{0}")
         @CsvSource({
                 "should build HTTP URL for plain connection,            jdbc:clickhouse://localhost:8123/mydb,                      http://localhost:8123",
+                "should build HTTP URL for jdbc:clickhouse:http://,     jdbc:clickhouse:http://localhost:8123/mydb,                 http://localhost:8123",
                 "should build HTTPS URL for jdbc:ch:https:// prefix,    jdbc:ch:https://localhost:8443/mydb,                        https://localhost:8443",
+                "should build HTTP URL for jdbc:ch:http:// prefix,      jdbc:ch:http://localhost:8123/mydb,                         http://localhost:8123",
                 "should build HTTP URL for jdbc:ch:// prefix,           jdbc:ch://localhost:8123/mydb,                              http://localhost:8123",
                 "should build HTTPS URL for jdbc:clickhouse:https:// prefix, jdbc:clickhouse:https://localhost:8443/mydb,           https://localhost:8443",
                 "should strip database and query params from URL,       jdbc:clickhouse://myhost:8123/testdb?socket_timeout=5000,   http://myhost:8123",

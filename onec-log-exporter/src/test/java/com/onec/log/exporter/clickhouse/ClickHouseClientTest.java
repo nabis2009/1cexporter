@@ -33,7 +33,9 @@ class ClickHouseClientTest {
     @DisplayName("extractDatabaseName should parse HTTPS and short prefix URLs")
     void extractDatabaseName_httpsAndShortPrefixes() {
         assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:clickhouse:https://host:8443/mydb"));
+        assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:clickhouse:http://host:8123/mydb"));
         assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:ch://host:8123/mydb"));
+        assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:ch:http://host:8123/mydb"));
         assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:ch:https://host:8443/mydb"));
         assertEquals("mydb", ClickHouseClient.extractDatabaseName("jdbc:clickhouse:https://host:8443/mydb?sslmode=none"));
         assertEquals("default", ClickHouseClient.extractDatabaseName("jdbc:ch:https://host:8443/"));
@@ -44,8 +46,10 @@ class ClickHouseClientTest {
     @DisplayName("detectJdbcPrefix should recognize all supported JDBC URL formats")
     void detectJdbcPrefix() {
         assertEquals("jdbc:clickhouse://", ClickHouseClient.detectJdbcPrefix("jdbc:clickhouse://host:8123/db"));
+        assertEquals("jdbc:clickhouse:http://", ClickHouseClient.detectJdbcPrefix("jdbc:clickhouse:http://host:8123/db"));
         assertEquals("jdbc:clickhouse:https://", ClickHouseClient.detectJdbcPrefix("jdbc:clickhouse:https://host:8443/db"));
         assertEquals("jdbc:ch://", ClickHouseClient.detectJdbcPrefix("jdbc:ch://host:8123/db"));
+        assertEquals("jdbc:ch:http://", ClickHouseClient.detectJdbcPrefix("jdbc:ch:http://host:8123/db"));
         assertEquals("jdbc:ch:https://", ClickHouseClient.detectJdbcPrefix("jdbc:ch:https://host:8443/db"));
         assertNull(ClickHouseClient.detectJdbcPrefix("jdbc:mysql://host:3306/db"));
         assertNull(ClickHouseClient.detectJdbcPrefix("invalid"));

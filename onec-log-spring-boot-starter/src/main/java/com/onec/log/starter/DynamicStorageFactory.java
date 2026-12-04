@@ -284,6 +284,8 @@ final class DynamicStorageFactory implements StorageFactory {
         settings.setDatabaseName(databaseName);
         settings.setStorageQualifier(storageQualifier);
         settings.setTenantId(config.tenantId() != null ? config.tenantId() : "");
+        settings.setMaxLineBytes(properties.getLoki().getMaxLineBytes());
+        settings.setMaxBatchBytes(properties.getLoki().getMaxBatchBytes());
 
         if (Boolean.TRUE.equals(config.protobufEnabled())) {
             settings.setPayloadFormat(PayloadFormat.PROTOBUF);

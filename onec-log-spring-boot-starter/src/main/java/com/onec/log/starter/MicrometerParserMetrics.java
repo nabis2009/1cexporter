@@ -15,8 +15,11 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -64,6 +67,8 @@ class MicrometerParserMetrics implements ParserMetrics {
 
     private record FileMeters(Counter parsed, Counter skipped, Timer duration, Timer lockWait) {}
 
+    private record CacheGaugeSuppliers(Supplier<Number> hitRate, Supplier<Number> size, Supplier<Number> evictions) {}
+
     private final Cache<String, FileMeters> fileMetersCache;
     /** Bounded cache of parse-error counters keyed by {@code "file|reason"} to cap meter cardinality. */
     private final Cache<String, Counter> errorCountersCache;
@@ -73,6 +78,9 @@ class MicrometerParserMetrics implements ParserMetrics {
     private final Cache<String, Counter> droppedCountersCache;
     /** Bounded cache of missing-reference counters keyed by {@code "lgfPath|type"} to cap meter cardinality. */
     private final Cache<String, Counter> missingCountersCache;
+    /** Single gauge holder per LGF path so multiple storages/restarts update suppliers without duplicate registration. */
+    private final ConcurrentMap<String, AtomicReference<CacheGaugeSuppliers>> cacheGaugeHolders =
+            new ConcurrentHashMap<>();
 
     MicrometerParserMetrics(MeterRegistry registry) {
         this(registry, DEFAULT_MAX_FILES);
@@ -157,7 +165,7 @@ class MicrometerParserMetrics implements ParserMetrics {
     public void recordEventParsed(String lgpFileName, long durationMs) {
         FileMeters meters = getOrCreateMeters(lgpFileName);
         meters.parsed().increment();
-        meters.duration().record(durationMs, TimeUnit.MILLISECONDS);
+        meters.duration().record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -169,7 +177,7 @@ class MicrometerParserMetrics implements ParserMetrics {
     @Override
     public void recordLockWait(String lgpFileName, long waitMs) {
         FileMeters meters = getOrCreateMeters(lgpFileName);
-        meters.lockWait().record(waitMs, TimeUnit.MILLISECONDS);
+        meters.lockWait().record(Math.max(0L, waitMs), TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -226,20 +234,38 @@ class MicrometerParserMetrics implements ParserMetrics {
                                     Supplier<Number> hitRateSupplier,
                                     Supplier<Number> sizeSupplier,
                                     Supplier<Number> evictionSupplier) {
-        Gauge.builder("onec.log.parser.cache.hit.rate", hitRateSupplier)
-                .description("LGF reference cache hit rate (0.0 to 1.0)")
-                .tag(TAG_LGF_PATH, lgfPath)
-                .register(registry);
+        var suppliers = new CacheGaugeSuppliers(hitRateSupplier, sizeSupplier, evictionSupplier);
+        boolean[] created = {false};
+        AtomicReference<CacheGaugeSuppliers> holder = cacheGaugeHolders.compute(lgfPath, (_, existing) -> {
+            if (existing == null) {
+                created[0] = true;
+                return new AtomicReference<>(suppliers);
+            }
+            existing.set(suppliers);
+            return existing;
+        });
 
-        Gauge.builder("onec.log.parser.cache.size", sizeSupplier)
-                .description("LGF reference cache current size (entries)")
-                .tag(TAG_LGF_PATH, lgfPath)
-                .register(registry);
+        if (created[0]) {
+            Gauge.builder("onec.log.parser.cache.hit.rate", holder, h -> readNumber(h.get().hitRate()))
+                    .description("LGF reference cache hit rate (0.0 to 1.0)")
+                    .tag(TAG_LGF_PATH, lgfPath)
+                    .register(registry);
 
-        Gauge.builder("onec.log.parser.cache.evictions", evictionSupplier)
-                .description("LGF reference cache total eviction count")
-                .tag(TAG_LGF_PATH, lgfPath)
-                .register(registry);
+            Gauge.builder("onec.log.parser.cache.size", holder, h -> readNumber(h.get().size()))
+                    .description("LGF reference cache current size (entries)")
+                    .tag(TAG_LGF_PATH, lgfPath)
+                    .register(registry);
+
+            Gauge.builder("onec.log.parser.cache.evictions", holder, h -> readNumber(h.get().evictions()))
+                    .description("LGF reference cache total eviction count")
+                    .tag(TAG_LGF_PATH, lgfPath)
+                    .register(registry);
+        }
+    }
+
+    private static double readNumber(Supplier<Number> supplier) {
+        Number value = supplier.get();
+        return value != null ? value.doubleValue() : Double.NaN;
     }
 
     long cacheSize() {

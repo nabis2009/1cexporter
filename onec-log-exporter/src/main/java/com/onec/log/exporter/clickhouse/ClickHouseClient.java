@@ -28,11 +28,13 @@ public class ClickHouseClient implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(ClickHouseClient.class);
     private static final String JDBC_PREFIX = "jdbc:clickhouse://";
-    // Order matters: longer HTTPS prefixes must precede shorter HTTP ones to avoid false prefix matches
+    // Order matters: longer explicit-scheme prefixes must precede shorter ones to avoid false prefix matches
     private static final List<String> JDBC_PREFIXES = List.of(
             "jdbc:clickhouse:https://",
+            "jdbc:clickhouse:http://",
             JDBC_PREFIX,
             "jdbc:ch:https://",
+            "jdbc:ch:http://",
             "jdbc:ch://"
     );
     private static final String DEFAULT_DATABASE = "default";

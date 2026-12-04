@@ -72,6 +72,8 @@ public final class LokiStorageFactoryBean implements StorageFactory {
         settings.setCircuitBreakerFailureThreshold(config.getCircuitBreakerFailureThreshold());
         settings.setCircuitBreakerWaitDurationSec(config.getCircuitBreakerWaitDurationSec());
         settings.setCircuitBreakerPermittedCallsInHalfOpen(config.getCircuitBreakerPermittedCallsInHalfOpen());
+        settings.setMaxLineBytes(config.getMaxLineBytes());
+        settings.setMaxBatchBytes(config.getMaxBatchBytes());
 
         configureNodes(settings);
 

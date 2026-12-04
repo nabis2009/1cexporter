@@ -71,6 +71,8 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
     private final String tenantId;
     private final CompressionType compressionType;
     private final PayloadFormat payloadFormat;
+    private final int maxLineBytes;
+    private final int maxBatchBytes;
 
     /**
      * Creates a LokiStorage with the given settings.
@@ -112,6 +114,8 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
         this.tenantId = settings.getTenantId();
         this.compressionType = resolveCompressionType(settings, logger);
         this.payloadFormat = settings.getPayloadFormat();
+        this.maxLineBytes = settings.getMaxLineBytes();
+        this.maxBatchBytes = settings.getMaxBatchBytes();
     }
 
     /**
@@ -132,6 +136,8 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
         this.tenantId = settings.getTenantId();
         this.compressionType = resolveCompressionType(settings, logger);
         this.payloadFormat = settings.getPayloadFormat();
+        this.maxLineBytes = settings.getMaxLineBytes();
+        this.maxBatchBytes = settings.getMaxBatchBytes();
     }
 
     private static CompressionType resolveCompressionType(LokiStorageSettings settings, Logger log) {
@@ -163,7 +169,22 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
 
     @Override
     protected CompletableFuture<Void> doSendAsync(List<EventLogItem> entities, int attempt) {
-        return sendPayloadAsync(entities, attempt);
+        List<List<EventLogItem>> chunks = LokiPayloadUtils.splitIntoByteBoundedChunks(
+                entities, maxBatchBytes, maxLineBytes);
+        if (chunks.size() == 1) {
+            return sendPayloadAsync(chunks.getFirst(), attempt);
+        }
+        return sendChunksSequentially(chunks, 0, attempt);
+    }
+
+    private CompletableFuture<Void> sendChunksSequentially(List<List<EventLogItem>> chunks,
+                                                           int index, int firstAttempt) {
+        int chunkAttempt = index == 0 ? firstAttempt : 0;
+        CompletableFuture<Void> current = sendPayloadAsync(chunks.get(index), chunkAttempt);
+        if (index + 1 >= chunks.size()) {
+            return current;
+        }
+        return current.thenCompose(_ -> sendChunksSequentially(chunks, index + 1, 0));
     }
 
     @Override
@@ -219,11 +240,13 @@ public class LokiStorage extends AbstractHttpStorage<LokiNode, LokiStorage.LokiC
             String contentEncoding;
 
             if (payloadFormat == PayloadFormat.PROTOBUF) {
-                body = LokiProtoPayloadBuilder.buildCompressedProtobufPayload(entities, databaseName, storageQualifier);
+                body = LokiProtoPayloadBuilder.buildCompressedProtobufPayload(
+                        entities, databaseName, storageQualifier, maxLineBytes);
                 contentType = CONTENT_TYPE_PROTOBUF;
                 contentEncoding = "snappy";
             } else {
-                body = LokiPayloadBuilder.buildCompressedPushPayload(entities, databaseName, storageQualifier, compressionType);
+                body = LokiPayloadBuilder.buildCompressedPushPayload(
+                        entities, databaseName, storageQualifier, compressionType, maxLineBytes);
                 contentType = CONTENT_TYPE_JSON;
                 contentEncoding = switch (compressionType) {
                     case SNAPPY -> "snappy";

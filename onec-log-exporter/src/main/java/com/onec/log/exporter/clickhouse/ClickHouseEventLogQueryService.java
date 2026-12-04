@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * ClickHouse implementation of {@link EventLogQueryService} for searching exported event log items.
@@ -80,10 +81,10 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
         Objects.requireNonNull(criteria, "criteria must not be null");
 
         return CompletableFuture.supplyAsync(() -> {
-            long startTime = System.currentTimeMillis();
+            long startNanos = System.nanoTime();
             try {
                 EventLogSearchResult result = circuitBreaker.execute(() -> executeSearch(criteria));
-                recordQueryMetrics(System.currentTimeMillis() - startTime);
+                recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                 return result;
             } catch (CircuitBreakerOpenException e) {
                 recordQueryErrorMetrics();
@@ -106,10 +107,10 @@ public class ClickHouseEventLogQueryService implements EventLogQueryService, Aut
         Objects.requireNonNull(criteria, "criteria must not be null");
 
         return CompletableFuture.supplyAsync(() -> {
-            long startTime = System.currentTimeMillis();
+            long startNanos = System.nanoTime();
             try {
                 Long count = circuitBreaker.execute(() -> executeCount(criteria));
-                recordQueryMetrics(System.currentTimeMillis() - startTime);
+                recordQueryMetrics(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
                 return count;
             } catch (CircuitBreakerOpenException e) {
                 recordQueryErrorMetrics();

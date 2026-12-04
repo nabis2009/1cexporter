@@ -206,7 +206,7 @@ public class StorageConnectionTester {
         if (prefix == null) {
             throw new IllegalArgumentException(
                     "Invalid ClickHouse URL format: must start with jdbc:clickhouse://, jdbc:ch://, "
-                            + "jdbc:clickhouse:https:// or jdbc:ch:https://");
+                            + "jdbc:clickhouse:http://, jdbc:ch:http://, jdbc:clickhouse:https:// or jdbc:ch:https://");
         }
 
         String hostPart = url.substring(prefix.length());

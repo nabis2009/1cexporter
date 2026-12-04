@@ -3,13 +3,13 @@ package com.onec.log.exporter.loki;
 import com.google.protobuf.Timestamp;
 import com.onec.log.exporter.loki.proto.Logproto;
 import com.onec.log.model.EventLogItem;
-import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 import com.onec.log.core.util.ObjectMapperFactory;
 import org.xerial.snappy.Snappy;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Objects;
@@ -43,6 +43,11 @@ public final class LokiProtoPayloadBuilder {
 
     public static byte[] buildProtobufPayload(List<EventLogItem> items, String databaseName,
                                               String storageQualifier) {
+        return buildProtobufPayload(items, databaseName, storageQualifier, 0);
+    }
+
+    public static byte[] buildProtobufPayload(List<EventLogItem> items, String databaseName,
+                                              String storageQualifier, int maxLineBytes) {
         Objects.requireNonNull(items, "items must not be null");
 
         var sanitizedDb = LokiPayloadUtils.nullOrEmptyToUnknown(databaseName);
@@ -50,6 +55,7 @@ public final class LokiProtoPayloadBuilder {
 
         if (!items.isEmpty()) {
             var grouped = LokiPayloadUtils.groupAndSort(items);
+            var lineBuf = new ByteArrayOutputStream(512);
 
             for (var entry : grouped.entrySet()) {
                 var groupItems = entry.getValue();
@@ -61,7 +67,7 @@ public final class LokiProtoPayloadBuilder {
                         .setLabels(labels);
 
                 for (var item : groupItems) {
-                    streamBuilder.addEntries(buildEntry(item));
+                    streamBuilder.addEntries(buildEntry(item, lineBuf, maxLineBytes));
                 }
 
                 requestBuilder.addStreams(streamBuilder.build());
@@ -79,14 +85,19 @@ public final class LokiProtoPayloadBuilder {
      * @return Snappy-compressed protobuf bytes
      */
     public static byte[] buildCompressedProtobufPayload(List<EventLogItem> items, String databaseName) {
-        return buildCompressedProtobufPayload(items, databaseName, null);
+        return buildCompressedProtobufPayload(items, databaseName, null, 0);
     }
 
     public static byte[] buildCompressedProtobufPayload(List<EventLogItem> items, String databaseName,
                                                         String storageQualifier) {
+        return buildCompressedProtobufPayload(items, databaseName, storageQualifier, 0);
+    }
+
+    public static byte[] buildCompressedProtobufPayload(List<EventLogItem> items, String databaseName,
+                                                        String storageQualifier, int maxLineBytes) {
         Objects.requireNonNull(items, "items must not be null");
 
-        byte[] payload = buildProtobufPayload(items, databaseName, storageQualifier);
+        byte[] payload = buildProtobufPayload(items, databaseName, storageQualifier, maxLineBytes);
         try {
             return Snappy.compress(payload);
         } catch (IOException e) {
@@ -94,7 +105,8 @@ public final class LokiProtoPayloadBuilder {
         }
     }
 
-    private static Logproto.EntryAdapter buildEntry(EventLogItem item) {
+    private static Logproto.EntryAdapter buildEntry(EventLogItem item, ByteArrayOutputStream lineBuf,
+                                                    int maxLineBytes) {
         var entryBuilder = Logproto.EntryAdapter.newBuilder();
 
         // EventLogItem.dateTime is @NotNull (set by the converter), so no null guard is needed.
@@ -105,33 +117,19 @@ public final class LokiProtoPayloadBuilder {
                 .setNanos(nanos)
                 .build());
 
-        entryBuilder.setLine(buildLogLine(item));
+        entryBuilder.setLine(buildLogLine(item, lineBuf, maxLineBytes));
         addStructuredMetadata(entryBuilder, item);
 
         return entryBuilder.build();
     }
 
     static String buildLogLine(EventLogItem item) {
-        var sw = new StringWriter(256);
-        try (var gen = OBJECT_MAPPER.createGenerator(sw)) {
-            gen.writeStartObject();
-            gen.writeNumberProperty("id", item.getId());
-            writeIfNotNull(gen, "comment", item.getComment());
-            writeIfNotNull(gen, "data", item.getData());
-            writeIfNotNull(gen, "dataPresentation", item.getDataPresentation());
-            gen.writeNumberProperty("transactionNumber", item.getTransactionNumber());
-            if (item.getTransactionDateTime() != null) {
-                gen.writeStringProperty("transactionDateTime", item.getTransactionDateTime().toString());
-            } else {
-                gen.writeNullProperty("transactionDateTime");
-            }
-            gen.writeNumberProperty("mainPort", item.getMainPort());
-            gen.writeNumberProperty("addPort", item.getAddPort());
-            gen.writeEndObject();
-        } catch (JacksonException e) {
-            throw new LokiStorageException("Failed to build log line JSON", e);
-        }
-        return sw.toString();
+        return buildLogLine(item, new ByteArrayOutputStream(256), 0);
+    }
+
+    static String buildLogLine(EventLogItem item, ByteArrayOutputStream lineBuf, int maxLineBytes) {
+        LokiPayloadUtils.serializeLogLine(OBJECT_MAPPER, item, lineBuf, maxLineBytes);
+        return lineBuf.toString(StandardCharsets.UTF_8);
     }
 
     private static void addStructuredMetadata(Logproto.EntryAdapter.Builder entryBuilder, EventLogItem item) {
@@ -176,11 +174,5 @@ public final class LokiProtoPayloadBuilder {
             return value;
         }
         return value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
-    }
-
-    private static void writeIfNotNull(tools.jackson.core.JsonGenerator gen, String fieldName, String value) {
-        if (value != null) {
-            gen.writeStringProperty(fieldName, value);
-        }
     }
 }
